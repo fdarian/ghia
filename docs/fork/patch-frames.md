@@ -1537,7 +1537,11 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
   still fit there, and its reach (`ScrollRun::reach`: its box and painted extent grown by the outset its owner vouches for, `Window::painted_reach`, taken
   when the root is prepainted, which also holds what its recording left out: culled boxes and glyphs beyond the region and a font) moved by the shift
   stays clear of the clip and the clip it paints under, each grown by a pixel. A root with no known reach (no `cull_outset`, an extent that escapes or is
-  placed by a containing block above it) stays a `Region` miss. A build of the frame does not cull such a root either (the outset of its owner reaches
+  placed by a containing block above it) stays a `Region` miss. The reach's outset is `Retained::reach_outset`, or `cull_outset` when that is unset. Ghia
+  sets it from the `painted` ink of the subtree (`Subtree::painted_outset`, `layout/cull.rs`, wired in `renderer.rs` where the retained root is built):
+  how far the subtree draws past its boxes where layout puts them. Unlike the `cull_outset` ink it ignores the absolute-position rule (a row placed by
+  `top`, as TanStack places one, draws where layout puts it, so its reach is bounded) and is `None` only for `fixed`, `sticky` and what `block()`s the
+  subtree ([retention.md](retention.md#culling-clipped-content-38)). It is used to accept a move, never to cull. A build of the frame does not cull such a root either (the outset of its owner reaches
   the overscan of the scroller), it paints it clipped away; the hitboxes differ from that build only in the content mask of a hitbox the mask cuts away
   entirely, which the retention verifier does not compare (`Hitbox::is_reachable`). Counted by nothing: the misses it removes are the `Region.top`
   and `Region.bottom` that no longer hold.
