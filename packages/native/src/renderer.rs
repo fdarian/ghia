@@ -11455,10 +11455,13 @@ fn build_element_in(
             forced: false,
         });
         if unit.is_none() {
-            let scrolls = known.style.as_deref().is_some_and(|style| {
-                let axes = crate::viewport::declared_axes(ctx.tree, known, crate::scroll::Axes::of(style));
-                axes.x.scrolls_for_user() || axes.y.scrolls_for_user()
-            });
+            // The root never is one: it scrolls the document, so an anchor of it would lay out and repaint the whole page
+            // for an edit that a box in it holds (`viewport` module docs).
+            let scrolls = crate::viewport::role_of(ctx.tree, known) != Some(crate::viewport::Role::Root)
+                && known.style.as_deref().is_some_and(|style| {
+                    let axes = crate::viewport::declared_axes(ctx.tree, known, crate::scroll::Axes::of(style));
+                    axes.x.scrolls_for_user() || axes.y.scrolls_for_user()
+                });
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
             // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it.
             if scrolls {

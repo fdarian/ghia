@@ -622,3 +622,61 @@ describe.skipIf(!hasNativeTestRenderer)("a restyle of the body or the root is ne
     renderer.dispose()
   })
 })
+
+/**
+ * The root scrolls the document, but it is never a contained-layout anchor: an anchor is laid out and repainted whole by a patch,
+ * and for the root that is the whole page, where the box that holds an edit is a few elements (patch-frames.md, "Contained-layout
+ * patches"). Counts the elements a layout commit builds on a small page with no virtual list and no other scroller; the page
+ * built 22 of its 22 elements for each commit, and declined a patch of the root each time, before the root was left out.
+ */
+describe.skipIf(!hasNativeTestRenderer)("a layout commit on a small page is held by the box it is in, not by the root", () => {
+  const ROWS = 5
+  const ROW = (index: number) => 100 + index * 3
+  const row = (index: number): Op[] => [
+    ["createElement", ROW(index), "div"],
+    ["appendChild", BODY, ROW(index)],
+    ["setStyle", ROW(index), { height: 48, flexShrink: 0, backgroundColor: "#eeeeee" }],
+    ["createElement", ROW(index) + 1, "div"],
+    ["appendChild", ROW(index), ROW(index) + 1],
+    ["setStyle", ROW(index) + 1, { height: 20, width: 100, backgroundColor: "#cccccc" }],
+    ["createElement", ROW(index) + 2, "div"],
+    ["appendChild", ROW(index), ROW(index) + 2],
+    ["setStyle", ROW(index) + 2, { height: 10, width: 50, backgroundColor: "#aaaaaa" }],
+  ]
+
+  const declined = (renderer: TestRenderer) =>
+    Object.values(JSON.parse(renderer.getPatchCounters().declines) as Record<string, number>).reduce((sum, count) => sum + count, 0)
+
+  function layoutCommits(html: Style, body: Style) {
+    const renderer = mount(html, body, Array.from({ length: ROWS }, (_, index) => row(index)).flat(), false)
+    renderer.setInlineDraws(false)
+    renderer.drawFrame()
+    const edit = (height: number) => {
+      renderer.applyBatch(encodeWireBatchForTest([["setStyle", ROW(2) + 1, { height, width: 100, backgroundColor: "#cccccc" }]]))
+      renderer.drawFrame()
+    }
+    // The first edits of a box make it a root: it was recorded before the build that judged it one.
+    edit(22)
+    edit(24)
+    const commits = [26, 28, 30].map((height) => {
+      const built = renderer.getBuildCounters().elementsBuilt
+      const declines = declined(renderer)
+      edit(height)
+      return { built: renderer.getBuildCounters().elementsBuilt - built, declined: declined(renderer) - declines }
+    })
+    renderer.dispose()
+    return commits
+  }
+
+  it.each([
+    ["an html and a body with no overflow", {}, {}],
+    ["an html that scrolls on its own", { overflow: "auto" }, {}],
+    ["a body that gives its overflow to the html", {}, { overflow: "auto" }],
+  ])("builds the row it is in and no more, with %s", (_, html, body) => {
+    for (const commit of layoutCommits(html, body)) {
+      // The row and what is in it (3 elements), and no more than the box around it; the page has 17.
+      expect(commit.built).toBeLessThanOrEqual(6)
+      expect(commit.declined).toBe(0)
+    }
+  })
+})
