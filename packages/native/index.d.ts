@@ -2455,6 +2455,13 @@ export interface FrameWorkCounters {
    * orders it had pays none, so the cost of a patched tick is not that of the page.
    */
   boundsInserts: number
+  /** Runs of recorded primitives a replay put into the scene in one pass. */
+  bulkRuns: number
+  /**
+   * Primitives of those runs that were put into the scene: a subset of `replayed_primitives`
+   * and `painted_primitives`.
+   */
+  bulkPrimitives: number
   /**
    * Glyphs rasterized because the atlas did not have them. A glyph of a patched root that the
    * clip hides is not rasterized until it shows.

@@ -122,6 +122,8 @@ export interface FrameWorkCounters {
   paintedPrimitives: number
   replayedPrimitives: number
   boundsInserts: number
+  bulkRuns: number
+  bulkPrimitives: number
   rasterizedGlyphs: number
   dormantTicks: number
 }
