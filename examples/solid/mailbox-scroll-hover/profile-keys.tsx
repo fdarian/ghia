@@ -21,6 +21,10 @@
 //   HEAP=1               prints bun:jsc heapStats and the JIT compile counters before and after the keys
 //   ALLOC=1              per key, the JavaScriptCore heap's growth (bytes and objects by type, from bun:jsc heapStats before and after the key, minus the
 //                        cost of one heapStats call); a key during which a collection ran is dropped. Prints per run of the sequence and the top types
+//   ALLOC_STEPS=1        ALLOC for each native call of a key (flush, dispatch, simulateKeyDown, drawFrame, ...): where the key's objects are made. The whole key is in
+//                        simulateKeyDown, since the handlers and the flush run inside it
+//   ALLOC_MARKS=1        ALLOC between DOM listeners (capture and bubble, on window and on the focused input, for keydown, input and keyup): the app's onInput
+//                        handler and what it triggers (Solid, host ops, the forced-read flush) is the "input:input:capture -> input:input:bubble" row
 //   MARK_RUNS=1          prints "=== run n done" on stderr after each run of the sequence, to split BUN_JSC_reportCompileTimes=1 output
 //   BATCHES=1            counts the applyBatch calls, their wire bytes and mutation ops per key (parses each batch itself, so not for instruction counts)
 //   HOLD_MS=0            waits before the keys (time to attach `sample`)
@@ -111,14 +115,16 @@ const root = createTestRoot({ width: 1280, height: 800, appearance: "light" })
 const renderer = root.renderer
 const native = (renderer as unknown as { native: { flushIfDirty(): void; simulateKeyDown(key: string): void; simulateKeyUp(key: string): void } }).native
 
-const batchStats = { calls: 0, chars: 0, ops: 0 }
+const batchStats = { calls: 0, chars: 0, ops: 0, byOp: new Map<string, number>(), longStyles: 0 }
 if (BATCHES) {
   const target = renderer as unknown as { applyBatch: (bytes: Uint8Array) => number[] }
   const apply = target.applyBatch.bind(renderer)
   target.applyBatch = (bytes) => {
     batchStats.calls++
     batchStats.chars += bytes.length
-    batchStats.ops += decodeWireBatchForTest(bytes).length
+    const decoded = decodeWireBatchForTest(bytes)
+    batchStats.ops += decoded.length
+    for (const op of decoded) batchStats.byOp.set(op[0], (batchStats.byOp.get(op[0]) ?? 0) + 1)
     return apply(bytes)
   }
 }
@@ -156,18 +162,106 @@ renderer.focusElement(input.id)
 for (let i = 0; i < 20; i++) frameStep(FRAME_MS)
 if (renderer.getFocusedElementId() !== input.id) throw new Error("the search input is not focused")
 
+// ALLOC_STEPS=1: heapStats around each step of a key (see the header); `stepGc` marks a key during which a collection ran.
+const ALLOC_STEPS = process.env.ALLOC_STEPS === "1"
+const stepJsc = ALLOC_STEPS ? await import("bun:jsc") : undefined
+const stepTotals = new Map<string, Map<string, number>>()
+const stepOwn = new Map<string, number>()
+let stepKeyRows: [string, Map<string, number>][] = []
+let stepGc = false
+let stepKeys = 0
+if (stepJsc) {
+  stepJsc.heapStats()
+  const a = stepJsc.heapStats()
+  const b = stepJsc.heapStats()
+  for (const [type, count] of typeCountsDelta(b.objectTypeCounts, a.objectTypeCounts)) stepOwn.set(type, count)
+}
+function step(name: string, run: () => void) {
+  if (!stepJsc) return run()
+  const before = stepJsc.heapStats()
+  run()
+  const after = stepJsc.heapStats()
+  if (after.objectCount < before.objectCount || after.heapSize < before.heapSize) stepGc = true
+  const delta = typeCountsDelta(after.objectTypeCounts, before.objectTypeCounts)
+  for (const [type, count] of stepOwn) delta.set(type, (delta.get(type) ?? 0) - count)
+  stepKeyRows.push([name, delta])
+}
+function endStepKey() {
+  if (!ALLOC_STEPS) return
+  if (!stepGc) {
+    stepKeys++
+    for (const [name, delta] of stepKeyRows) {
+      const totals = stepTotals.get(name) ?? new Map<string, number>()
+      stepTotals.set(name, totals)
+      for (const [type, count] of delta) totals.set(type, (totals.get(type) ?? 0) + count)
+    }
+  }
+  stepKeyRows = []
+  stepGc = false
+}
+
+// ALLOC_MARKS=1: heapStats at DOM listeners (capture and bubble on window and on the focused input) and around the native calls of a key;
+// prints the objects allocated between consecutive marks, per key.
+const ALLOC_MARKS = process.env.ALLOC_MARKS === "1"
+const marksJsc = ALLOC_MARKS ? await import("bun:jsc") : undefined
+const markOwn = new Map<string, number>()
+const markTotals = new Map<string, Map<string, number>>()
+const markCounts = new Map<string, number>()
+let marksKey: { label: string; counts: Record<string, number>; objects: number; size: number }[] = []
+let marksKeys = 0
+function mark(label: string) {
+  if (!marksJsc) return
+  const stats = marksJsc.heapStats()
+  marksKey.push({ label, counts: stats.objectTypeCounts, objects: stats.objectCount, size: stats.heapSize })
+}
+function endMarksKey() {
+  if (!marksJsc) return
+  mark("end")
+  let collected = false
+  for (let index = 1; index < marksKey.length; index++) if (marksKey[index].objects < marksKey[index - 1].objects || marksKey[index].size < marksKey[index - 1].size) collected = true
+  if (!collected) {
+    marksKeys++
+    for (let index = 1; index < marksKey.length; index++) {
+      const name = `${marksKey[index - 1].label} -> ${marksKey[index].label}`
+      const delta = typeCountsDelta(marksKey[index].counts, marksKey[index - 1].counts)
+      for (const [type, count] of markOwn) delta.set(type, (delta.get(type) ?? 0) - count)
+      const totals = markTotals.get(name) ?? new Map<string, number>()
+      markTotals.set(name, totals)
+      for (const [type, count] of delta) totals.set(type, (totals.get(type) ?? 0) + count)
+      markCounts.set(name, (markCounts.get(name) ?? 0) + 1)
+    }
+  }
+  marksKey = []
+}
+if (marksJsc) {
+  marksJsc.heapStats()
+  const a = marksJsc.heapStats()
+  const b = marksJsc.heapStats()
+  for (const [type, count] of typeCountsDelta(b.objectTypeCounts, a.objectTypeCounts)) markOwn.set(type, count)
+  const focused = document.activeElement as unknown as { addEventListener(type: string, listener: () => void, capture?: boolean): void }
+  for (const type of ["keydown", "keypress", "beforeinput", "input", "keyup"]) {
+    for (const target of [window as unknown as typeof focused, focused]) {
+      target.addEventListener(type, () => mark(`${target === focused ? "input" : "win"}:${type}:capture`), true)
+      target.addEventListener(type, () => mark(`${target === focused ? "input" : "win"}:${type}:bubble`), false)
+    }
+  }
+}
+
 function pressKey(key: string, tail: () => void) {
-  native.flushIfDirty()
-  renderer.dispatchNativeEvents()
-  native.simulateKeyDown(key)
-  renderer.dispatchNativeEvents()
-  renderer.drawFrame()
-  renderer.clockAdvance(KEY_UP_AT_MS)
-  renderer.dispatchNativeEvents()
-  native.simulateKeyUp(key)
-  renderer.dispatchNativeEvents()
-  renderer.drawFrame()
-  tail()
+  mark("start")
+  step("flushIfDirty", () => native.flushIfDirty())
+  step("dispatch0", () => renderer.dispatchNativeEvents())
+  step("keyDown", () => native.simulateKeyDown(key))
+  step("dispatch1", () => renderer.dispatchNativeEvents())
+  step("draw1", () => renderer.drawFrame())
+  step("clockAdvance", () => renderer.clockAdvance(KEY_UP_AT_MS))
+  step("dispatch2", () => renderer.dispatchNativeEvents())
+  step("keyUp", () => native.simulateKeyUp(key))
+  step("dispatch3", () => renderer.dispatchNativeEvents())
+  step("draw2", () => renderer.drawFrame())
+  step("restOfPeriod", tail)
+  endStepKey()
+  endMarksKey()
 }
 
 function restOfPeriod() {
@@ -314,6 +408,7 @@ console.log(`${PHASE}: ${TOTAL_KEYS} keys, ${M(totalInstructions, 1)}M instructi
 if (PER_KEY) console.log(`  per key (M): ${perKey.map((value) => M(value, 2)).join(" ")}`)
 if (PER_KEY && BATCHES) console.log(`  ops per key: ${opsPerKey.join(" ")}`)
 if (BATCHES) {
+  console.log(`  ops per key by kind: ${[...batchStats.byOp].sort((a, b) => b[1] - a[1]).map(([name, count]) => `${name} ${(count / TOTAL_KEYS).toFixed(0)}`).join(", ")}`)
   console.log(`  applyBatch per key: ${(batchStats.calls / TOTAL_KEYS).toFixed(2)} calls, ${(batchStats.chars / TOTAL_KEYS / 1024).toFixed(1)} KB of wire bytes, ${(batchStats.ops / TOTAL_KEYS).toFixed(0)} ops (the wrapper parses each batch: not for instruction counts)`)
 }
 if (THREADS) {
@@ -340,6 +435,23 @@ if (ALLOC) {
   for (const sample of allocSamples) for (const [type, count] of sample.types) totals.set(type, (totals.get(type) ?? 0) + count)
   const top = [...totals].sort((a, b) => b[1] - a[1]).slice(0, 14)
   console.log(`  top object types per key: ${top.map(([type, count]) => `${type} ${(count / allocSamples.length).toFixed(0)}`).join(", ")}`)
+}
+if (ALLOC_MARKS) {
+  console.log(`  ALLOC_MARKS: ${marksKeys} keys without a collection, objects per key between marks (only the pairs that occur)`)
+  for (const [name, totals] of markTotals) {
+    const total = sum([...totals.values()]) / (markCounts.get(name) ?? 1)
+    if (Math.abs(total) < 5) continue
+    const top = [...totals].sort((a, b) => b[1] - a[1]).slice(0, 8)
+    console.log(`    ${name.padEnd(40)} x${markCounts.get(name)} ${total.toFixed(0).padStart(6)}  ${top.map(([type, count]) => `${type} ${(count / (markCounts.get(name) ?? 1)).toFixed(0)}`).join(", ")}`)
+  }
+}
+if (ALLOC_STEPS) {
+  console.log(`  ALLOC_STEPS: ${stepKeys} keys without a collection, objects per key by step`)
+  for (const [name, totals] of stepTotals) {
+    const total = sum([...totals.values()]) / stepKeys
+    const top = [...totals].sort((a, b) => b[1] - a[1]).slice(0, 8)
+    console.log(`    ${name.padEnd(14)} ${total.toFixed(0).padStart(6)}  ${top.map(([type, count]) => `${type} ${(count / stepKeys).toFixed(0)}`).join(", ")}`)
+  }
 }
 if (HEAP) await jscStats("after keys")
 root.unmount()
