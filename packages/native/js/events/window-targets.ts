@@ -3,6 +3,7 @@ import type { getComputedStyle } from "../computed-style.js"
 import type { NativeRenderer } from "../host.js"
 import type { MediaQueryList } from "../match-media.js"
 import type { ScrollToOptions } from "../scroll.js"
+import { newHandlerSlot, setEventHandler, type EventHandlerProperty, type HandlerSlot } from "./handler-property.js"
 import { GpuixEventTarget, type AddEventListenerOptions, type WindowEventListener } from "./event-target.js"
 import type { GpuixDocument } from "./window-target.js"
 
@@ -83,7 +84,7 @@ Object.setPrototypeOf(Window.prototype, Object.create(globalThis))
 const HANDLER_TYPES = ["resize", "scroll", "focus", "blur", "beforeunload", "pagehide", "pageshow", "unload", "message"] as const
 export type WindowHandlerType = (typeof HANDLER_TYPES)[number]
 type HandlerType = WindowHandlerType
-export type WindowEventHandler = ((this: object, event: Event) => unknown) | null
+export type WindowEventHandler = EventHandlerProperty
 
 /**
  * The window's visual viewport. Ghia has no pinch zoom or on-screen keyboard that moves it, so
@@ -337,11 +338,10 @@ export class GpuixWindow extends Window {
     Reflect.set(globalThis, "location", String(value))
   }
 
-  readonly #handlers = new Map<HandlerType, { handler: WindowEventHandler; listener: WindowEventListener | null }>()
+  readonly #handlers = new Map<HandlerType, HandlerSlot>()
 
   /**
-   * @internal The `on<type>` property of a window: one listener, added when a handler is set and none is, calls the
-   * current one, and is removed when the handler is unset, as the HTML standard deactivates an event handler.
+   * @internal The `on<type>` property of a window: see `setEventHandler`.
    */
   handlerOf(type: HandlerType): WindowEventHandler {
     return this.#handlers.get(type)?.handler ?? null
@@ -349,20 +349,9 @@ export class GpuixWindow extends Window {
 
   /** @internal */
   setHandler(type: HandlerType, value: unknown): void {
-    const slot = this.#handlers.get(type) ?? { handler: null, listener: null }
+    const slot = this.#handlers.get(type) ?? newHandlerSlot()
     this.#handlers.set(type, slot)
-    slot.handler = typeof value === "function" ? (value as WindowEventHandler) : null
-    if (slot.handler === null) {
-      if (slot.listener !== null) this.events.removeEventListener(type, slot.listener)
-      slot.listener = null
-      return
-    }
-    if (slot.listener !== null) return
-    const listener: WindowEventListener = (event) => {
-      slot.handler?.call(this.view, event as unknown as Event)
-    }
-    slot.listener = listener
-    this.events.addEventListener(type, listener)
+    setEventHandler(slot, value, type, this.events, () => this.view)
   }
 
   /** Where the document's scrolling element is scrolled to: `<html>`'s `scrollLeft`, 0 while no root is mounted. */

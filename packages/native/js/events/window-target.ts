@@ -44,6 +44,7 @@ import {
   walkDomEvent,
 } from "./dispatch.js"
 import { dispatchStateOf, type DispatchState } from "./event-state.js"
+import { newHandlerSlot, setEventHandler, type EventHandlerProperty } from "./handler-property.js"
 import { GpuixEventTarget, type AddEventListenerOptions, type WindowEventListener } from "./event-target.js"
 import { GpuixWindow } from "./window-targets.js"
 
@@ -329,33 +330,15 @@ export class GpuixDocument<Element = unknown> extends Document {
     this.target.run(event, state, capture, phase, fail)
   }
 
-  readonly #onscroll: { handler: ((this: object, event: Event) => unknown) | null; listener: WindowEventListener | null } = {
-    handler: null,
-    listener: null,
-  }
+  readonly #onscroll = newHandlerSlot()
 
-  /**
-   * The `onscroll` property: one listener, added when a handler is set and none is, calls the current one, and is
-   * removed when the handler is unset, as the HTML standard deactivates an event handler.
-   */
-  get onscroll(): ((this: object, event: Event) => unknown) | null {
+  /** The `onscroll` property: see `setEventHandler`. */
+  get onscroll(): EventHandlerProperty {
     return this.#onscroll.handler
   }
 
   set onscroll(value: unknown) {
-    const slot = this.#onscroll
-    slot.handler = typeof value === "function" ? (value as typeof slot.handler) : null
-    if (slot.handler === null) {
-      if (slot.listener !== null) this.removeEventListener("scroll", slot.listener)
-      slot.listener = null
-      return
-    }
-    if (slot.listener !== null) return
-    const listener: WindowEventListener = (event) => {
-      slot.handler?.call(this, event as unknown as Event)
-    }
-    slot.listener = listener
-    this.addEventListener("scroll", listener)
+    setEventHandler(this.#onscroll, value, "scroll", this, () => this)
   }
 
   /** @internal Whether anything listens for `selectionchange` on this document or its window. */
