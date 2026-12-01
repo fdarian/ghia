@@ -142,6 +142,11 @@ const stick = () => {
   page.scroller.scrollTop = page.scroller.scrollHeight
 }
 
+// The Solid root's own flushSync, as layout-scale/profile.tsx commits. The test root's `flushSync` also calls `renderer.flush()`
+// (flush_for(Dirty::Layout)), which notifies the view and turns every commit into a PendingView whole frame: an artefact a live
+// window, whose commits come from a mailbox turn, does not have.
+const commit = (fn: () => void) => root.root.flushSync(fn)
+
 const steps: Step[] = []
 let startTop = 0
 let eventsPerDirection = 0
@@ -161,7 +166,7 @@ if (PHASE === "wheel") {
       label: `${PHASE} ${i}`,
       category,
       input: () => {
-        root.flushSync(() => page.appendToLast(chunk(i)))
+        commit(() => page.appendToLast(chunk(i)))
         if (PHASE === "stick-js") stick()
       },
     })
@@ -175,7 +180,7 @@ if (PHASE === "wheel") {
       label: `stream-wheel ${i}`,
       category,
       input: () => {
-        root.flushSync(() => page.appendToLast(chunk(i)))
+        commit(() => page.appendToLast(chunk(i)))
         renderer.dispatchScrollWheel(WHEEL_AT.x, WHEEL_AT.y, 0, direction * WHEEL_DELTA, undefined, WHEEL_PHASE)
       },
     })
@@ -188,7 +193,7 @@ if (PHASE === "wheel") {
       label: `append ${i}`,
       category,
       input: () => {
-        root.flushSync(() => page.appendMessage(SHORT_MESSAGES[i % SHORT_MESSAGES.length] as string))
+        commit(() => page.appendMessage(SHORT_MESSAGES[i % SHORT_MESSAGES.length] as string))
         stick()
       },
     })
