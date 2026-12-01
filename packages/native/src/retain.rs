@@ -970,6 +970,8 @@ pub(crate) struct Sources<'a> {
     /// how many it has put elsewhere than they were recorded, since the window was made.
     pub tally: gate::Tally,
     pub relocations: u64,
+    /// How many frames the window drew by moving what scrolling carried (`ScrollPatchCounters::patched`) since it was made.
+    pub translates: u64,
     /// The frame is built again to be compared with the one that was shown: it is the same frame,
     /// and its roots are planned as that one's were.
     pub reference: bool,
@@ -1237,6 +1239,8 @@ struct Relocation {
     /// `Sources::lazy_builds` and `Sources::relocations` at the first pass before.
     lazy_builds: u64,
     relocations: u64,
+    /// `Sources::translates` at the first pass before.
+    translates: u64,
     /// Frames still to go without planning to move roots.
     rest: u32,
     /// The length of the next stretch: 0 while the roots that were planned to move did.
@@ -1761,7 +1765,7 @@ impl Retain {
             self.forget_unseen_rows(sources.tree);
         }
         if sources.pass == 1 && !sources.reference {
-            self.learn_relocation(sources.tally.lazy_builds, sources.relocations);
+            self.learn_relocation(sources.tally.lazy_builds, sources.relocations, sources.translates);
             if !sources.layout_only && self.gate.learn(sources.tally, self.backs_off()) == gate::Change::Opened {
                 self.records.retain(|id, _| self.gate.sampled(*id));
             }
@@ -1795,7 +1799,7 @@ impl Retain {
 
     /// Judges the roots the frame before planned to have moved, by how many gpui had to build
     /// anyway, and decides whether this frame plans on moving any.
-    fn learn_relocation(&mut self, lazy_builds: u64, relocations: u64) {
+    fn learn_relocation(&mut self, lazy_builds: u64, relocations: u64, translates: u64) {
         let relocation = &mut self.relocation;
         let built = lazy_builds.wrapping_sub(relocation.lazy_builds);
         let moved = relocations.wrapping_sub(relocation.relocations);
@@ -1813,6 +1817,15 @@ impl Retain {
             }
         }
         relocation.planned = 0;
+        // A frame drawn by moving the roots a scroll carried is the proof that they move: a page that
+        // scrolls by translates never has a frame that plans and finds the moves worth the builds (it
+        // draws none whole), and the ticks do not run this, so what a burst of late builds set would
+        // otherwise count down only in the whole frames after it, each built unrecorded.
+        if translates != relocation.translates {
+            relocation.gap = 0;
+            relocation.rest = 0;
+        }
+        relocation.translates = translates;
         relocation.resting = relocation.rest > 0;
         relocation.rest = relocation.rest.saturating_sub(1);
     }
@@ -4485,6 +4498,7 @@ mod tests {
             pass: 1,
             tally: Default::default(),
             relocations: 0,
+            translates: 0,
             reference: false,
             layout_only: false,
         });
@@ -4564,6 +4578,7 @@ mod tests {
             pass: 1,
             tally: Default::default(),
             relocations: 0,
+            translates: 0,
             reference: false,
             layout_only: false,
         });
@@ -4638,6 +4653,7 @@ mod tests {
             pass: 1,
             tally: Default::default(),
             relocations: 0,
+            translates: 0,
             reference: false,
             layout_only: false,
         });
@@ -4724,6 +4740,7 @@ mod tests {
             pass: 1,
             tally: Default::default(),
             relocations: 0,
+            translates: 0,
             reference: false,
             layout_only: false,
         });
@@ -4861,6 +4878,7 @@ mod tests {
             pass: 1,
             tally: Default::default(),
             relocations: 0,
+            translates: 0,
             reference: false,
             layout_only: false,
         });
@@ -5035,6 +5053,7 @@ mod tests {
             pass: 1,
             tally: Default::default(),
             relocations: 0,
+            translates: 0,
             reference: false,
             layout_only: false,
         });
@@ -5680,7 +5699,7 @@ mod tests {
         let mut retain = Retain::new();
         retain.relocation.planned = 20;
         // Twenty planned, five put elsewhere and as many built again as were put: kept.
-        retain.learn_relocation(5, 5);
+        retain.learn_relocation(5, 5, 0);
         assert!(!retain.relocation.resting);
         retain.relocation.planned = 20;
         // Built again more often than put elsewhere: rests for 1, then 2, then 4 frames, up to 8,
@@ -5689,11 +5708,11 @@ mod tests {
         for gap in [1, 2, 4, 8, 8] {
             lazy += 10;
             retain.relocation.planned = 20;
-            retain.learn_relocation(lazy, 5);
+            retain.learn_relocation(lazy, 5, 0);
             assert!(retain.relocation.resting, "{gap}: the frame after the one that was found built again");
             let rested = (0..gap + 3)
                 .map(|_| {
-                    retain.learn_relocation(lazy, 5);
+                    retain.learn_relocation(lazy, 5, 0);
                     retain.relocation.resting
                 })
                 .collect::<Vec<_>>();
@@ -5702,8 +5721,26 @@ mod tests {
         }
         // And once the roots that were planned to move did, the next stretch starts from one again.
         retain.relocation.planned = 20;
-        retain.learn_relocation(lazy, 100);
+        retain.learn_relocation(lazy, 100, 0);
         assert_eq!(retain.relocation.gap, 0);
+    }
+
+    #[test]
+    fn a_translate_after_a_burst_of_late_builds_ends_the_rest() {
+        let mut retain = Retain::new();
+        retain.relocation.planned = 20;
+        retain.learn_relocation(40, 5, 0);
+        assert!(retain.relocation.resting, "a burst of late builds rests");
+        // Frames drawn by moving the roots happened since: the next frames plan again, and the next
+        // burst starts from a stretch of one.
+        retain.relocation.planned = 20;
+        retain.learn_relocation(80, 5, 3);
+        assert!(!retain.relocation.resting);
+        assert_eq!((retain.relocation.gap, retain.relocation.rest), (0, 0));
+        retain.relocation.planned = 20;
+        retain.learn_relocation(120, 5, 3);
+        assert_eq!(retain.relocation.gap, 1, "no translate since: the back-off is kept for a page whose roots do not move");
+        assert!(retain.relocation.resting);
     }
 
     #[gpui::test]
@@ -6299,6 +6336,7 @@ mod tests {
             pass: 1,
             tally: Default::default(),
             relocations: 0,
+            translates: 0,
             reference: false,
             layout_only,
         }

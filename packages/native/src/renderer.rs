@@ -10506,6 +10506,7 @@ impl GpuixView {
             pass: window.draw_pass(),
             tally: crate::retain::gate::Tally::of(&window.retained_counters()),
             relocations: window.retained_counters().relocations,
+            translates: window.scroll_patch_counters().patched,
             reference: false,
             layout_only: false,
         };
@@ -11129,6 +11130,7 @@ impl gpui::Render for GpuixView {
             pass: window.draw_pass(),
             tally: crate::retain::gate::Tally::of(&window.retained_counters()),
             relocations: window.retained_counters().relocations,
+            translates: window.scroll_patch_counters().patched,
             reference: window.is_retention_reference(),
             layout_only: window.is_layout_pass(),
         });
