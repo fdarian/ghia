@@ -11653,7 +11653,7 @@ fn retained_root(
     if skip.ignores_text_color {
         retained = retained.ignoring_text_color();
     }
-    retained = retained.cull_outset(skip.subtree.outset());
+    retained = retained.cull_outset(skip.subtree.outset()).reach_outset(skip.subtree.painted_outset());
     if let Some(z) = skip.lift_z {
         retained = retained.lift_z(z);
     }
@@ -11805,7 +11805,8 @@ fn recorded_root(
     let hook = replay_hook(id, ctx.tapes.clone(), ctx.measurements.clone(), ctx.doc_path());
     let mut retained = gpui::retained(retained_id(id), recording.token, taped_build(id, element, ctx.tapes.clone(), ctx.doc_path()))
         .on_replay_translated(hook)
-        .cull_outset(recording.subtree.outset());
+        .cull_outset(recording.subtree.outset())
+        .reach_outset(recording.subtree.painted_outset());
     if let Some(overscan) = recording.overscan {
         retained = retained.relocatable(overscan);
     }
