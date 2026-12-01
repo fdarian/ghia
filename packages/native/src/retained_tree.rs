@@ -1006,6 +1006,8 @@ pub struct RetainedTree {
     pub root_id: Option<u64>,
     /// Dim other focusables while a control has keyboard focus. Set per root.
     keyboard_focus_dim: bool,
+    /// Which scrollers report `scroll` because of what `window` and `document` listen for.
+    scroll_reporting: crate::frame_steps::Reporting,
     /// The selection of nodes JS holds in this root, see [`crate::editing::node_selection`].
     pub(crate) node_selection: crate::editing::node_selection::NodeSelection,
     /// The text an input method has marked in an editing host, see [`crate::editing::composition`].
@@ -1108,6 +1110,7 @@ impl RetainedTree {
             universal: None,
             root_id: None,
             keyboard_focus_dim: true,
+            scroll_reporting: Default::default(),
             node_selection: Default::default(),
             composition: Default::default(),
             next_revision: 1,
@@ -1501,6 +1504,30 @@ impl RetainedTree {
 
     pub fn keyboard_focus_dim(&self) -> bool {
         self.keyboard_focus_dim
+    }
+
+    pub(crate) fn scroll_reporting(&self) -> crate::frame_steps::Reporting {
+        self.scroll_reporting
+    }
+
+    /// `setWindowEventListeners`: the scrollers whose reporting it changes are built again, as
+    /// they are for a listener of their own (`set_event_listener`). True if it changed.
+    pub(crate) fn set_scroll_reporting(&mut self, reporting: crate::frame_steps::Reporting) -> bool {
+        let before = self.scroll_reporting;
+        if before == reporting {
+            return false;
+        }
+        self.scroll_reporting = reporting;
+        let affected: Vec<u64> = self
+            .elements
+            .values()
+            .filter(|element| crate::scroll::may_scroll(self, element) && before.changes_for(reporting, self, element))
+            .map(|element| element.id)
+            .collect();
+        for id in affected {
+            self.mark_render_changed(id);
+        }
+        true
     }
 
     pub fn set_keyboard_focus_dim(&mut self, enabled: bool) {

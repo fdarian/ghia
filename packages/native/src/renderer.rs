@@ -4546,8 +4546,15 @@ impl GpuixRenderer {
 
     /// The event types `window` or `document` listens for. Replaces the set.
     #[napi]
-    pub fn set_window_event_listeners(&self, types: Vec<String>) {
+    pub fn set_window_event_listeners(&self, types: Vec<String>) -> Result<()> {
+        let reporting = crate::frame_steps::Reporting::of_window_types(&types);
         self.pointer_requests.set_window_events(types);
+        let changed = self.tree.lock().unwrap().set_scroll_reporting(reporting);
+        // Before the window opens, its first build reads the tree as it is.
+        if changed && *self.initialized.lock().unwrap() {
+            self.request_invalidate()?;
+        }
+        Ok(())
     }
 
     /// `requestAnimationFrame`: asks the window for its next frame's steps, which send JS the
@@ -10991,7 +10998,7 @@ impl gpui::Render for GpuixView {
             reports.scrolls.retain(|id| {
                 tree.elements
                     .get(&id)
-                    .is_some_and(|element| element.events().contains("scroll"))
+                    .is_some_and(|element| tree.scroll_reporting().wants(&tree, element))
             });
             crate::observers::prune(
                 &mut reports.observers,
@@ -13343,7 +13350,7 @@ pub(crate) fn build_host_container(
     } else {
         selection_start_flag(style)
     };
-    let scroll_report = scroll_reporter(element.id, element.events(), ctx);
+    let scroll_report = scroll_reporter(element, ctx);
     if scroll_report.is_some() {
         ctx.retain.exclude(crate::retain::Exclusion::PaintReporter);
     }
@@ -14908,21 +14915,22 @@ pub(crate) fn mouse_button_to_u32(button: gpui::MouseButton) -> u32 {
 
 /// `onScroll`: registers the scroller at paint, for the frame steps to report (`frame_steps`). An
 /// offset that this paint shows and the steps did not report (layout clamped it, anchoring moved
-/// it) asks for a frame whose steps do. `None` for an element that listens for nothing or has no
-/// scroll handle.
+/// it) asks for a frame whose steps do. `None` for an element nobody hears (`Reporting::wants`) or
+/// that has no scroll handle.
 ///
 /// `onLayout` and the observers are not here: they are read from the published boxes after
 /// the draw, see `observers::frame_sweep`.
 fn scroll_reporter(
-    id: u64,
-    events: &HashSet<String>,
+    element: &crate::retained_tree::RetainedElement,
     ctx: &BuildCtx,
 ) -> Option<crate::automation::PaintReporter> {
-    if !events.contains("scroll") {
+    let id = element.id;
+    if !ctx.tree.scroll_reporting().wants(ctx.tree, element) {
         return None;
     }
     let handle = ctx.scroll_handles.get(&id)?.clone();
     let reports = ctx.paint_reports.clone();
+    let path: Rc<[u64]> = crate::events::path::event_path(ctx.tree, id).into();
     Some(Rc::new(move |_, _, window, _| {
         // A layout-only pass paints nothing, and the event of the offset it left is the next
         // frame's, as the DOM's is: an anchoring adjustment of a forced layout runs it a frame later.
@@ -14930,7 +14938,7 @@ fn scroll_reporter(
             reports.borrow_mut().scrolls.note_laid_out(id);
             return;
         }
-        if reports.borrow_mut().scrolls.note_painted(id, &handle) {
+        if reports.borrow_mut().scrolls.note_painted(id, &handle, &path) {
             window.request_animation_frame();
         }
     }))

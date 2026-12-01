@@ -2570,7 +2570,9 @@ impl TestGpuixRenderer {
     /// The event types `window` or `document` listens for. Replaces the set.
     #[napi]
     pub fn set_window_event_listeners(&self, types: Vec<String>) {
+        let reporting = crate::frame_steps::Reporting::of_window_types(&types);
         self.pointer_requests.set_window_events(types);
+        self.tree.lock().unwrap().set_scroll_reporting(reporting);
     }
 
     /// `GpuixRenderer::requestAnimationFrame`. The callbacks run in the steps of the next frame:

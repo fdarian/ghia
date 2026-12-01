@@ -125,7 +125,6 @@ function install(): void {
 
   const runtimeAdd = Reflect.get(globalThis, "addEventListener") as AddListener | undefined
   const runtimeRemove = Reflect.get(globalThis, "removeEventListener") as RemoveListener | undefined
-  const noScroll = () => {}
 
   // Both targets get every listener: Ghia's dispatches the input types and turns them on in
   // native, the runtime's keeps `error`, `unhandledrejection` and `message` working. Each
@@ -153,10 +152,6 @@ function install(): void {
     // The frame steps of a window run the callbacks, before the frame that paints what they change.
     requestAnimationFrame: { value: requestAnimationFrame, configurable: true, writable: true },
     cancelAnimationFrame: { value: cancelAnimationFrame, configurable: true, writable: true },
-    // Ghia has no document scrolling element, so the viewport cannot scroll.
-    scrollTo: { value: noScroll, configurable: true, writable: true },
-    scroll: { value: noScroll, configurable: true, writable: true },
-    scrollBy: { value: noScroll, configurable: true, writable: true },
   })
   installWindowMembers()
   installShell()

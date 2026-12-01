@@ -93,6 +93,16 @@ impl Axes {
     }
 }
 
+/// Whether `element` is declared to scroll, the used overflow of the viewport and the body (`viewport`) included.
+/// A scroller that has no range still counts: it has a handle.
+pub(crate) fn may_scroll(tree: &crate::retained_tree::RetainedTree, element: &crate::retained_tree::RetainedElement) -> bool {
+    let own = element
+        .style
+        .as_deref()
+        .map_or(Axes { x: Overflow::Visible, y: Overflow::Visible }, Axes::of);
+    crate::viewport::declared_axes(tree, element, own).scrolls()
+}
+
 fn overscroll(value: Option<&str>) -> gpui::OverscrollBehavior {
     match value {
         Some("contain") => gpui::OverscrollBehavior::Contain,

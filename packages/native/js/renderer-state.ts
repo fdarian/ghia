@@ -8,7 +8,8 @@ import { EDIT_INPUT_EVENT, endCompositionOnBlur, runNativeEditInput } from "./ed
 import { EDIT_POINTER_EVENT, runEditingPointer } from "./editing/pointer-selection.js"
 import { handlesEvent, normalizeEventType, runRootEvent } from "./events/keyboard-defaults.js"
 import { popoversOfRendererGone } from "./dom/popover.js"
-import { elementOf, GpuixEventTarget, knownWindowOf, trackFocusedElement, windowOf } from "./events/window-target.js"
+import { hasScrollCaptureHandler, noteHandlerChange, noteHandlersDropped, watchScrollCaptureHandlers } from "./dom/viewport-scroll.js"
+import { elementOf, GpuixEventTarget, knownWindowOf, notifyWindowEventTypes, trackFocusedElement, windowOf } from "./events/window-target.js"
 import type { GpuixWindow } from "./events/window-targets.js"
 import { deliverObservation } from "./observers.js"
 import type {
@@ -234,6 +235,7 @@ export function createRendererState(renderer: NativeRenderer): RendererState {
     })
 
   let removeFrameSource: (() => void) | undefined
+  let stopWatchingScrollCapture: (() => void) | undefined
   let onError: ((error: unknown) => void) | undefined
   const mediaListeners = new Set<() => void>()
   const motionValueSinks = new Map<number, MotionValueSink>()
@@ -355,6 +357,9 @@ export function createRendererState(renderer: NativeRenderer): RendererState {
           popoversOfRendererGone(renderer)
           removeFrameSource?.()
           removeFrameSource = undefined
+          stopWatchingScrollCapture?.()
+          stopWatchingScrollCapture = undefined
+          binding.window.elementScrollCapture = () => false
           binding.window.attached = false
           binding.window.syncResize()
           return true
@@ -364,6 +369,8 @@ export function createRendererState(renderer: NativeRenderer): RendererState {
       binding.window.attached = true
       binding.window.syncResize()
       removeFrameSource = binding.window.animationFrames.attach(renderer)
+      binding.window.elementScrollCapture = () => hasScrollCaptureHandler(eventHandlers)
+      stopWatchingScrollCapture = watchScrollCaptureHandlers(eventHandlers, notifyWindowEventTypes)
       return binding
     },
     dispatch(received) {
@@ -582,6 +589,7 @@ export function registerEventHandler(
   const handlers = eventHandlers.get(elementId) ?? new Map()
   handlers.set(eventType, handler)
   eventHandlers.set(elementId, handlers)
+  noteHandlerChange(eventHandlers, elementId, eventType, true)
 }
 
 export function unregisterEventHandler(
@@ -593,12 +601,14 @@ export function unregisterEventHandler(
   if (!handlers) return
   handlers.delete(eventType)
   if (handlers.size === 0) eventHandlers.delete(elementId)
+  noteHandlerChange(eventHandlers, elementId, eventType, false)
 }
 
 export function unregisterEventHandlers(
   eventHandlers: EventHandlerMap,
   elementId: number
 ): void {
+  noteHandlersDropped(eventHandlers, elementId)
   eventHandlers.delete(elementId)
 }
 

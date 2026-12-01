@@ -32,6 +32,7 @@ use gpui::{App, ScrollHandle, Window};
 use crate::automation::AutomationClock;
 use crate::events::sync_dispatch;
 use crate::renderer::{EventCallback, SharedPaintReports};
+use crate::retained_tree::{RetainedElement, RetainedTree};
 
 /// Values closer than this are the same value. Layout is deterministic, so this only absorbs float
 /// noise from fractional scale factors.
@@ -41,6 +42,8 @@ type Offset = (f32, f32);
 
 struct Watched {
     handle: ScrollHandle,
+    /// The event path of the scroller as of its last paint, target first.
+    path: Rc<[u64]>,
     reported: Offset,
     painted_at: u64,
     /// Where the offset was when the pass in progress began, before its layout clamped or anchored it.
@@ -71,7 +74,46 @@ fn same(a: Offset, b: Offset) -> bool {
     (a.0 - b.0).abs() < EPSILON && (a.1 - b.1).abs() < EPSILON
 }
 
-/// The scrollers with an `onScroll` listener and the offset each last told it.
+/// The type JS lists in `setWindowEventListeners` while `window` or `document` listens for `scroll` in either phase.
+const WINDOW_SCROLL: &str = "scroll";
+/// The type JS lists while a capture-phase `scroll` listener exists anywhere in the window: on
+/// `window`, `document` or an element. An element's `scroll` does not bubble, so only a capture
+/// listener above it hears it, and none of them is on the scroller native would otherwise watch.
+const WINDOW_SCROLL_CAPTURE: &str = "scrollCapture";
+
+/// Which scrollers report `scroll`, besides those with a listener of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reporting {
+    /// `window` or `document` listens: the viewport scroller reports, and JS sends its event to `document`.
+    viewport: bool,
+    /// A capture listener exists: every scroller reports, since any of them may be heard by it.
+    every: bool,
+}
+
+impl Reporting {
+    /// What the types of `setWindowEventListeners` ask for.
+    pub(crate) fn of_window_types(types: &[String]) -> Self {
+        let listed = |wanted: &str| types.iter().any(|listed| listed == wanted);
+        Self {
+            viewport: listed(WINDOW_SCROLL) || listed(WINDOW_SCROLL_CAPTURE),
+            every: listed(WINDOW_SCROLL_CAPTURE),
+        }
+    }
+
+    /// Whether `element`, if it scrolls, has its offset reported.
+    pub(crate) fn wants(self, tree: &RetainedTree, element: &RetainedElement) -> bool {
+        element.events().contains("scroll")
+            || self.every
+            || (self.viewport && crate::viewport::role_of(tree, element) == Some(crate::viewport::Role::Root))
+    }
+
+    /// Whether `element` is one `self` reports and `other` does not: it has to be built again for the change.
+    pub(crate) fn changes_for(self, other: Self, tree: &RetainedTree, element: &RetainedElement) -> bool {
+        self.wants(tree, element) != other.wants(tree, element)
+    }
+}
+
+/// The scrollers that report `scroll` and the offset each last told.
 #[derive(Default)]
 pub(crate) struct ScrollReports {
     watched: HashMap<u64, Watched>,
@@ -81,18 +123,20 @@ pub(crate) struct ScrollReports {
 impl ScrollReports {
     /// Registers `id` as painted. Its first paint sets the baseline, which is not an event. True
     /// when the offset it painted is not the reported one, so a frame is needed to report it.
-    pub(crate) fn note_painted(&mut self, id: u64, handle: &ScrollHandle) -> bool {
+    pub(crate) fn note_painted(&mut self, id: u64, handle: &ScrollHandle, path: &Rc<[u64]>) -> bool {
         self.painted += 1;
         let painted_at = self.painted;
         let offset = offset_of(handle);
         let watched = self.watched.entry(id).or_insert_with(|| Watched {
             handle: handle.clone(),
+            path: path.clone(),
             reported: offset,
             painted_at,
             pass_start: offset,
             laid_out: None,
         });
         watched.handle = handle.clone();
+        watched.path = path.clone();
         watched.painted_at = painted_at;
         watched.laid_out = None;
         !same(watched.reported, offset)
@@ -141,6 +185,11 @@ impl ScrollReports {
             .collect();
         changed.sort_unstable();
         changed.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The path of `id`'s events as of its last paint, target first.
+    fn path(&self, id: u64) -> Option<Rc<[u64]>> {
+        self.watched.get(&id).map(|watched| watched.path.clone())
     }
 
     /// The offset of `id` if it is not the reported one, which it is from now on. A handler that ran
@@ -271,9 +320,12 @@ impl FrameSteps {
             let Some(offset) = self.reports.borrow_mut().scrolls.take_change(id) else {
                 continue;
             };
+            // The path is what lets a capture listener on an ancestor, `document` or `window` hear it.
+            let path = self.reports.borrow().scrolls.path(id);
             sync_dispatch::emit_full(window, cx, &self.callback, id, "scroll", |payload| {
                 payload.scroll_x = Some(f64::from(offset.0));
                 payload.scroll_y = Some(f64::from(offset.1));
+                payload.path = path.map(|path| path.iter().map(|id| *id as f64).collect());
             });
         }
     }
@@ -303,6 +355,10 @@ mod tests {
     use super::*;
     use gpui::{point, px};
 
+    fn path() -> Rc<[u64]> {
+        Rc::from([1u64])
+    }
+
     fn handle_at(y: f32) -> ScrollHandle {
         let handle = ScrollHandle::new();
         handle.set_offset(point(px(0.0), px(y)));
@@ -323,31 +379,31 @@ mod tests {
     fn the_first_paint_is_the_baseline_and_a_moved_handle_is_reported_once() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(0.0);
-        assert!(!reports.note_painted(1, &handle), "the first paint reports nothing");
+        assert!(!reports.note_painted(1, &handle, &path()), "the first paint reports nothing");
         assert!(reports.changed().is_empty());
 
         handle.set_offset(point(px(0.0), px(-40.0)));
         assert_eq!(reports.changed(), vec![1]);
         assert_eq!(reports.take_change(1), Some((0.0, -40.0)));
         assert_eq!(reports.take_change(1), None, "the offset is reported");
-        assert!(!reports.note_painted(1, &handle), "a paint of the reported offset needs no frame");
+        assert!(!reports.note_painted(1, &handle, &path()), "a paint of the reported offset needs no frame");
     }
 
     #[test]
     fn a_paint_of_an_offset_the_steps_did_not_report_asks_for_a_frame() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(0.0);
-        reports.note_painted(1, &handle);
+        reports.note_painted(1, &handle, &path());
         handle.set_offset(point(px(0.0), px(-5.0)));
-        assert!(reports.note_painted(1, &handle));
+        assert!(reports.note_painted(1, &handle, &path()));
     }
 
     #[test]
     fn scrollers_are_reported_in_paint_order() {
         let mut reports = ScrollReports::default();
         let (first, second) = (handle_at(0.0), handle_at(0.0));
-        reports.note_painted(7, &first);
-        reports.note_painted(3, &second);
+        reports.note_painted(7, &first, &path());
+        reports.note_painted(3, &second, &path());
         first.set_offset(point(px(0.0), px(-1.0)));
         second.set_offset(point(px(0.0), px(-1.0)));
         assert_eq!(reports.changed(), vec![7, 3]);
@@ -357,14 +413,14 @@ mod tests {
     fn what_a_layout_only_pass_moved_waits_for_a_paint() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(-100.0);
-        reports.note_painted(1, &handle);
+        reports.note_painted(1, &handle, &path());
 
         reports.begin_pass();
         handle.set_offset(point(px(0.0), px(-150.0)));
         reports.note_laid_out(1);
         assert!(reports.changed().is_empty(), "the steps report the offset the pass began with");
 
-        assert!(reports.note_painted(1, &handle), "the paint shows an offset nobody reported");
+        assert!(reports.note_painted(1, &handle, &path()), "the paint shows an offset nobody reported");
         assert_eq!(reports.take_change(1), Some((0.0, -150.0)));
     }
 
@@ -372,7 +428,7 @@ mod tests {
     fn a_write_after_a_layout_only_pass_is_reported_as_it_stands() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(-100.0);
-        reports.note_painted(1, &handle);
+        reports.note_painted(1, &handle, &path());
 
         reports.begin_pass();
         handle.set_offset(point(px(0.0), px(-150.0)));
@@ -412,7 +468,7 @@ mod tests {
     fn two_layout_only_passes_with_no_write_between_report_what_the_first_began_with() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(-100.0);
-        reports.note_painted(1, &handle);
+        reports.note_painted(1, &handle, &path());
 
         reports.begin_pass();
         handle.set_offset(point(px(0.0), px(-150.0)));
@@ -422,7 +478,7 @@ mod tests {
         reports.note_laid_out(1);
 
         assert!(reports.changed().is_empty(), "the offset before either pass is still the reported one");
-        assert!(reports.note_painted(1, &handle));
+        assert!(reports.note_painted(1, &handle, &path()));
         assert_eq!(reports.take_change(1), Some((0.0, -200.0)));
     }
 
@@ -430,7 +486,7 @@ mod tests {
     fn a_write_between_two_layout_only_passes_is_not_hidden_by_the_second() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(-100.0);
-        reports.note_painted(1, &handle);
+        reports.note_painted(1, &handle, &path());
 
         reports.begin_pass();
         handle.set_offset(point(px(0.0), px(-150.0)));
@@ -447,5 +503,21 @@ mod tests {
             "the write is a change: the handle began the second pass at -300, not at the reported -100"
         );
         assert_eq!(reports.take_change(1), Some((0.0, -300.0)));
+    }
+
+    #[test]
+    fn what_the_window_listens_for_decides_which_scrollers_report() {
+        let types = |listed: &[&str]| listed.iter().map(|listed| listed.to_string()).collect::<Vec<_>>();
+        assert_eq!(Reporting::of_window_types(&types(&["click"])), Reporting::default());
+        assert_eq!(
+            Reporting::of_window_types(&types(&["scroll"])),
+            Reporting { viewport: true, every: false },
+            "a bubble listener on window or document hears the viewport and no element"
+        );
+        assert_eq!(
+            Reporting::of_window_types(&types(&["scrollCapture"])),
+            Reporting { viewport: true, every: true },
+            "a capture listener hears every scroller, the viewport's included"
+        );
     }
 }
