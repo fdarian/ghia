@@ -30,12 +30,15 @@ const OFF = [250, 230] as const
 
 const V4_PROPERTY =
   "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to"
+/** Tailwind v4's bare `transition`: the colours and what else a hover may change, the opacity, the shadow, the transform. */
+const V4_BARE_PROPERTY = `${V4_PROPERTY}, opacity, box-shadow, transform, translate, scale, rotate, filter, -webkit-backdrop-filter, backdrop-filter, display, content-visibility, overlay, pointer-events`
 const V3_PROPERTY = "color, background-color, border-color, text-decoration-color, fill, stroke"
 const V4_TIMING = "var(--tw-ease, var(--default-transition-timing-function))"
 const V4_DURATION = "var(--tw-duration, var(--default-transition-duration))"
 
 /** `transition-colors` as v4 writes it: the duration and the timing function come from custom properties. */
 const V4 = { transitionProperty: V4_PROPERTY, transitionTimingFunction: V4_TIMING, transitionDuration: V4_DURATION }
+const V4_BARE = { transitionProperty: V4_BARE_PROPERTY, transitionTimingFunction: V4_TIMING, transitionDuration: V4_DURATION }
 const V3 = { transitionProperty: V3_PROPERTY, transitionTimingFunction: "cubic-bezier(0.4, 0, 0.2, 1)", transitionDuration: `${DURATION}ms` }
 
 const SHEET = `
@@ -84,7 +87,7 @@ const TAILWIND_V4 = String.raw`
   }
 `
 
-type Variant = "v4" | "v3" | "sheet" | "tw4" | "tw4-sets-var" | "tw4-clear" | "tw4-ancestor" | "icon" | "icon-own" | "icon-fill" | "gradient" | "all"
+type Variant = "v4" | "v3" | "sheet" | "tw4" | "tw4-sets-var" | "tw4-clear" | "tw4-ancestor" | "icon" | "icon-own" | "icon-fill" | "gradient" | "all" | "v4-bare"
 
 const REST = "#223344"
 const TINT = "#443322"
@@ -143,7 +146,9 @@ function Row(props: { index: number; variant: Variant; seen: string[]; tint: boo
   const style =
     props.variant === "v3"
       ? { ...base, ...V3 }
-      : props.variant === "all"
+      : props.variant === "v4-bare"
+        ? { ...base, ...V4_BARE }
+        : props.variant === "all"
         ? { ...base, transition: `all ${DURATION}ms linear` }
         : props.variant === "gradient"
           ? {
@@ -286,7 +291,7 @@ async function pictureAt(variant: Variant, patch: boolean, instant: (typeof INST
   }
 }
 
-const PATCHED: Variant[] = ["v4", "v3", "sheet", "tw4", "icon", "icon-own", "icon-fill"]
+const PATCHED: Variant[] = ["v4", "v3", "sheet", "tw4", "icon", "icon-own", "icon-fill", "all", "v4-bare"]
 
 describeNative("a hover whose element has Tailwind's transition-colors", { timeout: TIMEOUT }, () => {
   for (const variant of PATCHED) {
@@ -359,7 +364,7 @@ describeNative("a hover whose element has Tailwind's transition-colors", { timeo
     }
   })
 
-  for (const variant of ["all", "gradient", "tw4-sets-var", "tw4-clear", "tw4-ancestor"] as const) {
+  for (const variant of ["gradient", "tw4-sets-var", "tw4-clear", "tw4-ancestor"] as const) {
     unverified(`stays a frame built whole with ${variant}`, async () => {
       const root = await open(variant, true)
       try {
@@ -371,10 +376,10 @@ describeNative("a hover whose element has Tailwind's transition-colors", { timeo
   }
 
   for (const instant of INSTANTS.filter((instant) => ["enter-6", "enter-12", "leave-6"].includes(instant.name))) {
-    // Frames built whole that show what patching off shows: a gradient whose custom property the hover sets, `all`, a hover
+    // Frames built whole that show what patching off shows: a gradient whose custom property the hover sets, a hover
     // that sets `--x` (`tw4-sets-var`), one whose `var()` text resolves to transparent (`tw4-clear`) and one under an ancestor that
     // sets a theme colour in a state (`tw4-ancestor`: the custom properties of the row are not known).
-    for (const variant of ["gradient", "all", "tw4-sets-var", "tw4-clear", "tw4-ancestor"] as const) {
+    for (const variant of ["gradient", "tw4-sets-var", "tw4-clear", "tw4-ancestor"] as const) {
       it(`shows what patching off shows at ${instant.name}, with ${variant}`, async () => {
         const on = await pictureAt(variant, true, instant)
         const off = await pictureAt(variant, false, instant)

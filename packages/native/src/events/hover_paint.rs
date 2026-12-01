@@ -285,9 +285,9 @@ fn paints_only(style: &StyleDesc, states: PointerStates) -> bool {
 /// an opacity, a transform or a shadow starts as a frame that re-layers or paints another operation,
 /// and a size or a position is no paint.
 ///
-/// A colour that `color` changes below the element starts no transition there that is not a colour's: no
-/// transition of Ghia runs on an inherited colour, and a browser starts a run of `color` itself
-/// (`docs/fork/motion.md`), so what is below is not asked.
+/// A `color` that changes starts no transition below the element that is not a colour's: a descendant that inherits
+/// it starts none of its own (`a_parents_new_colour_is_not_a_change_of_an_unset_color`), and a browser starts a run of
+/// `color` there, so no element below is asked.
 fn transitions_stay_colours(off: &StyleDesc, on: &StyleDesc) -> bool {
     let changed = changed_non_colours(off, on);
     crate::motion::transitions_start_only_colours(off, &changed) && crate::motion::transitions_start_only_colours(on, &changed)

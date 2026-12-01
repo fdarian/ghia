@@ -2,9 +2,10 @@
 /**
  * A hover that only paints and whose element declares a transition that runs on colours is drawn by patch frames: the hover
  * is a patch that builds the root (which starts the transition), and every tick of the run builds it again, as a tick of
- * a CSS transition on a page that was built whole (`events/hover_paint.rs`, patch-frames.md "Hover patches"). A transition that can
- * run on more than a colour (`all`, `opacity`) leaves the hover to a frame built whole. What the page shows is what patching
- * off draws at the same instant, and the events of the run fire when they are due.
+ * a CSS transition on a page that was built whole (`events/hover_paint.rs`, patch-frames.md "Hover patches"). A transition starts
+ * only for a property the hover changes and the list names, so a list that names more than colours (`all`, `opacity`) is no reason
+ * for a hover of colours: it starts a transition of the colour, or none. A hover that changes an opacity that the list names is a
+ * frame built whole. What the page shows is what patching off draws at the same instant, and the events of the run fire when they are due.
  */
 
 import fs from "fs"
@@ -30,13 +31,14 @@ const ON = [20, 60] as const
 const OFF = [250, 230] as const
 
 /** The transition of a row, and what its hover changes. */
-type Variant = "background" | "colour" | "all" | "opacity" | "child" | "none"
+type Variant = "background" | "colour" | "all" | "opacity" | "all-opacity" | "child" | "none"
 
 const TRANSITIONS: Record<Variant, string | undefined> = {
   background: `background-color ${DURATION}ms linear`,
   colour: `color ${DURATION}ms linear, background-color ${DURATION}ms linear`,
   all: `all ${DURATION}ms linear`,
   opacity: `opacity ${DURATION}ms linear`,
+  "all-opacity": `all ${DURATION}ms linear`,
   child: undefined,
   none: undefined,
 }
@@ -77,7 +79,9 @@ function Row(props: { index: number; variant: Variant; seen: string[]; tint?: bo
           transition: TRANSITIONS.colour,
           hover: { color: "#ff0000", backgroundColor: "#664422" },
         }
-      : {
+      : props.variant === "all-opacity"
+        ? { width: 150, height: ROW, flexShrink: 0, backgroundColor: REST, opacity: 0.5, transition: TRANSITIONS["all-opacity"], hover: { opacity: 0.8 } }
+        : {
           width: 150,
           height: ROW,
           flexShrink: 0,
@@ -209,7 +213,7 @@ async function pictureAt(variant: Variant, patch: boolean, instant: (typeof INST
 }
 
 describeNative("a hover whose element transitions colours", { timeout: TIMEOUT }, () => {
-  for (const variant of ["background", "colour", "child"] as const) {
+  for (const variant of ["background", "colour", "all", "child"] as const) {
     // A group is a frame built whole (`uses_groups`): what the `child` rows show is the same as with patching off, and no count is pinned.
     (variant === "child" ? it.skip : unverified)(`is a patched frame, then a patched frame for every tick of the run, and likewise for the leave, with ${variant}`, async () => {
       const root = await open(variant, true)
@@ -301,26 +305,49 @@ describeNative("a hover whose element transitions colours", { timeout: TIMEOUT }
     })
   }
 
-  for (const variant of ["all", "opacity"] as const) {
-    unverified(`stays a frame built whole when the transition can run on more than a colour, with ${variant}`, async () => {
-      const root = await open(variant, true)
-      const renderer = root.renderer
-      try {
-        const enter = frames(renderer, () => move(renderer, ...ON))
-        expect(enter.painted, "the hover is a frame built whole").toBeGreaterThan(0)
-      } finally {
-        root.unmount()
-      }
-    })
+  unverified("stays a frame built whole when the hover changes an opacity that the list names", async () => {
+    const root = await open("all-opacity", true)
+    const renderer = root.renderer
+    try {
+      const enter = frames(renderer, () => move(renderer, ...ON))
+      expect(enter.painted, "the hover is a frame built whole").toBeGreaterThan(0)
+    } finally {
+      root.unmount()
+    }
+  })
 
-    it(`shows what patching off shows when the transition can run on more than a colour, with ${variant}`, async () => {
-      for (const instant of INSTANTS.filter((instant) => ["enter-6", "leave-6"].includes(instant.name))) {
-        const on = await pictureAt(variant, true, instant)
-        const off = await pictureAt(variant, false, instant)
-        expect(on.shown === off.shown, instant.name).toBe(true)
-      }
-    })
-  }
+  it("shows what patching off shows when the hover changes an opacity that the list names", async () => {
+    for (const instant of INSTANTS.filter((instant) => ["enter-6", "leave-6"].includes(instant.name))) {
+      const on = await pictureAt("all-opacity", true, instant)
+      const off = await pictureAt("all-opacity", false, instant)
+      expect(on.shown === off.shown, instant.name).toBe(true)
+    }
+  })
+
+  unverified("is a patched frame with no run when the list names no property the hover changes", async () => {
+    const seen: string[] = []
+    const root = await open("opacity", true, seen)
+    const renderer = root.renderer
+    try {
+      const enter = frames(renderer, () => move(renderer, ...ON))
+      expect(enter.patched, "the hover").toBeGreaterThanOrEqual(1)
+      expect(enter.painted, "no frame is built whole").toBe(0)
+      const after = frames(renderer, () => elapse(renderer, FRAME * 6))
+      expect(after.patched, "a hover that starts no transition asks for no tick").toBe(0)
+      renderer.dispatchNativeEvents()
+      expect(seen, "no transition ran").toEqual([])
+    } finally {
+      root.unmount()
+    }
+  })
+
+  it("shows what patching off shows when the list names no property the hover changes", async () => {
+    for (const instant of INSTANTS.filter((instant) => ["enter", "enter-6", "leave-6"].includes(instant.name))) {
+      const on = await pictureAt("opacity", true, instant)
+      const off = await pictureAt("opacity", false, instant)
+      expect(on.shown === off.shown, instant.name).toBe(true)
+    }
+  })
 
   unverified("keeps a hover with no transition a patched frame, as it was", async () => {
     const root = await open("none", true)
