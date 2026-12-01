@@ -1321,6 +1321,32 @@ what the frame shown cut moved by the offset would be. So for each row it makes 
   too, because it unions its box into the content mask of every open group, so an empty rectangle at a point still widens a group to the point and a skipped
   run would keep the old point where a build has the new one. Measured (mailbox proxy, `PHASE=scroll A11Y=0`, 3 runs each, translated ticks of the
   div scroller): 6.30 to 6.37M instructions before, 5.45 to 5.46M after; the plain list is unchanged (3.4M), it paints no row beyond its clip.
+- **The scene does not replay what such a row holds either.** A run the translate leaves unwritten is flagged (`ScrollRun::unpainted`, cleared for every
+  run at the start of the next translate, so only the translate that found it hidden says so), and after the splices (which move the operations of the roots
+  that stay, and build the ones that come in unflagged) `Scene::rebuild_moved(unpainted)` is given the ranges of the flagged runs. It makes the scene again from the
+  log as before and, for each range, only counts its operations as replayed (`rebuilt`, whose total is asserted) instead of putting them in. The operations stay in
+  the log, which a later translate that brings the root back overwrites from its recording, and `rebuild_from_operations` (the slots of a patch) still replays all
+  of them. Why nothing observable changes: what the frame holds of a hidden root is operations that draw nothing and order nothing
+  (`PaintOperation::changes_no_pixel_or_order`, the same test the write asserts: a primitive the mask clips away, a pending glyph, empty layers, marks), and
+  replaying such an operation puts nothing in a typed vector, takes no draw order from the bounds tree (so the order log, `bounds_inserts` and the sort are the
+  same), opens nothing a primitive is ordered by and leaves the group, layer, text-clip and replaced-mask stacks as they were because the range is balanced
+  (`operations_are_balanced`, asserted in debug builds with the rest). A run with a group, a native surface, a surface or a `WidenGroups` is `Unsaid`, so never hidden.
+  Nothing indexes the rebuilt vectors by an operation's place after a `rebuild_moved`: `op_slots` is not made by it (it is made by `rebuild_from_operations`
+  with `track`, which skips nothing, and asserts it), damage works from the extents of what was written before the rebuild, a sprite's atlas tile and a pending
+  glyph live in the operation and not in the vectors, and hit testing and the accessibility tree read hitboxes and nodes. Counted in zed's
+  `ScrollPatchCounters::roots_unpainted` and `operations_unplayed` (not in the napi counters, so the perf gate's counts are unchanged). The tests are
+  `roots_the_scene_does_not_replay_come_back_into_view_as_the_frame_built_whole_after_many_translates` (`scroll_patch_div_tests`: down, back and down again, compared with the
+  frame built whole at every step) and `a_scene_made_again_without_the_operations_of_a_clipped_away_root_is_the_scene_that_replays_them` (`scene`).
+- **What a hidden root still costs, and why it is not skipped.** The hitboxes are put (a hitbox is not covered by the reach of the operations: an element that
+  paints nothing still has one that the pointer can be on, and a hit test and the verifier's reachable hitboxes must equal a whole build), `scrolled_to` and its
+  handles (the text layouts and scroll handles a root holds outside the frame, read by the next bounds read), the root's tape shift and the verdict
+  (`would_place`: a root whose key or clips no longer fit the place is built, and only a build says what a hidden root's hitboxes are then). What was
+  not needed is made lazy: `plan_div_moves` no longer makes the map of every hitbox of the frame for each translate, only for the root that a stacking context
+  took the hitboxes of, one that comes in or one that leaves (a root whose run holds its hitboxes, in order, is put by the range as a row of a list is, which
+  `plan_run_move` checks by id), and the hitboxes no root holds are found by one scan for their ids (`hitboxes_with_ids`).
+  Measured (mailbox proxy, `PHASE=scroll A11Y=0`, 2 runs each, instructions per tick): the `div` scroller's translates 5.01M to 4.29M (pure moves) and
+  11.75M to 11.21M (rows come in and go), the plain list unchanged (3.4M and 6.3M); the scene's replay is now what the list's is (1.39M), and the roots'
+  hitboxes, the verdict and the plan (about 0.25M more than the list's for 30 roots instead of 11) are what a hidden root still costs.
 - **The hitboxes.** `Hitbox::relocated` of the recorded hitboxes with the total delta and the prepaint mask, keeping the id and the parent
   of the one in the frame. `hitboxes_changed` and the hit test at the pointer are redone (`mouse_hit_test`), as a draw does; the cursor
   is asked again.
