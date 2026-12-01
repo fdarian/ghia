@@ -1,76 +1,151 @@
-// Runs one input phase of ghia-bench's harness against a live window and prints what it costs, split by thread.
-//   bun mailbox-scroll-hover/live-phase.ts <pid> [hover|scroll|idle|own:path|own:row|own:out ...]      (default: hover)
-// `own:<mode>` posts with live-poster.ts instead of the harness (mode path = the harness's hover path; row = moves inside one row,
-// so the pointer never crosses a row; out = moves over the title bar's band). EVENTS=480 and RATE=120 set their count and rate.
-// <pid> is a process you started (`live.tsx` here, with `focus: false`); the harness posts its events with CGEventPostToPid to that
-// pid and nothing else, takes no screenshot (no --capture) and does not move the real cursor.
+// Runs input phases of ghia-bench's harness against a live window and prints what they cost, split by thread and by CPU tier.
+//   bun mailbox-scroll-hover/live-phase.ts <pid> [phase[@label] ...]      (default: hover)
+// phase is idle | scroll | hover | type | navigate (the harness's own, run with the same `benchhelper phase` arguments bench.ts uses)
+// or own:path | own:row | own:out (posted with live-poster.ts instead of the harness; EVENTS=480 and RATE=120 set their count and rate).
+// `@label` only names the run in the output and the JSONL ("type@first"). The harness's bench order for one process is
+//   idle scroll hover type@first navigate@first type@2 navigate@2 type@steady navigate@steady
+// <pid> is a process you started (`live.tsx` here with `focus: false`, or a bench app launched with benchhelper launch); the
+// harness posts its events with CGEventPostToPid to that pid and nothing else, takes no screenshot and does not move the real cursor.
 //   GHIA_BENCH_HELPER  path of ghia-bench's harness/bin/benchhelper (default: ~/code/fdarian/ghia-bench/harness/bin/benchhelper)
-//   IDLE_SECONDS=10        length of an idle phase
-//   POLL_MS=10         how often the threads' CPU times and the instructions are read
+//   IDLE_SECONDS=10    length of an idle phase (the bench's)
+//   POLL_MS=50         how often the threads' counters are read; a sampler perturbs what it measures, so keep it coarse
 //   BUCKET_MS=250      width of the buckets of the instructions timeline (0 turns it off)
-// Output: the phase's ri_instructions (from the harness's own before/after samples, as the bench reports them), then each thread's
-// user+system CPU time between the same two instants. A thread's share of the instructions is its share of the CPU time; that is an
-// estimate (IPC differs between threads), proc_pid_rusage has no per-thread instructions.
+//   JSONL=<path>       append one raw record per phase (every thread, every tier, process totals, reconciliation)
+//   RUN_META='{"app":"ghia","pair":1}'  merged into every JSONL record
+//   PHASE_LOG=<path>   append "name t0 t1 cpu_ms=.. main_ms=.. instr_m=.." per phase (seconds on the mach_absolute_time clock)
+// Per thread and tier (tier 0 = Super, 1 = Performance on an M-series Pro/Max with Super cores), from
+// proc_pidinfo(PROC_PIDTHREADCOUNTS): instructions, cycles, CPU time, energy. Process totals come from proc_pid_rusage
+// (RUSAGE_INFO_V6) read at the same instants. A thread that exits during a phase (JIT workers do) keeps its last polled
+// value; what it did after its last poll, and threads born and dead between two polls, show up as the reconciliation gap.
 import { dlopen, ptr } from "bun:ffi"
 import { appendFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { homedir, loadavg } from "node:os"
 
 const pid = Number(process.argv[2])
-if (!Number.isInteger(pid) || pid <= 0) throw new Error("usage: live-phase.ts <pid> [phase ...]")
+if (!Number.isInteger(pid) || pid <= 0) throw new Error("usage: live-phase.ts <pid> [phase[@label] ...]")
 const phases = process.argv.length > 3 ? process.argv.slice(3) : ["hover"]
 const helper = process.env.GHIA_BENCH_HELPER ?? `${homedir()}/code/fdarian/ghia-bench/harness/bin/benchhelper`
-const POLL_MS = Number(process.env.POLL_MS ?? "10")
+const POLL_MS = Number(process.env.POLL_MS ?? "50")
 const BUCKET_MS = Number(process.env.BUCKET_MS ?? "250")
+const IDLE_SECONDS = process.env.IDLE_SECONDS ?? "10"
+const runMeta: Record<string, unknown> = process.env.RUN_META ? JSON.parse(process.env.RUN_META) : {}
 
+const PROC_PIDTASKINFO = 4
 const PROC_PIDLISTTHREADIDS = 28
 const PROC_PIDTHREADID64INFO = 15
+const PROC_PIDTHREADCOUNTS = 34
 const THREADINFO_SIZE = 112
+const TASKINFO_SIZE = 96
 const libSystem = dlopen("/usr/lib/libSystem.B.dylib", {
   proc_pidinfo: { args: ["i32", "i32", "u64", "ptr", "i32"], returns: "i32" },
   mach_absolute_time: { args: [], returns: "u64" },
   mach_timebase_info: { args: ["ptr"], returns: "i32" },
   proc_pid_rusage: { args: ["i32", "i32", "ptr"], returns: "i32" },
 })
-// <sys/resource.h>: offsetof(struct rusage_info_v4, ri_instructions) = 248, sizeof = 296.
-const RUSAGE_INFO_V4 = 4
-const RI_INSTRUCTIONS = 248
-const rusageBuffer = new BigUint64Array(296 / 8)
-const rusageView = new DataView(rusageBuffer.buffer)
-function readInstructions(): number {
-  if (libSystem.symbols.proc_pid_rusage(pid, RUSAGE_INFO_V4, ptr(rusageBuffer)) !== 0) throw new Error(`proc_pid_rusage failed for ${pid}`)
-  return Number(rusageView.getBigUint64(RI_INSTRUCTIONS, true))
-}
 const timebase = new Uint32Array(2)
 libSystem.symbols.mach_timebase_info(ptr(timebase))
-const ticksToNs = (ticks: bigint) => Number((ticks * BigInt(timebase[0]!)) / BigInt(timebase[1]!))
+const ticksToNs = (ticks: number | bigint) => Number((BigInt(ticks) * BigInt(timebase[0]!)) / BigInt(timebase[1]!))
 const nowNs = () => ticksToNs(libSystem.symbols.mach_absolute_time())
 
-type ThreadTimes = { name: string; cpuNs: number }
-type Snapshot = { tNs: number; instructions: number; threads: Map<string, ThreadTimes> }
+// <sys/resource.h> struct rusage_info_v6 (RUSAGE_INFO_V6 = 6, 464 bytes); offsets checked with offsetof against the SDK header.
+const RUSAGE_INFO_V6 = 6
+const RUSAGE_SIZE = 464
+// kind: "ticks" are mach absolute time (converted to ns), "count" are plain counters.
+const RUSAGE_FIELDS = {
+  userNs: { offset: 16, kind: "ticks" },
+  systemNs: { offset: 24, kind: "ticks" },
+  pkgIdleWakeups: { offset: 32, kind: "count" },
+  interruptWakeups: { offset: 40, kind: "count" },
+  qosDefaultNs: { offset: 160, kind: "ticks" },
+  qosMaintenanceNs: { offset: 168, kind: "ticks" },
+  qosBackgroundNs: { offset: 176, kind: "ticks" },
+  qosUtilityNs: { offset: 184, kind: "ticks" },
+  qosLegacyNs: { offset: 192, kind: "ticks" },
+  qosUserInitiatedNs: { offset: 200, kind: "ticks" },
+  qosUserInteractiveNs: { offset: 208, kind: "ticks" },
+  instructions: { offset: 248, kind: "count" },
+  cycles: { offset: 256, kind: "count" },
+  runnableNs: { offset: 288, kind: "ticks" },
+  superUserNs: { offset: 304, kind: "ticks" },
+  superSystemNs: { offset: 312, kind: "ticks" },
+  superInstructions: { offset: 320, kind: "count" },
+  superCycles: { offset: 328, kind: "count" },
+  energyNj: { offset: 336, kind: "count" },
+  superEnergyNj: { offset: 344, kind: "count" },
+} as const
+type ProcessField = keyof typeof RUSAGE_FIELDS | "contextSwitches"
+type ProcessTotals = Record<ProcessField, number>
+const PROCESS_FIELDS = [...(Object.keys(RUSAGE_FIELDS) as (keyof typeof RUSAGE_FIELDS)[]), "contextSwitches" as const]
+
+const rusageBuffer = new ArrayBuffer(RUSAGE_SIZE)
+const rusageView = new DataView(rusageBuffer)
+const rusageAddress = ptr(rusageBuffer)
+const taskBuffer = new ArrayBuffer(TASKINFO_SIZE)
+const taskView = new DataView(taskBuffer)
+const taskAddress = ptr(taskBuffer)
+function readProcess(): ProcessTotals {
+  if (libSystem.symbols.proc_pid_rusage(pid, RUSAGE_INFO_V6, rusageAddress) !== 0) throw new Error(`proc_pid_rusage failed for ${pid}`)
+  if (libSystem.symbols.proc_pidinfo(pid, PROC_PIDTASKINFO, 0n, taskAddress, TASKINFO_SIZE) !== TASKINFO_SIZE) throw new Error(`proc_pidinfo(PROC_PIDTASKINFO) failed for ${pid}`)
+  const totals = {} as ProcessTotals
+  for (const field of Object.keys(RUSAGE_FIELDS) as (keyof typeof RUSAGE_FIELDS)[]) {
+    const spec = RUSAGE_FIELDS[field]
+    const raw = rusageView.getBigUint64(spec.offset, true)
+    totals[field] = spec.kind === "ticks" ? ticksToNs(raw) : Number(raw)
+  }
+  // struct proc_taskinfo: pti_csw at offset 80, a task-wide counter that keeps the context switches of exited threads.
+  totals.contextSwitches = taskView.getInt32(80, true)
+  return totals
+}
+
+// PROC_PIDTHREADCOUNTS (34) is not in the public SDK headers (xnu bsd/sys/proc_info_private.h). Layout, confirmed against
+// proc_pid_rusage totals: struct proc_threadcounts { u16 ptc_len (tier count); u16 reserved; u32 reserved; then ptc_len x
+// struct proc_threadcounts_data { u64 instructions, cycles, user_time_mach, system_time_mach, energy_nj } }.
+const TIER_STRIDE = 40
+const MAX_TIERS = 4
+const TIER_NAMES = ["Super", "Perf", "Tier2", "Tier3"]
+type Tier = { instructions: number; cycles: number; cpuNs: number; energyNj: number }
+type ThreadSample = { name: string; tiers: Tier[] }
+type Snapshot = { tNs: number; process: ProcessTotals; threads: Map<string, ThreadSample> }
 
 const idBuffer = new BigUint64Array(1024)
+const idAddress = ptr(idBuffer)
 const infoBuffer = new ArrayBuffer(THREADINFO_SIZE)
 const infoView = new DataView(infoBuffer)
 const infoAddress = ptr(infoBuffer)
+const countsBuffer = new ArrayBuffer(8 + MAX_TIERS * TIER_STRIDE)
+const countsView = new DataView(countsBuffer)
+const countsAddress = ptr(countsBuffer)
+const decoder = new TextDecoder()
 
 function snapshot(): Snapshot {
   const tNs = nowNs()
-  const instructions = readInstructions()
-  const bytes = libSystem.symbols.proc_pidinfo(pid, PROC_PIDLISTTHREADIDS, 0n, ptr(idBuffer), idBuffer.byteLength)
+  const totals = readProcess()
+  const bytes = libSystem.symbols.proc_pidinfo(pid, PROC_PIDLISTTHREADIDS, 0n, idAddress, idBuffer.byteLength)
   if (bytes <= 0) throw new Error(`proc_pidinfo(PROC_PIDLISTTHREADIDS) failed for ${pid}`)
-  const threads = new Map<string, ThreadTimes>()
+  const threads = new Map<string, ThreadSample>()
   for (let index = 0; index < bytes / 8; index++) {
     const id = idBuffer[index]!
-    const written = libSystem.symbols.proc_pidinfo(pid, PROC_PIDTHREADID64INFO, id, infoAddress, THREADINFO_SIZE)
-    if (written !== THREADINFO_SIZE) continue
-    const user = Number(infoView.getBigUint64(0, true))
-    const system = Number(infoView.getBigUint64(8, true))
+    // A thread that exits between the listing and these reads makes them fail: it is simply not in this snapshot.
+    if (libSystem.symbols.proc_pidinfo(pid, PROC_PIDTHREADID64INFO, id, infoAddress, THREADINFO_SIZE) !== THREADINFO_SIZE) continue
+    const written = libSystem.symbols.proc_pidinfo(pid, PROC_PIDTHREADCOUNTS, id, countsAddress, countsBuffer.byteLength)
+    if (written < 8) continue
+    const tierCount = Number(countsView.getBigUint64(0, true) & 0xffffn)
+    if (tierCount > MAX_TIERS || written < 8 + tierCount * TIER_STRIDE) throw new Error(`unexpected PROC_PIDTHREADCOUNTS layout: ${tierCount} tiers in ${written} bytes`)
+    const tiers: Tier[] = []
+    for (let tier = 0; tier < tierCount; tier++) {
+      const base = 8 + tier * TIER_STRIDE
+      tiers.push({
+        instructions: Number(countsView.getBigUint64(base, true)),
+        cycles: Number(countsView.getBigUint64(base + 8, true)),
+        cpuNs: ticksToNs(countsView.getBigUint64(base + 16, true) + countsView.getBigUint64(base + 24, true)),
+        energyNj: Number(countsView.getBigUint64(base + 32, true)),
+      })
+    }
     const raw = new Uint8Array(infoBuffer, 48, 64)
     const end = raw.indexOf(0)
-    const name = new TextDecoder().decode(raw.subarray(0, end < 0 ? 64 : end))
-    threads.set(String(id), { name, cpuNs: user + system })
+    threads.set(String(id), { name: decoder.decode(raw.subarray(0, end < 0 ? 64 : end)), tiers })
   }
-  return { tNs, instructions, threads }
+  return { tNs, process: totals, threads }
 }
 
 type Procs = { tNs: number; procs: { pid: number; instructions: number; userNs: number; sysNs: number }[] }
@@ -89,79 +164,199 @@ function fromPoster(name: string, output: PosterOutput): PhaseResult {
 }
 
 const instructionsOf = (sample: Procs) => sample.procs.reduce((total, proc) => total + proc.instructions, 0)
-const cpuNsOf = (sample: Procs) => sample.procs.reduce((total, proc) => total + proc.userNs + proc.sysNs, 0)
-const nearest = (snapshots: Snapshot[], tNs: number) =>
-  snapshots.reduce((best, candidate) => (Math.abs(candidate.tNs - tNs) < Math.abs(best.tNs - tNs) ? candidate : best))
+const nearestIndex = (snapshots: Snapshot[], tNs: number) => {
+  let best = 0
+  for (let index = 1; index < snapshots.length; index++) {
+    if (Math.abs(snapshots[index]!.tNs - tNs) < Math.abs(snapshots[best]!.tNs - tNs)) best = index
+  }
+  return best
+}
 
-async function runPhase(name: string) {
+type Group = "main" | "jsc" | "other"
+const GROUP_LABELS: Record<Group, string> = { main: "main thread", jsc: "JSC/Bun helpers", other: "GPUI/Metal/other" }
+const JSC_NAME = /JIT|Heap Helper|JSC|Bun|mi-scavenger|WTF|DFG|FTL|Garbage|Marking/i
+const groupOf = (id: string, name: string, mainId: string): Group => (id === mainId ? "main" : JSC_NAME.test(name) ? "jsc" : "other")
+
+type ThreadDelta = { id: string; name: string; group: Group; exited: boolean; tiers: Tier[] }
+const zeroTier = (): Tier => ({ instructions: 0, cycles: 0, cpuNs: 0, energyNj: 0 })
+
+function threadDeltas(snapshots: Snapshot[], firstIndex: number, lastIndex: number, mainId: string): ThreadDelta[] {
+  const first = snapshots[firstIndex]!
+  const last = snapshots[lastIndex]!
+  // The latest value polled anywhere in the window: a thread that exited keeps the last one it was seen with.
+  const latest = new Map<string, ThreadSample>()
+  for (let index = firstIndex; index <= lastIndex; index++) {
+    for (const [id, sample] of snapshots[index]!.threads) latest.set(id, sample)
+  }
+  const deltas: ThreadDelta[] = []
+  for (const [id, after] of latest) {
+    const before = first.threads.get(id)
+    const tiers = after.tiers.map((tier, index) => {
+      const base = before?.tiers[index] ?? zeroTier()
+      return {
+        instructions: tier.instructions - base.instructions,
+        cycles: tier.cycles - base.cycles,
+        cpuNs: tier.cpuNs - base.cpuNs,
+        energyNj: tier.energyNj - base.energyNj,
+      }
+    })
+    deltas.push({ id, name: after.name, group: groupOf(id, after.name, mainId), exited: !last.threads.has(id), tiers })
+  }
+  return deltas
+}
+
+const sumTiers = (tiers: Tier[]): Tier =>
+  tiers.reduce((total, tier) => ({
+    instructions: total.instructions + tier.instructions,
+    cycles: total.cycles + tier.cycles,
+    cpuNs: total.cpuNs + tier.cpuNs,
+    energyNj: total.energyNj + tier.energyNj,
+  }), zeroTier())
+const addTiers = (a: Tier[], b: Tier[]): Tier[] => {
+  const length = Math.max(a.length, b.length)
+  return Array.from({ length }, (_, index) => sumTiers([a[index] ?? zeroTier(), b[index] ?? zeroTier()]))
+}
+
+const ipc = (tier: Tier) => (tier.cycles > 0 ? (tier.instructions / tier.cycles).toFixed(2) : "  - ")
+const m = (value: number) => (value / 1e6).toFixed(1)
+const cell = (tier: Tier) =>
+  `${m(tier.instructions).padStart(8)} ${m(tier.cycles).padStart(8)} ${ipc(tier).padStart(5)} ${m(tier.cpuNs).padStart(7)} ${m(tier.energyNj).padStart(7)}`
+const TIER_HEADER = `${"Minstr".padStart(8)} ${"Mcycles".padStart(8)} ${"IPC".padStart(5)} ${"cpu ms".padStart(7)} ${"mJ".padStart(7)}`
+
+function printThreadTable(deltas: ThreadDelta[], tierCount: number) {
+  const names = TIER_NAMES.slice(0, tierCount)
+  const header = names.map((name) => `${`[${name}]`.padEnd(8)} ${TIER_HEADER}`).join(" | ")
+  console.log(`  ${"thread".padEnd(44)} ${header} | ${"[all]".padEnd(8)} ${TIER_HEADER}`)
+  const totalCycles = deltas.reduce((total, delta) => total + sumTiers(delta.tiers).cycles, 0)
+  for (const group of ["main", "jsc", "other"] as Group[]) {
+    const members = deltas.filter((delta) => delta.group === group)
+    if (members.length === 0) continue
+    members.sort((a, b) => sumTiers(b.tiers).cycles - sumTiers(a.tiers).cycles)
+    const shown = members.filter((delta) => group === "main" || sumTiers(delta.tiers).cycles >= totalCycles * 0.01)
+    const rest = members.filter((delta) => !shown.includes(delta))
+    const print = (label: string, tiers: Tier[]) => {
+      const cells = Array.from({ length: tierCount }, (_, index) => `${"".padEnd(8)} ${cell(tiers[index] ?? zeroTier())}`)
+      console.log(`  ${label.padEnd(44)} ${cells.join(" | ")} | ${"".padEnd(8)} ${cell(sumTiers(tiers))}`)
+    }
+    for (const delta of shown) print(`${group} ${delta.id} ${delta.name || "(unnamed)"}${delta.exited ? " *exited" : ""}`.slice(0, 44), delta.tiers)
+    if (rest.length > 0) print(`${group} +${rest.length} smaller thread(s)`, rest.reduce((total, delta) => addTiers(total, delta.tiers), [] as Tier[]))
+    print(`== ${GROUP_LABELS[group]} (${members.length})`, members.reduce((total, delta) => addTiers(total, delta.tiers), [] as Tier[]))
+  }
+}
+
+function helperCommand(base: string): string[] {
+  if (base.startsWith("own:")) {
+    return [process.execPath, `${import.meta.dir}/live-poster.ts`, String(pid), base.slice(4), process.env.EVENTS ?? "480", process.env.RATE ?? "120"]
+  }
+  // The same arguments as bench.ts's runPhase: no --capture, and --seconds only for idle.
+  return [helper, "phase", "--pid", String(pid), "--name", base, ...(base === "idle" ? ["--seconds", IDLE_SECONDS] : [])]
+}
+
+async function runPhase(spec: string) {
+  const separator = spec.indexOf("@")
+  const base = separator < 0 ? spec : spec.slice(0, separator)
+  const label = separator < 0 ? base : spec.slice(separator + 1)
   const snapshots: Snapshot[] = []
+  snapshots.push(snapshot())
   const timer = setInterval(() => snapshots.push(snapshot()), POLL_MS)
-  const own = name.startsWith("own:")
-  const command = own
-    ? [process.execPath, `${import.meta.dir}/live-poster.ts`, String(pid), name.slice(4), process.env.EVENTS ?? "480", process.env.RATE ?? "120"]
-    : [helper, "phase", "--pid", String(pid), "--name", name, ...(name === "idle" ? ["--seconds", process.env.IDLE_SECONDS ?? "10"] : [])]
+  const own = base.startsWith("own:")
+  const command = helperCommand(base)
   const child = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" })
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   clearInterval(timer)
+  snapshots.push(snapshot())
   if (code !== 0) throw new Error(`${command.join(" ")} failed: ${stderr.trim()}`)
-  const result: PhaseResult = own ? fromPoster(name, JSON.parse(stdout)) : (JSON.parse(stdout) as PhaseResult)
+  const result: PhaseResult = own ? fromPoster(base, JSON.parse(stdout)) : (JSON.parse(stdout) as PhaseResult)
 
-  const instructions = instructionsOf(result.rusageAfter) - instructionsOf(result.rusageBefore)
+  const benchInstructions = instructionsOf(result.rusageAfter) - instructionsOf(result.rusageBefore)
   const tail = instructionsOf(result.rusageAfterTail) - instructionsOf(result.rusageAfter)
   const seconds = (result.rusageAfter.tNs - result.rusageBefore.tNs) / 1e9
-  const first = nearest(snapshots, result.rusageBefore.tNs)
-  const last = nearest(snapshots, result.rusageAfter.tNs)
-  const cpuMs = (cpuNsOf(result.rusageAfter) - cpuNsOf(result.rusageBefore)) / 1e6
-  console.log(`\n${name}: ${(instructions / 1e6).toFixed(1)}M instructions in ${seconds.toFixed(3)} s, ${result.inputs.length} inputs; the 0.5 s tail after: ${(tail / 1e6).toFixed(1)}M`)
-  console.log(`  snapshot error: before ${((first.tNs - result.rusageBefore.tNs) / 1e6).toFixed(1)} ms, after ${((last.tNs - result.rusageAfter.tNs) / 1e6).toFixed(1)} ms; ${snapshots.length} snapshots`)
+  const firstIndex = nearestIndex(snapshots, result.rusageBefore.tNs)
+  const lastIndex = nearestIndex(snapshots, result.rusageAfter.tNs)
+  const first = snapshots[firstIndex]!
+  const last = snapshots[lastIndex]!
+  const snapshotWindowSeconds = (last.tNs - first.tNs) / 1e9
+
+  const totals: ProcessTotals = {} as ProcessTotals
+  for (const field of PROCESS_FIELDS) totals[field] = last.process[field] - first.process[field]
+
+  const mainId = [...last.threads.keys()].reduce((lowest, id) => (BigInt(id) < BigInt(lowest) ? id : lowest))
+  const deltas = threadDeltas(snapshots, firstIndex, lastIndex, mainId)
+  const tierCount = Math.max(...deltas.map((delta) => delta.tiers.length))
+  const threadTotal = deltas.reduce((total, delta) => addTiers(total, delta.tiers), [] as Tier[])
+  const threadAll = sumTiers(threadTotal)
+  const mainDelta = deltas.find((delta) => delta.id === mainId)!
+  const mainAll = sumTiers(mainDelta.tiers)
+  const mainSuperShare = mainAll.cycles > 0 ? mainDelta.tiers[0]!.cycles / mainAll.cycles : 0
+  const helperCycles = deltas.filter((delta) => delta.group === "jsc").reduce((total, delta) => total + sumTiers(delta.tiers).cycles, 0)
+  const gone = deltas.filter((delta) => delta.exited)
+  const reconcile = {
+    instructions: totals.instructions - threadAll.instructions,
+    cycles: totals.cycles - threadAll.cycles,
+    energyNj: totals.energyNj - threadAll.energyNj,
+    superInstructions: totals.superInstructions - (threadTotal[0]?.instructions ?? 0),
+    superCycles: totals.superCycles - (threadTotal[0]?.cycles ?? 0),
+  }
+
+  const title = label === base ? base : `${base} (${label})`
+  console.log(`\n=== ${title}: ${m(benchInstructions)}M instructions by the harness's samples in ${seconds.toFixed(3)} s, ${result.inputs.length} inputs; the 0.5 s tail after: ${m(tail)}M`)
+  console.log(`  counters window ${snapshotWindowSeconds.toFixed(3)} s (snapshot error: before ${((first.tNs - result.rusageBefore.tNs) / 1e6).toFixed(1)} ms, after ${((last.tNs - result.rusageAfter.tNs) / 1e6).toFixed(1)} ms); ${snapshots.length} snapshots every ${POLL_MS} ms`)
 
   if (BUCKET_MS > 0) {
-    const inside = snapshots.filter((candidate) => candidate.tNs >= first.tNs && candidate.tNs <= last.tNs)
     const buckets: number[] = []
-    for (let index = 1; index < inside.length; index++) {
-      const bucket = Math.floor((inside[index]!.tNs - first.tNs) / 1e6 / BUCKET_MS)
-      buckets[bucket] = (buckets[bucket] ?? 0) + (inside[index]!.instructions - inside[index - 1]!.instructions)
+    for (let index = firstIndex + 1; index <= lastIndex; index++) {
+      const bucket = Math.floor((snapshots[index]!.tNs - first.tNs) / 1e6 / BUCKET_MS)
+      buckets[bucket] = (buckets[bucket] ?? 0) + (snapshots[index]!.process.instructions - snapshots[index - 1]!.process.instructions)
     }
     console.log(`  timeline, M instructions per ${BUCKET_MS} ms: ${Array.from(buckets, (value) => ((value ?? 0) / 1e6).toFixed(0)).join(" ")}`)
   }
 
-  const rows: { id: string; name: string; ms: number }[] = []
-  for (const [id, after] of last.threads) {
-    const before = first.threads.get(id)
-    rows.push({ id, name: after.name, ms: (after.cpuNs - (before?.cpuNs ?? 0)) / 1e6 })
+  printThreadTable(deltas, tierCount)
+
+  const pipc = totals.cycles > 0 ? (totals.instructions / totals.cycles).toFixed(2) : "-"
+  const superIpc = totals.superCycles > 0 ? (totals.superInstructions / totals.superCycles).toFixed(2) : "-"
+  console.log("  process (proc_pid_rusage v6, same instants):")
+  console.log(`    instructions ${m(totals.instructions)}M  cycles ${m(totals.cycles)}M  IPC ${pipc};  Super: ${m(totals.superInstructions)}M instr ${m(totals.superCycles)}M cycles IPC ${superIpc}, ${((totals.superCycles / totals.cycles) * 100).toFixed(1)}% of cycles`)
+  console.log(`    cpu ${m(totals.userNs + totals.systemNs)} ms (user ${m(totals.userNs)} system ${m(totals.systemNs)})  runnable ${m(totals.runnableNs)} ms  energy ${m(totals.energyNj)} mJ (Super ${m(totals.superEnergyNj)})`)
+  console.log(`    qos cpu ms: interactive ${m(totals.qosUserInteractiveNs)} initiated ${m(totals.qosUserInitiatedNs)} default ${m(totals.qosDefaultNs)} utility ${m(totals.qosUtilityNs)} background ${m(totals.qosBackgroundNs)} maintenance ${m(totals.qosMaintenanceNs)} legacy ${m(totals.qosLegacyNs)}`)
+  console.log(`    context switches ${totals.contextSwitches}  interrupt wakeups ${totals.interruptWakeups}  pkg idle wakeups ${totals.pkgIdleWakeups}`)
+  console.log(`  main thread: ${m(mainAll.cycles)}M cycles, IPC ${ipc(mainAll)}, Super share of its cycles ${(mainSuperShare * 100).toFixed(1)}%;  JSC/Bun helper threads: ${m(helperCycles)}M cycles`)
+  const gap = (value: number, whole: number) => `${m(value)}M (${whole > 0 ? ((value / whole) * 100).toFixed(1) : "-"}%)`
+  console.log(`  reconciliation, process minus sum of polled threads: instructions ${gap(reconcile.instructions, totals.instructions)}, cycles ${gap(reconcile.cycles, totals.cycles)}, Super cycles ${gap(reconcile.superCycles, totals.superCycles)}, energy ${gap(reconcile.energyNj, totals.energyNj)}; ${gone.length} thread(s) exited during the window${gone.length > 0 ? ` (${gone.map((delta) => delta.name || delta.id).join(", ")})` : ""}`)
+
+  const jsonl = process.env.JSONL
+  if (jsonl) {
+    const record = {
+      ...runMeta,
+      phase: base,
+      label,
+      pid,
+      tNsBefore: result.rusageBefore.tNs,
+      tNsAfter: result.rusageAfter.tNs,
+      seconds,
+      counterSeconds: snapshotWindowSeconds,
+      inputs: result.inputs.length,
+      benchInstructions,
+      tailInstructions: tail,
+      snapshots: snapshots.length,
+      pollMs: POLL_MS,
+      loadAverage: loadavg(),
+      mainId,
+      process: totals,
+      main: { cycles: mainAll.cycles, instructions: mainAll.instructions, superCycles: mainDelta.tiers[0]!.cycles },
+      helperCycles,
+      reconcile,
+      threads: deltas,
+    }
+    appendFileSync(jsonl, JSON.stringify(record) + "\n")
   }
-  const total = rows.reduce((sum, row) => sum + row.ms, 0)
-  rows.sort((a, b) => b.ms - a.ms)
+
   const phaseLog = process.env.PHASE_LOG
   if (phaseLog) {
-    // Seconds on the mach_absolute_time clock, the one a GPUI_GPU_TIMES line starts with.
-    const mainThread = [...last.threads.keys()].reduce((lowest, id) => (BigInt(id) < BigInt(lowest) ? id : lowest))
-    const mainMs = rows.find((row) => row.id === mainThread)!.ms
-    const line = `${name} ${(result.rusageBefore.tNs / 1e9).toFixed(6)} ${(result.rusageAfter.tNs / 1e9).toFixed(6)} cpu_ms=${total.toFixed(1)} main_ms=${mainMs.toFixed(1)} instr_m=${(instructions / 1e6).toFixed(1)}\n`
+    const cpuMs = deltas.reduce((total, delta) => total + sumTiers(delta.tiers).cpuNs, 0) / 1e6
+    const line = `${base} ${(result.rusageBefore.tNs / 1e9).toFixed(6)} ${(result.rusageAfter.tNs / 1e9).toFixed(6)} cpu_ms=${cpuMs.toFixed(1)} main_ms=${(mainAll.cpuNs / 1e6).toFixed(1)} instr_m=${(benchInstructions / 1e6).toFixed(1)}\n`
     appendFileSync(phaseLog, line)
   }
-  console.log(`  threads (cpu ms between the same instants; sum ${total.toFixed(0)} ms; estimated M instr = share x ${(instructions / 1e6).toFixed(1)}M):`)
-  for (const row of rows.filter((candidate) => candidate.ms >= 0.5)) {
-    console.log(`    ${row.id.padStart(10)}  ${(row.name || "(unnamed)").padEnd(36)} ${row.ms.toFixed(1).padStart(8)} ms  ${((row.ms / total) * instructions / 1e6).toFixed(1).padStart(7)}M`)
-  }
-  const mainId = [...last.threads.keys()].reduce((lowest, id) => (BigInt(id) < BigInt(lowest) ? id : lowest))
-  const roleOf = (row: { id: string; name: string }) => {
-    if (row.id === mainId) return "main thread (JS, GPUI, AppKit pump)"
-    if (row.name === "com.apple.NSEventThread") return "NSEventThread (AppKit receives the events)"
-    if (row.name === "gpui run loop wake") return "gpui run loop wake (wakes JS)"
-    if (/Heap Helper|JSC|JIT|mi-scavenger|Bun Pool/.test(row.name)) return "JS engine helpers (GC, JIT, allocator)"
-    if (row.name === "CVDisplayLink") return "display link"
-    if (row.name === "") return "unnamed (libdispatch workers: Core Animation, Metal)"
-    return row.name
-  }
-  const roles = new Map<string, number>()
-  for (const row of rows) roles.set(roleOf(row), (roles.get(roleOf(row)) ?? 0) + row.ms)
-  console.log("  by role:")
-  for (const [role, ms] of [...roles].sort((a, b) => b[1] - a[1])) {
-    console.log(`    ${role.padEnd(56)} ${ms.toFixed(1).padStart(8)} ms  ${((ms / total) * instructions / 1e6).toFixed(1).padStart(7)}M`)
-  }
-  const gone = [...first.threads].filter(([id]) => !last.threads.has(id))
-  if (gone.length > 0) console.log(`  ${gone.length} thread(s) present before and gone after (their time is not counted)`)
 }
 
-for (const name of phases) await runPhase(name)
+for (const spec of phases) await runPhase(spec)
