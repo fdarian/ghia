@@ -3132,7 +3132,7 @@ Flex items shrink as in CSS, so a row of items in a flex scroller needs `flexShr
 
 `onWheel` is the DOM `wheel`: every tick over the element or a descendant, before any scroller applies it, with `deltaX`, `deltaY`, `deltaMode`, `clientX`, `clientY`, `offsetX`, `offsetY`, `buttons` and `modifiers`. `deltaY` is positive for down, and `deltaMode` is always `0`: a mouse wheel's lines are converted to pixels at 20 px a line. `touchPhase` and `precise` say how the tick arrived.
 
-`onScroll` is the DOM `scroll` (so is `element.addEventListener('scroll', ...)`, see [Listeners and DOM members](#listeners-and-dom-members-on-an-element)): it fires whenever the scroll offset changes, whatever moved it: the wheel, a scrollbar drag, the keyboard, `scrollTo`, `scrollIntoView`, a smooth animation, or content that shrank under the offset. The payload is `{ scrollTop, scrollLeft }` of the target, and it does not bubble. The position at the first paint is not reported, only movement after it. The event runs before the frame that paints the new offset, and what its handler changes (a signal, state, a mutation) is in that frame, so a list that renders the rows of the offset it is scrolled to has them in the first frame that shows the offset, as in a browser, where `scroll` runs in the rendering steps before the frame. A write (`scrollTo`, `scrollTop = n`) is reported by the next frame; an offset that layout moved (anchoring, a clamp) by the frame after the one that painted it. It does not fire for `<virtual-list>`; use `onVisibleRange`.
+`onScroll` is the DOM `scroll` (so is `element.addEventListener('scroll', ...)`, see [Listeners and DOM members](#listeners-and-dom-members-on-an-element)): it fires whenever the scroll offset changes, whatever moved it: the wheel, a scrollbar drag, the keyboard, `scrollTo`, `scrollIntoView`, a smooth animation, or content that shrank under the offset. The payload is `{ scrollTop, scrollLeft }` of the target, and it does not bubble. The position at the first paint is not reported, only movement after it. The event runs before the frame that paints the new offset, and what its handler changes (a signal, state, a mutation) is in that frame, so a list that renders the rows of the offset it is scrolled to has them in the first frame that shows the offset, as in a browser, where `scroll` runs in the rendering steps before the frame. A write (`scrollTo`, `scrollTop = n`) is reported by the next frame; an offset that layout moved (anchoring, a clamp) by the frame after the one that painted it. It does not fire for `<virtual-list>`; use `onVisibleRange`. A capture-phase listener hears the `scroll` of every scroller below it, as in the DOM: `window.addEventListener('scroll', f, true)`, `document.addEventListener('scroll', f, true)` or an ancestor's `onScrollCapture` is called with the scroller as `target` (`eventPhase` 1), though `scroll` does not bubble. While one exists in a window, every scroller of that window reports its offset (a scroller reports only when something hears it otherwise), and the first paint after the listener is added is a baseline, as for a listener of the scroller itself.
 
 ### Keyboard
 
@@ -3142,7 +3142,9 @@ A focused `<input>` or `<textarea>` keeps its keys, and Space on a focused eleme
 
 ### Document scrolling
 
-The document scrolls through `<html>`, as in a browser, so a page needs no scroller of its own. `<html>` and `<body>` are as big as the window, so an app that sizes its top element to them (`height: 100%`, `h-screen`) never scrolls, and content taller than the window overflows `<body>` and scrolls the viewport, with a bar, the wheel, the keys and `scrollIntoView`. `position: fixed` boxes stay where they are. `document.scrollingElement` is `<html>`. The box of `<html>` is the window and does not move with the scroll (see [deviations](fork/deviations.md#events-and-input)). The `window` members (`scrollTo`, `scrollX`, `scrollY`) and the document's `scroll` event are not wired yet.
+The document scrolls through `<html>`, as in a browser, so a page needs no scroller of its own. `<html>` and `<body>` are as big as the window, so an app that sizes its top element to them (`height: 100%`, `h-screen`) never scrolls, and content taller than the window overflows `<body>` and scrolls the viewport, with a bar, the wheel, the keys and `scrollIntoView`. `position: fixed` boxes stay where they are. `document.scrollingElement` is `<html>`. The box of `<html>` is the window and does not move with the scroll (see [deviations](fork/deviations.md#events-and-input)). 
+
+`window.scrollTo`, `scroll` and `scrollBy` move `<html>`, with `(x, y)` or `{ left, top, behavior }`, as `element.scrollTo` and `scrollBy` do, and `window.scrollX`, `scrollY`, `pageXOffset` and `pageYOffset` read `document.scrollingElement`'s `scrollLeft` and `scrollTop`, after a wheel, a key, a bar or code scrolled it (like `scrollTop`, a read lays out what is pending). Each window's own `window` object does the same for its own document. A viewport scroll fires one `scroll` at `document` (`target` is the document, `bubbles` is true), which its window hears next, and `window.onscroll` is the handler of that; a listener on `<html>` itself does not hear the viewport's scroll, as in Chrome. Native reports `<html>`'s offset only while `window` or `document` has a `scroll` listener, and every scroller's while a capture listener exists (see Events under Scrolling). There is no `scrollend`, and the `scrollRestoration` of `history` still does nothing.
 
 `overflow` of `<html>` and `<body>` is propagated as CSS says: the viewport takes the overflow of `<html>`, or the one of `<body>` when `<html>`'s is `visible`, with `visible` becoming `auto` and `clip` becoming `hidden`, and the element it came from is then `visible`. So `body { overflow: hidden }` stops the user scrolling the page (no wheel, no keys, no bar) and `scrollTo` still moves it, and `html { overflow: hidden }` does the same and leaves the body's own overflow to the body. `getComputedStyle` answers with what was declared.
 
@@ -5499,8 +5501,8 @@ so code written for the web runs unchanged: `window` is the global object,
 `globalThis.addEventListener`. A listener added there is registered with Ghia's
 `window` (so `keydown`, pointer and focus events reach it) and with the runtime's
 own target, so `error`, `unhandledrejection` and `message` listeners keep
-working. `scrollTo`, `scroll` and `scrollBy` exist and do nothing, and `scrollX` and `scrollY` are 0: an app window
-has no document to scroll, as with a page that does not overflow. Libraries that
+working. `scrollTo`, `scroll` and `scrollBy` scroll the document and `scrollX`, `scrollY`, `pageXOffset` and `pageYOffset` read where it is
+([Document scrolling](#document-scrolling)); with no root mounted there is nothing to scroll and they read 0. Libraries that
 check `typeof window` for a browser, such as TanStack Query, see a client.
 `getComputedStyle`, `matchMedia` and `IntersectionObserver` are globals too, and
 so is a handful of members of `window`: `innerWidth` and `innerHeight` (the window's
@@ -5508,7 +5510,7 @@ content size in CSS pixels, read live from the global window, the first one that
 error before any root is mounted, as for `matchMedia`; another window's size is `windowOf(renderer).innerWidth`), `visualViewport`,
 `frameElement` (`null`) and `parent`, `top` and `self` (the global object, unless the
 runtime defines them). `visualViewport` has `width` and `height` equal to the inner size,
-`offsetLeft`, `offsetTop`, `pageLeft` and `pageTop` of 0 (the document cannot scroll),
+`offsetLeft` and `offsetTop` of 0, `pageLeft` and `pageTop` the document's `scrollX` and `scrollY`,
 `scale` of 1, and `addEventListener` and `removeEventListener` for `resize` (a listener
 added before any root is mounted is accepted, though `width` and `height` throw until one is). `window` gets
 a `resize` event too: both are sent when the size of their own window changes
@@ -5602,7 +5604,7 @@ its own `<html>`, `<head>` and `<body>`, `activeElement` and `hasFocus()`, `getS
 `caretPositionFromPoint`, `execCommand`, `adoptedStyleSheets`, node makers, `readyState`, `visibilityState` and `hidden`
 (`"visible"` while its root is mounted and the window open, as native does not report an occluded or minimized window), and
 for its window target `innerWidth`, `innerHeight`, `visualViewport`, `resize`, `matchMedia`, `requestAnimationFrame` and
-`cancelAnimationFrame`, `getComputedStyle` and the no-op `scrollTo`, `scroll` and `scrollBy`. Two windows of one app are two
+`cancelAnimationFrame`, `getComputedStyle`, and `scrollTo`, `scroll`, `scrollBy`, `scrollX`, `scrollY`, `pageXOffset` and `pageYOffset` of its own document. Two windows of one app are two
 renderers, each with its own root (`createRoot(renderer)`), and `documentOf(renderer)` and `windowOf(renderer)` from
 `@ghia/native/host` (and `@ghia/native/testing`, where a `TestRenderer` also has `.document` and `.windowTarget`) are how code
 reaches them. The window target of a second window is its public `Window` object: `documentOf(renderer).defaultView` is it,
@@ -5708,7 +5710,7 @@ global object. `window instanceof Window` holds for both. A window has:
   is not unmounted under itself. `focus()` brings it forward and makes it the key window. `blur()` does nothing: nothing resigns the key
   window to another window of the app. `resizeTo(width, height)` and `resizeBy` set the size of its content. `moveTo` and
   `moveBy` do nothing: GPUI places a window when it opens and cannot move it after.
-- **Events.** `addEventListener`, `removeEventListener`, `dispatchEvent` and the handler properties `onresize`, `onfocus`,
+- **Events.** `addEventListener`, `removeEventListener`, `dispatchEvent` and the handler properties `onresize`, `onscroll`, `onfocus`,
   `onblur`, `onbeforeunload`, `onpagehide`, `onpageshow`, `onunload` and `onmessage`. An event of the window's own tree
   bubbles to that window and no other. The global object has the same members (`onmessage` where the runtime has none).
 - **`postMessage(message, targetOrigin = "/", transfer)`** (also `postMessage(message, { targetOrigin, transfer })`) clones the
