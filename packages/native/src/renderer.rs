@@ -12809,8 +12809,9 @@ fn build_element_unpumped(
             };
             let svg_drawn = svg_markup.clone();
             // The image of an `<svg>` is fitted to its box, so what draws outside it is what its own
-            // style adds, as for a box. The shapes are not built, nothing below it needs a walk.
-            let svg_subtree = is_svg.then(|| {
+            // style adds, as for a box. The shapes are not built, nothing below it needs a walk. A
+            // checkbox or a radio paints nothing in its box (`input_choice`), so it is the same.
+            let own_subtree = (is_svg || crate::custom_elements::input_choice::choice_of(element).is_some()).then(|| {
                 crate::layout::cull::Subtree::of_element(
                     crate::layout::cull::Subtree::empty(),
                     style,
@@ -12845,7 +12846,7 @@ fn build_element_unpumped(
                 children: custom_children,
                 svg_markup,
                 shapes_run: running_shapes,
-                cull_outset: svg_subtree.and_then(|subtree| subtree.outset()),
+                cull_outset: own_subtree.and_then(|subtree| subtree.outset()),
                 selection: ctx.selection.clone(),
                 selectable: inherited.selectable,
                 inert: inherited.inert,
@@ -12897,8 +12898,8 @@ fn build_element_unpumped(
                 ctx.retain.digest(|| format!("{svg_drawn:?}"));
             }
             // It draws and is hit as it likes, and paints and prepaints for itself, except an `<svg>`
-            // that can be culled.
-            match svg_subtree {
+            // or a choice control that can be culled.
+            match own_subtree {
                 Some(subtree) => ctx.subtree = subtree,
                 None => ctx.subtree.block(),
             }
