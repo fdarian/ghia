@@ -608,8 +608,10 @@ impl Scroller {
     /// A root is recorded when it is built, up to the clip of the scroller, and replayed while it is
     /// shown, at most a viewport of the scroller (its height, its width, or the larger, as it
     /// scrolls) and its own height further (a root is at most `ROOT_VIEWPORTS` viewports tall). The
-    /// region that covers the clip after that travel is the overscan, so a root is not built again
-    /// for `RelocationMiss::Region` while it is shown.
+    /// overscan is how far past the clip a root is kept (the cull lead); gpui sizes the region that
+    /// the recording is valid in from it and from the clip and the root
+    /// (`Relocation::new`), so that a root is not built again for `RelocationMiss::Region` over
+    /// that trip.
     ///
     /// The first frame, before the scroller has a box, keeps half of the reach of its window-sized
     /// viewport (`UNLAID_OVERSCAN_VIEWPORTS`): the window is several times the real viewport of a
@@ -650,8 +652,8 @@ impl Scroller {
     /// A row is recorded when the list builds it, up to `overdraw` outside the clip, and replayed
     /// while it is shown, at most a viewport and its own height further (a root is at most
     /// `ROOT_VIEWPORTS` viewports tall, and the box of a row that has never painted is not known).
-    /// The region that covers the clip after that travel is the overscan, so a row is not built
-    /// again for `RelocationMiss::Region` while it is shown.
+    /// The overscan is how far past the clip a row is kept; the region it is valid in is sized by
+    /// gpui from it, the clip and the row (`Relocation::new`), see `Scroller::of`.
     pub(crate) fn of_list(
         window: gpui::WindowId,
         key: gpui::ScrollKey,
