@@ -740,6 +740,8 @@ drew.
 
 Nothing slow goes before the window on the main thread. The `<img>` HTTP client (`custom_elements::img::init`) is a `LazyHttpClient` that builds its `ReqwestClient` inside the first http(s) fetch, on GPUI's background executor: `reqwest` loads the macOS trust store when it builds a client (about 150 `SecTrustSettings` calls, ~76 ms), which used to run in the did-finish-launching callback before the window existed. An app with no http(s) image never builds it. Its user agent (`gpuix`) and proxy handling are those of `ReqwestClient::user_agent`.
 
+The default font is resolved off the main thread. A draw resolves the family it draws in at each weight (CoreText loads the family and matches a face), and for `.SystemUIFont`, what a page without `font-family` draws in, that was about 6.5 ms of the first content draw on the main thread. `text::prewarm::start` (called in `init_macos` right after `Application::with_platform`, before AppKit launches) resolves it at weights 400, 500, 600 and 700, normal style, on a thread through `TextSystem::prewarm_fonts`, so the entries land in the cache the draw reads. The family is `TextStyle::default()`'s, not a constant here. It rasterises nothing (glyphs cost atlas memory), and always runs. A page whose `font-family` names other families still resolves those in its first draw.
+
 ## API
 
 - `FrameLoopOptions` is exported from `@ghia/native/runtime`.
@@ -749,6 +751,7 @@ Nothing slow goes before the window on the main thread. The `<img>` HTTP client 
 
 ## Tests
 
+- `text::prewarm` (cargo test, macOS): a fresh platform text system has resolved nothing, and after the prewarm thread has run the default font is in its cache at each of the four weights.
 - gpuix `packages/native/js/__tests__/frame-loop.test.ts` runs the loop against a fake renderer: the first tick as its own
   task (after the code that follows `startFrameLoop` and the microtasks queued before it, in the same frame as a mutation
   made right after the call) and a tick on every wake, teardown, termination, tick errors, and timer polling. An idle wake
