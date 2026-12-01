@@ -528,6 +528,25 @@ describe.skipIf(!hasNativeTestRenderer)("document.body reflects the window's eve
     }
   })
 
+  it("the body of a parsed document keeps its own handlers and leaves the window's", () => {
+    const page = open()
+    const handler = () => {}
+    try {
+      const parsed = new DOMParser().parseFromString("<body>text</body>", "text/html")
+      expect(parsed.body.onscroll).toBeUndefined()
+      parsed.body.onscroll = handler
+      expect(parsed.body.onscroll).toBe(handler)
+      expect(window.onscroll).toBeNull()
+      expect(page.body.onscroll).toBeNull()
+      window.scrollTo(0, 100)
+      frames(page)
+      expect(page.reported).toEqual([])
+    } finally {
+      window.onscroll = null
+      page.detach()
+    }
+  })
+
   it("the other window handlers reflect too, and an element that is not the body keeps its own", () => {
     const page = open()
     const resize = () => {}
@@ -537,10 +556,16 @@ describe.skipIf(!hasNativeTestRenderer)("document.body reflects the window's eve
       page.body.onblur = blur
       expect([window.onresize, window.onblur]).toEqual([resize, blur])
 
+      // Any other element has no such property: an own one comes with the first write, as it would on a plain object.
       const own = () => {}
+      expect(page.scroller.onscroll).toBeUndefined()
+      expect(Object.hasOwn(page.scroller, "onscroll")).toBe(false)
       page.scroller.onscroll = own
       expect(page.scroller.onscroll).toBe(own)
+      expect(Object.hasOwn(page.scroller, "onscroll")).toBe(true)
+      expect(Object.getOwnPropertyDescriptor(page.scroller, "onscroll")).toMatchObject({ writable: true, enumerable: true, configurable: true })
       expect(window.onscroll).toBeNull()
+      expect(page.html.onblur).toBeUndefined()
     } finally {
       window.onresize = null
       window.onblur = null
