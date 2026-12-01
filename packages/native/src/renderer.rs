@@ -11461,7 +11461,18 @@ fn build_element_in(
             // The root that scrolls the document is no root of any kind: an anchor of it would lay out and repaint the whole page
             // for an edit that a box in it holds, and a patch root or box root is a root that is excluded as a scroller and
             // would be recorded by nothing, while it keeps the elements below it from being tried (`viewport` module docs).
-            let scrolls_document = scrolls && crate::viewport::role_of(ctx.tree, known) == Some(crate::viewport::Role::Root);
+            // While it has nothing to scroll it is not excluded (`build_host_container`), and is a root as it is without the scroller.
+            let scrolls_document = scrolls
+                && crate::viewport::role_of(ctx.tree, known) == Some(crate::viewport::Role::Root)
+                && ctx.scroll_handles.get(&id).is_some_and(|handle| {
+                    crate::retain::Scroller::of(
+                        handle,
+                        window.window_handle().window_id(),
+                        window.viewport_size(),
+                        gpui::point(axes.x.scrolls_for_user(), axes.y.scrolls_for_user()),
+                    )
+                    .is_some()
+                });
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
             // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it.
             if scrolls && !scrolls_document {
@@ -13318,12 +13329,13 @@ pub(crate) fn build_host_container(
             gpui::point(false, false),
             |axes| gpui::point(axes.x.scrolls_for_user(), axes.y.scrolls_for_user()),
         );
-        let moves = crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared);
+        let document = crate::viewport::role_of(ctx.tree, element) == Some(crate::viewport::Role::Root);
+        let moves = crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared)
+            .map(|scroller| if document { scroller.unmovable() } else { scroller });
         // The root that scrolls the document is every page's root: while it has laid out and has nothing to scroll (and is not
         // scrolled), excluding it would build it and the body on every idle frame of a page that fits. Growth marks its chain,
         // and its offset and the viewport size are in the key, so the first frame it can scroll builds it again.
-        let idle_document = moves.is_none() && crate::viewport::role_of(ctx.tree, element) == Some(crate::viewport::Role::Root);
-        if (declared.x || declared.y) && !idle_document {
+        if (declared.x || declared.y) && !(document && moves.is_none()) {
             ctx.retain.exclude(crate::retain::Exclusion::Scroller);
         }
         ctx.scroller = moves.or(ctx.scroller);

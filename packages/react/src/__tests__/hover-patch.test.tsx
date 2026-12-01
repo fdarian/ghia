@@ -310,12 +310,21 @@ function Outer({ outside, fillers = 300 }: { outside: "group" | "has"; fillers?:
   )
 }
 
+/**
+ * The rows of `Outer` overflow its column, so the document would scroll as it does in a browser; these pages are clipped by the
+ * window, which is what `overflow: hidden` on the root makes of it. A window carries the root's style from when it is made.
+ */
+function clippedRoot(size: { width: number; height: number }) {
+  document.documentElement.style.overflow = "hidden"
+  return createTestRoot(size)
+}
+
 function around(outside: "group" | "has", patch: boolean, way: Array<[number, number]>, fillers = 300) {
   const frames = []
   let hovers = 0
   let patchedFrames = 0
   for (let steps = 1; steps <= way.length; steps++) {
-    const root = createTestRoot({ width: 300, height: 200 })
+    const root = clippedRoot({ width: 300, height: 200 })
     root.render(<Outer outside={outside} fillers={fillers} />)
     root.renderer.dispatchNativeEvents()
     root.renderer.flush()
@@ -334,6 +343,7 @@ function around(outside: "group" | "has", patch: boolean, way: Array<[number, nu
       root.unmount()
     }
   }
+  document.documentElement.style.removeProperty("overflow")
   return { frames, patchedFrames, hovers }
 }
 

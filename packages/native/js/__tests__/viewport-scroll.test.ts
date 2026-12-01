@@ -707,6 +707,55 @@ describe.skipIf(!hasNativeTestRenderer)("a layout commit on a small page is held
   })
 })
 
+describe.skipIf(!hasNativeTestRenderer)("a page that the root scrolls is replayed like any page", () => {
+  const CARDS = 40
+  const card = (index: number, height: number): Op[] => {
+    const id = 100 + index * 2
+    return [
+      ["createElement", id, "div"],
+      ["appendChild", BODY, id],
+      ["setStyle", id, { height, flexShrink: 0, backgroundColor: "#eeeeee" }],
+      ["createElement", id + 1, "div"],
+      ["appendChild", id, id + 1],
+      ["setStyle", id + 1, { height: 10, width: 50, backgroundColor: "#aaaaaa" }],
+    ]
+  }
+  const edit = (index: number, color: string): Op[] => [["setStyle", 101 + index * 2, { height: 10, width: 50, backgroundColor: color }]]
+
+  function built(cardHeight: number, step: (renderer: TestRenderer, run: () => number) => void) {
+    const renderer = mount({}, {}, Array.from({ length: CARDS }, (_, index) => card(index, cardHeight)).flat(), false)
+    try {
+      for (let frame = 0; frame < 3; frame++) renderer.flush()
+      step(renderer, () => renderer.getBuildCounters().elementsBuilt)
+    } finally {
+      renderer.dispose()
+    }
+  }
+
+  it("builds nothing on a frame of a page that fits the window", () => {
+    built(5, (renderer, count) => {
+      const before = count()
+      renderer.flush()
+      renderer.flush()
+      expect(count() - before).toBe(0)
+    })
+  })
+
+  it.each([
+    ["fits the window", 5],
+    ["scrolls", 50],
+  ])("builds the card that changed and the spine above it, on a page that %s", (_, cardHeight) => {
+    built(cardHeight, (renderer, count) => {
+      for (const [index, color] of [[3, "#cc0000"], [3, "#00cc00"], [3, "#0000cc"]] as const) {
+        const before = count()
+        apply(renderer, edit(index, color))
+        // html, body, the card and what changed in it, not the 40 cards.
+        expect(count() - before).toBeLessThanOrEqual(8)
+      }
+    })
+  })
+})
+
 /**
  * The layers of the canvas are html's own operation, which a translate of what the roots recorded would leave where it was. The root
  * is never translated: it forms the root stacking context, so gpui holds its children as `NotRelocatable.layered`, and every wheel
