@@ -16473,12 +16473,18 @@ mod batch_tests {
             dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#223344","transition":"background-color 1s"}"##)),
             Dirty::PaintPatchable
         );
-        // So does an opacity that crosses 1, a transition that can run on more than a colour, and a group.
+        // So is a colour under a list that names more than colours: it starts a transition of the colour only.
+        dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#112233","transition":"all 1s"}"##));
+        assert_eq!(
+            dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#223344","transition":"all 1s"}"##)),
+            Dirty::PaintPatchable
+        );
+        // An opacity that crosses 1, an opacity that a list names, and a group are not.
         for (before, after) in [
             (r##"{"height":10,"backgroundColor":"#112233"}"##, r##"{"height":10,"backgroundColor":"#112233","opacity":0.5}"##),
             (
-                r##"{"height":10,"backgroundColor":"#112233","transition":"all 1s"}"##,
-                r##"{"height":10,"backgroundColor":"#223344","transition":"all 1s"}"##,
+                r##"{"height":10,"opacity":0.5,"transition":"all 1s"}"##,
+                r##"{"height":10,"opacity":0.8,"transition":"all 1s"}"##,
             ),
             (
                 r##"{"height":10,"backgroundColor":"#112233","group":true}"##,

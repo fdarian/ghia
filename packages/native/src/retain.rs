@@ -1315,7 +1315,7 @@ pub(crate) struct Retain {
     patch_root_scans: FxHashMap<u64, (u64, PatchRootScan)>,
     /// What the style of an element says of whether its hover only paints, which every scan of a subtree asks again
     /// of every element in it.
-    hover_scans: crate::style_memo::StyleMemo<crate::events::hover_paint::Paints>,
+    hover_scans: crate::style_memo::StyleMemo<bool>,
     /// A virtual list's row is being built, in a session of its own (`begin_row`): the list builds
     /// its rows in layout, after the render that entered the list closed the page's session.
     row: bool,
@@ -2616,7 +2616,7 @@ impl Retain {
             .style
             .as_ref()
             .map(|style| self.hover_scans.of_one(style, crate::events::hover_paint::paint_hover_of));
-        let mut hovers = hover_paints.is_some_and(|paints| paints.settled(tree, id));
+        let mut hovers = hover_paints == Some(true);
         let lifts_itself = crate::events::hover_paint::may_lift_in_any_state(element, hover_paints, colors, lengths);
         let mut lifted_below = false;
         let mut unfit = element

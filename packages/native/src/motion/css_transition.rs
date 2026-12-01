@@ -570,11 +570,7 @@ pub(crate) fn leaves_box_size(style: &StyleDesc) -> bool {
 /// how a transition runs and not on what, so it counts, unless it is all there is: with no property
 /// list written, the properties are `all`.
 fn declares_colour_transitions_only(style: &StyleDesc) -> bool {
-    use crate::css::var_substitution::{holds_family, holds_key};
-    if holds_key(style, &["transition", "transitionProperty"]) {
-        return false;
-    }
-    if holds_family(style, "transition") && style.transition.is_none() && style.transition_property.is_none() {
+    if holds_unknown_list(style) {
         return false;
     }
     TransitionList::parse(style).is_ok_and(|list| {
@@ -585,6 +581,15 @@ fn declares_colour_transitions_only(style: &StyleDesc) -> bool {
     })
 }
 
+/// Whether which properties `style` transitions is only known once its custom properties are: a `var()` in `transition` or
+/// `transition-property`, or a `var()` in another `transition*` declaration with no list written, which leaves the
+/// properties `all`.
+fn holds_unknown_list(style: &StyleDesc) -> bool {
+    use crate::css::var_substitution::{holds_family, holds_key};
+    holds_key(style, &["transition", "transitionProperty"])
+        || (holds_family(style, "transition") && style.transition.is_none() && style.transition_property.is_none())
+}
+
 /// [`declares_colour_transitions_only`] for `style` as it is, with the state styles it holds. What a hover
 /// that only paints may start, and the patch frames that follow it can draw (`events/hover_paint.rs`).
 pub(crate) fn transitions_only_colours(style: &StyleDesc) -> bool {
@@ -592,6 +597,25 @@ pub(crate) fn transitions_only_colours(style: &StyleDesc) -> bool {
         && crate::css::var_substitution::state_blocks(style)
             .into_iter()
             .all(|(_, state)| state.is_none_or(declares_colour_transitions_only))
+}
+
+/// Whether a change of the properties `changed` starts only transitions of colours under `style` and the state styles
+/// it holds: a transition starts for a property whose computed value changed and which the list matches
+/// (CSS Transitions, 3), so a list that names more than colours says nothing of a change that is only of colours. A list that
+/// is not known yet (`holds_unknown_list`) or does not parse matches every property. A colour in `changed` is never a
+/// reason, so `changed` need only hold the properties that are not.
+pub(crate) fn transitions_start_only_colours(style: &StyleDesc, changed: &[AnimProp]) -> bool {
+    starts_only_colours(style, changed)
+        && crate::css::var_substitution::state_blocks(style)
+            .into_iter()
+            .all(|(_, state)| state.is_none_or(|state| starts_only_colours(state, changed)))
+}
+
+fn starts_only_colours(style: &StyleDesc, changed: &[AnimProp]) -> bool {
+    let list = if holds_unknown_list(style) { None } else { TransitionList::parse(style).ok() };
+    changed.iter().all(|prop| {
+        prop.is_colour() || list.as_ref().is_some_and(|list| list.matching(PropKey::Style(*prop)).is_none())
+    })
 }
 
 /// Whether `style` sets a `transition*` field that is more than `none`, or holds a `transition*`
@@ -2367,6 +2391,32 @@ mod tests {
         ] {
             assert!(!transitions_only_colours(&held_style(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_change_starts_only_colours_when_nothing_it_changes_is_a_colour_the_list_names() {
+        let tailwind = r#"{ "transitionProperty": "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, opacity, box-shadow, transform, translate, scale, rotate, filter, -webkit-backdrop-filter, backdrop-filter, display, content-visibility, overlay, pointer-events", "transitionDuration": "var(--tw-duration, 150ms)" }"#;
+        let starts = |json: &str, changed: &[AnimProp]| transitions_start_only_colours(&held_style(json), changed);
+        // Only colours change: nothing the list names starts more than a colour's.
+        assert!(starts(tailwind, &[]));
+        assert!(starts(r#"{ "transition": "all 1s" }"#, &[]));
+        assert!(starts(r#"{ "transition": "opacity 1s" }"#, &[]));
+        // An opacity or a shadow that changes is started by a list that names it, and by `all`.
+        assert!(!starts(tailwind, &[AnimProp::Opacity]));
+        assert!(!starts(tailwind, &[AnimProp::BoxShadow]));
+        assert!(!starts(r#"{ "transition": "all 1s" }"#, &[AnimProp::Opacity]));
+        assert!(!starts(r#"{ "transition": "box-shadow 1s" }"#, &[AnimProp::BoxShadow]));
+        // A list that does not name the property starts nothing.
+        assert!(starts(r#"{ "transition": "opacity 1s" }"#, &[AnimProp::BoxShadow]));
+        assert!(starts(r#"{ "transition": "background-color 1s" }"#, &[AnimProp::Opacity]));
+        assert!(starts(r#"{ "transition": "none" }"#, &[AnimProp::Opacity]));
+        // A list that is not known matches everything, as does one that does not parse; a state style's list counts too.
+        assert!(!starts(r#"{ "transitionProperty": "var(--p)" }"#, &[AnimProp::Opacity]));
+        assert!(!starts(r#"{ "transitionDuration": "var(--d)" }"#, &[AnimProp::Opacity]));
+        assert!(!starts(r#"{ "transition": "var(--t)" }"#, &[AnimProp::BoxShadow]));
+        assert!(starts(r#"{ "transitionProperty": "var(--p)" }"#, &[]));
+        assert!(!starts(r#"{ "hover": { "transition": "opacity 1s" } }"#, &[AnimProp::Opacity]));
+        assert!(starts(r#"{ "hover": { "transition": "color 1s" } }"#, &[AnimProp::Opacity]));
     }
 
     #[test]

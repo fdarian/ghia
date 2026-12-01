@@ -387,6 +387,11 @@ pub(crate) fn held_outside<'a>(style: &'a StyleDesc, keys: &[&str]) -> Vec<&'a V
     style.var_declarations.as_deref().unwrap_or_default().iter().filter(|held| !keys.contains(&held.key())).collect()
 }
 
+/// The held declarations of `style` itself (not of its states) of the property `key`, in written order.
+pub(crate) fn held_for<'a>(style: &'a StyleDesc, key: &str) -> Vec<&'a VarDeclaration> {
+    style.var_declarations.as_deref().unwrap_or_default().iter().filter(|held| held.key() == key).collect()
+}
+
 /// Whether every declaration `style` holds (its own, not its states') is a value of its property once `custom`
 /// substitutes it: one that is not is invalid at computed-value time, which unsets the property.
 pub(crate) fn all_resolve(style: &StyleDesc, custom: &CustomProperties) -> bool {

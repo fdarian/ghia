@@ -47,7 +47,7 @@ pub(crate) use css_animation::{
 pub(crate) use keyframes::{validate_keyframes, KeyframesRegistry};
 pub(crate) use layout_flip::{drag_value_ids, LayoutEvent, LayoutFlips};
 pub(crate) use css_transition::{
-    declares_transitions, leaves_box_size, transitions_only_colours, validate_transitions, CssTransitions, InterpolateSize, Svg, TransitionEvent,
+    declares_transitions, leaves_box_size, transitions_only_colours, transitions_start_only_colours, validate_transitions, CssTransitions, InterpolateSize, Svg, TransitionEvent,
     TransitionStyle,
 };
 pub(crate) use measure::same_measured_write;
@@ -69,7 +69,7 @@ pub(crate) fn measure_motion_animation(
 use css_transition::transitions_width;
 use curve::Transition;
 use measure::Measurement;
-use property::AnimProp;
+pub(crate) use property::AnimProp;
 pub(crate) use property::Scope;
 pub(crate) use svg_attr::SvgAttr;
 use script::{Advance, Script};
