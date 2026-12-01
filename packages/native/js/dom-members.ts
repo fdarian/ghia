@@ -29,6 +29,7 @@ import { hidePopover, showPopover, togglePopover, writePopoverAttribute } from "
 import type { StyleDesc } from "./host.js"
 import { defineInputMembers } from "./dom/input-members.js"
 import { defineBoxMembers } from "./dom/box-members.js"
+import { defineWindowHandlerMembers } from "./dom/window-handler-members.js"
 import type { DOMRectList } from "./dom/dom-rect.js"
 
 /** The DOM members every host element has beside the scroll ones. */
@@ -211,6 +212,7 @@ export function defineDomMembers<This extends object>(
 ): void {
   defineInputMembers(target, bind)
   defineBoxMembers(target, bind as unknown as (self: Element) => DomElementBinding)
+  defineWindowHandlerMembers(target)
   Object.defineProperties(target, {
     ownerDocument: {
       configurable: true,

@@ -81,7 +81,8 @@ Object.setPrototypeOf(Window.prototype, Object.create(globalThis))
 
 /** The event handler properties of a window object: `onresize` and the rest. */
 const HANDLER_TYPES = ["resize", "scroll", "focus", "blur", "beforeunload", "pagehide", "pageshow", "unload", "message"] as const
-type HandlerType = (typeof HANDLER_TYPES)[number]
+export type WindowHandlerType = (typeof HANDLER_TYPES)[number]
+type HandlerType = WindowHandlerType
 export type WindowEventHandler = ((this: object, event: Event) => unknown) | null
 
 /**
@@ -483,4 +484,4 @@ for (const type of HANDLER_TYPES) {
 }
 
 /** The `on<type>` handler properties, for the global object to carry as the first window's. */
-export const WINDOW_HANDLER_TYPES: readonly string[] = HANDLER_TYPES
+export const WINDOW_HANDLER_TYPES: readonly WindowHandlerType[] = HANDLER_TYPES

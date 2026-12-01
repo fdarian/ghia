@@ -491,3 +491,60 @@ describe.skipIf(!hasNativeTestRenderer)("a scroll event names the tree as it is 
     }
   })
 })
+
+describe.skipIf(!hasNativeTestRenderer)("document.body reflects the window's event handlers", () => {
+  it("body.onscroll is window.onscroll, set from either and heard with the window as this", () => {
+    const page = open()
+    const heard: Heard[] = []
+    const thisOf: unknown[] = []
+    const record = hear(heard)
+    const handler = function (this: unknown, event: Event) {
+      thisOf.push(this)
+      record(event)
+    }
+    try {
+      expect(page.body.onscroll).toBeNull()
+      page.body.onscroll = handler
+      expect(window.onscroll).toBe(handler)
+      expect(page.body.onscroll).toBe(handler)
+      window.scrollTo(0, 100)
+      frames(page)
+      expect(heard).toEqual([{ type: "scroll", target: document, currentTarget: window, phase: 3, bubbles: true }])
+      expect(thisOf).toEqual([window])
+
+      page.body.onscroll = null
+      expect(window.onscroll).toBeNull()
+      window.scrollTo(0, 200)
+      frames(page)
+      expect(heard).toHaveLength(1)
+      expect(page.reported).toEqual([HTML])
+
+      window.onscroll = handler
+      expect(page.body.onscroll).toBe(handler)
+      noMismatches(page)
+    } finally {
+      window.onscroll = null
+      page.detach()
+    }
+  })
+
+  it("the other window handlers reflect too, and an element that is not the body keeps its own", () => {
+    const page = open()
+    const resize = () => {}
+    const blur = () => {}
+    try {
+      page.body.onresize = resize
+      page.body.onblur = blur
+      expect([window.onresize, window.onblur]).toEqual([resize, blur])
+
+      const own = () => {}
+      page.scroller.onscroll = own
+      expect(page.scroller.onscroll).toBe(own)
+      expect(window.onscroll).toBeNull()
+    } finally {
+      window.onresize = null
+      window.onblur = null
+      page.detach()
+    }
+  })
+})
