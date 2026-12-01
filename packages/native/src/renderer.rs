@@ -9027,7 +9027,7 @@ impl Inherited {
 
     /// The containers a query of the element being built is evaluated against. The element this is
     /// the context of is their parent, so `style()` with no name asks what it computes to.
-    fn chain(&self) -> crate::layout::container::Chain<'_> {
+    pub(crate) fn chain(&self) -> crate::layout::container::Chain<'_> {
         crate::layout::container::Chain {
             scopes: self.container_chain(),
             parent_custom: &self.custom,
@@ -12342,6 +12342,28 @@ fn contents_frame(
     }
 }
 
+/// The scope of the query container `element` is for what is built below it, if its `style` declares one. `inherited` is
+/// the context of its parent.
+pub(crate) fn query_container(
+    ctx: &BuildCtx,
+    inherited: &Inherited,
+    element: &crate::retained_tree::RetainedElement,
+    style: Option<&StyleDesc>,
+) -> Option<Arc<crate::layout::container::ContainerScope>> {
+    let (declaration, sized) = (
+        style.and_then(crate::layout::container::declared)?,
+        crate::layout::container::can_be_sized(element)?,
+    );
+    let parent_lengths = inherited.lengths;
+    let custom = inherited.custom.clone();
+    let above = inherited.containers.clone();
+    Some(Arc::new(if sized {
+        crate::layout::container::ContainerScope::new(element.id, declaration, ctx.containers.get(element.id), parent_lengths, custom, above)
+    } else {
+        crate::layout::container::ContainerScope::without_size(element.id, declaration, parent_lengths, custom, above)
+    }))
+}
+
 fn build_element_unpumped(
     id: u64,
     ctx: &mut BuildCtx,
@@ -12657,25 +12679,8 @@ fn build_element_unpumped(
 
     // An element with a `containerType` or a `containerName` is a query container for what is built
     // below it. Its children see it, its own style does not (`Inherited::enter_children`).
-    if let (Some(declaration), Some(sized)) = (
-        style.and_then(crate::layout::container::declared),
-        crate::layout::container::can_be_sized(element),
-    ) {
-        let parent_lengths = ctx.inherited.lengths;
-        let custom = ctx.inherited.custom.clone();
-        let above = ctx.inherited.containers.clone();
-        ctx.inherited.self_container = Some(Arc::new(if sized {
-            crate::layout::container::ContainerScope::new(
-                id,
-                declaration,
-                ctx.containers.get(id),
-                parent_lengths,
-                custom,
-                above,
-            )
-        } else {
-            crate::layout::container::ContainerScope::without_size(id, declaration, parent_lengths, custom, above)
-        }));
+    if let Some(scope) = query_container(ctx, &ctx.inherited, element, style) {
+        ctx.inherited.self_container = Some(scope);
     }
 
     // A `highlight` here replaces any ancestor's: the nearest declaration wins,
@@ -13178,7 +13183,8 @@ fn virtual_row_ancestor(tree: &RetainedTree, list_id: u64, element_id: u64) -> O
 
 /// What the build of `element` reads of the layout and the frames before that its key has to
 /// carry: the size layout gave it as a query container, and whether its `content-visibility`
-/// skips. Nothing above the element has them.
+/// skips, and what the viewport decided that a body replayed would not know (`viewport::entry_word`). Nothing above the
+/// element has them.
 fn container_key(element: &crate::retained_tree::RetainedElement, ctx: &BuildCtx) -> Option<u64> {
     let container = element
         .style
@@ -13187,9 +13193,13 @@ fn container_key(element: &crate::retained_tree::RetainedElement, ctx: &BuildCtx
         .map(|_| ctx.containers.key(element.id));
     let declared = element.style.as_deref().and_then(|style| style.content_visibility).unwrap_or_default();
     let visibility = ctx.tree.relevance.key(element.id, declared);
-    match (container, visibility) {
+    let word = match (container, visibility) {
         (Some(container), Some(visibility)) => Some(container ^ visibility.rotate_left(32)),
         (container, visibility) => container.or(visibility),
+    };
+    match (word, crate::viewport::entry_word(ctx.tree, element)) {
+        (Some(word), Some(canvas)) => Some(word ^ canvas),
+        (word, canvas) => word.or(canvas),
     }
 }
 

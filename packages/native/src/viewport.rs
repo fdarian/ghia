@@ -13,12 +13,14 @@
 //! are applied to the style a build paints with ([`used_style`]) and to what a walk reads when
 //! there is no build to read it from ([`declared_axes`]), never to the style the tree holds.
 //!
-//! `<html>` reads `<body>`'s style to build, and `<body>` reads `<html>`'s: a change of either
-//! rebuilds the other (`RetainedTree::settle_style_change`, `assign_style`), and a pointer state of
-//! either is never a patch's (`dispatcher::restyle`), and a `<body>` that supplies the canvas is never a unit
-//! (`Retain::paints_for_parent`), because a patch repaints one element and the canvas is painted by the other.
+//! `<html>` is built first and decides from the style it is built with (animations, pointer states and `var()`
+//! resolved) and from the overflow `<body>` computes to ([`body_overflow`]: the way `getComputedStyle` resolves a style,
+//! without its motion). It records what it decided, and `<body>`, built inside it, builds from that. A change of
+//! either rebuilds the other (`RetainedTree::settle_style_change`, `assign_style`, and [`entry_word`] for a decision
+//! that no change of a style says, like a transition of the root's background ending), and a pointer state of either is
+//! never a patch's (`dispatcher::restyle`), nor is a `<body>` that paints the canvas a unit (`Retain::paints_for_parent`),
+//! because a patch repaints one element and the canvas is painted by the other.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::css::custom_properties::CustomProperties;
@@ -39,14 +41,22 @@ pub(crate) enum Role {
 
 const VISIBLE: Axes = Axes { x: Overflow::Visible, y: Overflow::Visible };
 
-/// The canvas of the window: whether `<html>` paints the background of `<body>`, and the fill `<body>` was last built
-/// with. `<body>` is built after `<html>` has begun, so `<html>` paints it once its children are built, from here. It
-/// also keeps the styles the two are painted with, which are the declared ones with a rewrite.
-#[derive(Default)]
+/// What the root decides in its build and the body, built inside it, builds from; and the styles the two are painted
+/// with, which are the declared ones with a rewrite that does not change from build to build.
 pub(crate) struct Canvas {
+    /// The root has no fill of its own as built, so it paints the one of the body.
     pub from_body: bool,
+    /// The fill the body was last built with, for the root to paint once its children are built.
     pub fill: Option<Fill>,
+    /// The overflow the root computes to, before the body gives its own.
+    root: Axes,
     rewrites: StyleMemo<Arc<StyleDesc>>,
+}
+
+impl Default for Canvas {
+    fn default() -> Self {
+        Self { from_body: false, fill: None, root: VISIBLE, rewrites: StyleMemo::default() }
+    }
 }
 
 /// The role of `element` in the viewport, if it has one.
@@ -83,6 +93,20 @@ pub(crate) fn takes_part(tree: &RetainedTree, id: u64) -> bool {
 pub(crate) fn body_that_reads(tree: &RetainedTree, id: u64) -> Option<u64> {
     let element = tree.elements.get(&id)?;
     (role_of(tree, element) == Some(Role::Root)).then(|| body_of(tree)).flatten().map(|body| body.id)
+}
+
+/// What the entry key of `element` has to say of what the viewport decided, if it is the body: the root decides in its
+/// build, and a body that a frame replays has the decision of the frame it was built in. The root's fill and overflow
+/// can change with nothing in the body's subtree, or in a style of the root that was declared, changing (a transition of
+/// the root's background that ends, a hover of the root).
+pub(crate) fn entry_word(tree: &RetainedTree, element: &RetainedElement) -> Option<u64> {
+    if role_of(tree, element) != Some(Role::Body) {
+        return None;
+    }
+    let resolved = tree.resolved.borrow();
+    let canvas = resolved.canvas();
+    // In the high bits, which the sizes of a container that the word is mixed with do not reach.
+    Some((1 + (u64::from(canvas.from_body) | (axes_code(canvas.root) as u64) << 1)) << 48)
 }
 
 fn used_axis(overflow: Overflow) -> Overflow {
@@ -178,55 +202,82 @@ fn rewritten(tree: &RetainedTree, element: &RetainedElement, style: Option<&Styl
     tree.resolved.borrow_mut().canvas_mut().rewrites.of_one_tagged(declared, tag, rewrite)
 }
 
+/// The overflow the body computes to, for the root to decide from, as `getComputedStyle` resolves it
+/// (`computed_style::resolve_declared`): its `@container` blocks, pointer states, `var()` and focus variants, below
+/// the root as it is built. `ctx.inherited` is the root's parent's.
+fn body_overflow(ctx: &mut BuildCtx, root: &RetainedElement, root_style: Option<&StyleDesc>, root_custom: &CustomProperties, body: &RetainedElement) -> Axes {
+    let Some(declared) = body.style.as_deref() else {
+        return VISIBLE;
+    };
+    let states = crate::css::var_substitution::state_blocks(declared).iter().any(|(_, block)| block.is_some());
+    if !states && !declared.reads_containers() && !declared.holds_var_declarations() {
+        return Axes::of(declared);
+    }
+    // The root is the one query container a body can be in, and the build has not made it one for its children yet.
+    let mut inside = ctx.inherited.clone();
+    inside.self_container = crate::renderer::query_container(ctx, &ctx.inherited, root, root_style);
+    let below_root = inside.descend_with_custom(root_style, root.has_inert_prop(), root_custom.clone());
+    let outside = std::mem::replace(&mut ctx.inherited, below_root);
+    let folded = crate::layout::container::fold(declared, &ctx.inherited.chain());
+    let axes = crate::css::computed_style::resolve_declared(ctx, body, Some(folded.as_ref().unwrap_or(declared)), |style, _| style.map_or(VISIBLE, Axes::of));
+    ctx.inherited = outside;
+    axes
+}
+
 /// The style the root or the body is painted with, if it is not `style`, the one the build
 /// resolved. `own_custom` is the custom properties the element computes to.
 ///
-/// Both elements decide from what the root declares, so that they agree on who paints the canvas.
+/// The root decides, in its build, who paints the canvas, and the body, built inside it, builds as the root decided.
 pub(crate) fn used_style(
     ctx: &mut BuildCtx,
     element: &RetainedElement,
     style: Option<&StyleDesc>,
     own_custom: &CustomProperties,
 ) -> Option<Arc<StyleDesc>> {
-    let tree = ctx.tree;
-    let role = role_of(tree, element)?;
-    let root = tree.elements.get(&tree.root_id?)?;
-    let body = body_of(tree);
-    let root_custom = if role == Role::Root { own_custom } else { &ctx.inherited.custom };
-    let root_declared = match root.style.as_deref().and_then(|declared| crate::css::var_substitution::resolve(declared, root_custom)) {
-        Some(substituted) => Cow::Owned(*substituted),
-        None => root.style.as_deref().map_or_else(|| Cow::Owned(StyleDesc::default()), Cow::Borrowed),
-    };
-    let body_axes = match role {
-        Role::Root => body.map(|body| body.style.as_deref().map_or(VISIBLE, Axes::of)),
-        Role::Body => style.map(Axes::of),
-    };
-    let (root_used, body_used) = used_overflow(Axes::of(&root_declared), body_axes);
-    let canvas_is_the_body = body.is_some()
-        && is_transparent(&root_declared.resolved_fill(&ctx.inherited.colors, &ctx.inherited.lengths));
-
-    let current = style.map_or(VISIBLE, Axes::of);
-    match role {
-        Role::Root => {
-            tree.resolved.borrow_mut().canvas_mut().from_body = canvas_is_the_body;
-            (current != root_used).then(|| rewritten(tree, element, style, Some(root_used), false))
-        }
-        Role::Body => {
-            let new_axes = body_used.filter(|used| *used != current);
-            if !canvas_is_the_body {
-                return new_axes.map(|axes| rewritten(tree, element, style, Some(axes), false));
-            }
-            ctx.retain.paints_for_parent();
-            // The fill of the style the body is built with, which the animations, transitions and states of the
-            // body have resolved, is what the root paints in the same frame (`paint_canvas`).
-            let fill = style.filter(|style| has_background(style)).map(|style| style.resolved_fill(&ctx.inherited.colors, &ctx.inherited.lengths));
-            tree.resolved.borrow_mut().canvas_mut().fill = fill;
-            if !style.is_some_and(has_background) {
-                return new_axes.map(|axes| rewritten(tree, element, style, Some(axes), false));
-            }
-            Some(rewritten(tree, element, style, new_axes, true))
-        }
+    match role_of(ctx.tree, element)? {
+        Role::Root => used_root_style(ctx, element, style, own_custom),
+        Role::Body => used_body_style(ctx, element, style),
     }
+}
+
+fn used_root_style(ctx: &mut BuildCtx, root: &RetainedElement, style: Option<&StyleDesc>, own_custom: &CustomProperties) -> Option<Arc<StyleDesc>> {
+    let tree = ctx.tree;
+    let own = style.map_or(VISIBLE, Axes::of);
+    let body = body_of(tree);
+    let body_axes = body.map(|body| body_overflow(ctx, root, style, own_custom, body));
+    let (used, _) = used_overflow(own, body_axes);
+    // What the root is painted with decides: a background that a transition is still taking to transparent is its own.
+    let paints_own_fill = style.is_some_and(|style| !is_transparent(&style.resolved_fill(&ctx.inherited.colors, &ctx.inherited.lengths)));
+    {
+        let mut resolved = tree.resolved.borrow_mut();
+        let canvas = resolved.canvas_mut();
+        canvas.from_body = body.is_some() && !paints_own_fill;
+        canvas.root = own;
+    }
+    (own != used).then(|| rewritten(tree, root, style, Some(used), false))
+}
+
+fn used_body_style(ctx: &mut BuildCtx, body: &RetainedElement, style: Option<&StyleDesc>) -> Option<Arc<StyleDesc>> {
+    let tree = ctx.tree;
+    let (from_body, root) = {
+        let resolved = tree.resolved.borrow();
+        (resolved.canvas().from_body, resolved.canvas().root)
+    };
+    let current = style.map_or(VISIBLE, Axes::of);
+    let new_axes = used_overflow(root, Some(current)).1.filter(|used| *used != current);
+    if !from_body {
+        return new_axes.map(|axes| rewritten(tree, body, style, Some(axes), false));
+    }
+    ctx.retain.paints_for_parent();
+    // The fill of the style the body is built with, which the animations, transitions and states of the
+    // body have resolved, is what the root paints in the same frame (`paint_canvas`).
+    let has_background = style.is_some_and(has_background);
+    let fill = style.filter(|_| has_background).map(|style| style.resolved_fill(&ctx.inherited.colors, &ctx.inherited.lengths));
+    tree.resolved.borrow_mut().canvas_mut().fill = fill;
+    if !has_background {
+        return new_axes.map(|axes| rewritten(tree, body, style, Some(axes), false));
+    }
+    Some(rewritten(tree, body, style, new_axes, true))
 }
 
 /// Paints the canvas on the root, once its children are built: the fill the body was built with. The root has no
@@ -440,5 +491,17 @@ mod tests {
         let moved = scrolled(anchored, gpui::px(30.), gpui::px(200.));
         assert_eq!(moved.position.x.offset, gpui::LengthPercentage::Length(gpui::px(40.)), "from the end, the distance grows");
         assert_eq!(moved.position.y.offset, gpui::LengthPercentage::Calc { length: gpui::px(-195.), percent: 0.5 });
+    }
+
+    #[test]
+    fn only_the_body_has_an_entry_word_and_it_follows_what_the_root_decided() {
+        let tree = document("{}", "{}");
+        assert_eq!((entry_word(&tree, &tree.elements[&1]), entry_word(&tree, &tree.elements[&4])), (None, None));
+        let before = entry_word(&tree, &tree.elements[&3]).unwrap();
+        tree.resolved.borrow_mut().canvas_mut().from_body = true;
+        let canvas = entry_word(&tree, &tree.elements[&3]).unwrap();
+        tree.resolved.borrow_mut().canvas_mut().root = AUTO;
+        let scrolling = entry_word(&tree, &tree.elements[&3]).unwrap();
+        assert!(before != canvas && canvas != scrolling && before != scrolling);
     }
 }

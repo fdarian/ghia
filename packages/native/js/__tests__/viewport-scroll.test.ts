@@ -288,6 +288,53 @@ describe.skipIf(!hasNativeTestRenderer)("overflow propagates from the body to th
     noMismatches(renderer)
     renderer.dispose()
   })
+
+  it("takes the overflow of the body through a var(), as getComputedStyle resolves it", () => {
+    const renderer = mount({ "--lock": "hidden" }, { overflow: "var(--lock)" }, tall())
+    expect(metrics(renderer).scrollHeight).toBe(1200)
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    renderer.scrollTo(HTML, undefined, 300)
+    renderer.flush()
+    expect(offset(renderer)).toBe(300)
+    // The body gave its value to the viewport, and clips nothing.
+    expect(top(renderer, 12)).toBe(500)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("takes the overflow a pointer state of the body gives it", () => {
+    const renderer = mount({}, { hover: { overflow: "hidden" } }, tall())
+    renderer.nativeSimulateMouseMove(200, 200)
+    renderer.flush()
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    renderer.nativeSimulateMouseMove(-10, -10)
+    renderer.flush()
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBeGreaterThan(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("takes the overflow of an @container block of the body, which the root is the container of", () => {
+    const body = { "@container": { "(min-width: 300px)": { overflow: "hidden" } } }
+    const renderer = mount({ containerType: "inline-size" }, body, tall())
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    renderer.setWindowSize(200, 400)
+    renderer.flush()
+    renderer.flush()
+    renderer.nativeSimulateScrollWheel(100, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBeGreaterThan(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
 })
 
 describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canvas", () => {
@@ -407,6 +454,44 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     expect(body.end).toBe(root.end)
     noMismatches(body.renderer)
     for (const { renderer } of [body, root]) renderer.dispose()
+  })
+
+  it("keeps painting the root's own background while a transition takes it to a transparent one", () => {
+    const transition = "background-color 400ms linear"
+    const body = { height: 100, backgroundColor: "#0000ff" }
+    const renderer = mount({ backgroundColor: "#ff0000", transition }, body, [])
+    const halfway = mount({ backgroundColor: "rgb(255 0 0 / 0.5)" }, body, [])
+    apply(renderer, [["setStyle", HTML, { backgroundColor: "rgb(255 0 0 / 0)", transition }]])
+    renderer.clockFastForward(200)
+    renderer.flush()
+    // Below the body only the root paints, and it has a background of its own until the transition ends.
+    expect(colourAt(renderer, 200, 300)).toBe(colourAt(halfway, 200, 300))
+    expect(colourAt(renderer, 200, 50)).toBe("0000ff")
+    renderer.clockFastForward(300)
+    renderer.flush()
+    // Transparent now: the canvas is the body's.
+    expect(colourAt(renderer, 200, 300)).toBe("0000ff")
+    noMismatches(renderer)
+    for (const each of [renderer, halfway]) each.dispose()
+  })
+
+  it("paints the body over the root's own background as a transition gives it one", () => {
+    const transition = "background-color 400ms linear"
+    const body = { height: 100, backgroundColor: "#0000ff" }
+    const renderer = mount({ transition }, body, [])
+    const halfway = mount({ backgroundColor: "rgb(255 0 0 / 0.5)" }, body, [])
+    expect(colourAt(renderer, 200, 300)).toBe("0000ff")
+    apply(renderer, [["setStyle", HTML, { backgroundColor: "#ff0000", transition }]])
+    renderer.clockFastForward(200)
+    renderer.flush()
+    expect(colourAt(renderer, 200, 300)).toBe(colourAt(halfway, 200, 300))
+    // The body paints its own again, where the canvas was its fill.
+    expect(colourAt(renderer, 200, 50)).toBe("0000ff")
+    renderer.clockFastForward(300)
+    renderer.flush()
+    expect(colourAt(renderer, 200, 300)).toBe("ff0000")
+    noMismatches(renderer)
+    for (const each of [renderer, halfway]) each.dispose()
   })
 
   // Not under the verifier: after a patch it draws the frame again whole and shows that one, which hides what the patch left.

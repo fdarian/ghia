@@ -196,21 +196,35 @@ fn enter_ancestors(ctx: &mut BuildCtx, chain: &[u64]) -> ParentFacts {
     let mut parent = ParentFacts::default();
     for id in chain {
         let element = ctx.tree.elements.get(id).expect("an ancestor of an element in the tree is in the tree");
-        let declared = element.style.as_deref();
         let inert = element.has_inert_prop();
-        let pointer_states = declared.map(|style| ctx.pointer_states(*id, style, inert)).unwrap_or_default();
-        let stated = declared
-            .filter(|_| pointer_states.any())
-            .map(|style| crate::events::state_styles::resolve_pointer_states(style, pointer_states));
-        let base = stated.as_ref().or(declared);
-        let (substituted, custom) = ctx.substitute_vars(*id, base);
-        let base = substituted.as_deref().or(base);
-        let focused = base.map(|style| ctx.focus_styles.folded(*id, style, ctx.focus_handles.contains_key(id)));
-        let style = focused.as_deref();
-        parent.lays_out_items = crate::layout::display::lays_out_items(style.and_then(|style| style.display.as_deref()));
-        ctx.inherited = ctx.inherited.clone().descend_with_custom(style, inert, custom);
+        ctx.inherited = resolve_declared(ctx, element, element.style.as_deref(), |style, custom| {
+            parent.lays_out_items = crate::layout::display::lays_out_items(style.and_then(|style| style.display.as_deref()));
+            ctx.inherited.clone().descend_with_custom(style, inert, custom)
+        });
     }
     parent
+}
+
+/// What `declared`, the style of `element` (its own, or the one its `@container` blocks fold to), says once the pointer
+/// states that apply to it, its `var()` and the focus variants that apply are resolved, as a build resolves them, with the
+/// custom properties it computes to. No transition or animation is run, so a property they animate is the declared one.
+/// `ctx.inherited` is the element's parent's. `then` is given them, since the style borrows what was resolved here.
+pub(crate) fn resolve_declared<R>(
+    ctx: &BuildCtx,
+    element: &RetainedElement,
+    declared: Option<&StyleDesc>,
+    then: impl FnOnce(Option<&StyleDesc>, CustomProperties) -> R,
+) -> R {
+    let id = element.id;
+    let pointer_states = declared.map(|style| ctx.pointer_states(id, style, element.has_inert_prop())).unwrap_or_default();
+    let stated = declared
+        .filter(|_| pointer_states.any())
+        .map(|style| crate::events::state_styles::resolve_pointer_states(style, pointer_states));
+    let base = stated.as_ref().or(declared);
+    let (substituted, custom) = ctx.substitute_vars(id, base);
+    let base = substituted.as_deref().or(base);
+    let focused = base.map(|style| ctx.focus_styles.folded(id, style, ctx.focus_handles.contains_key(&id)));
+    then(focused.as_deref(), custom)
 }
 
 /// The style `element` is painted with at `ctx.now`, as a build of the frame would resolve it: state
