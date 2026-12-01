@@ -98,13 +98,13 @@ fn vars_paint_only(tree: &RetainedTree, id: u64, style: &StyleDesc, states: Poin
     // two are compared with each other, so both are read as held or both resolved: an unresolved probe against a resolved
     // style differs in text that is no change.
     let only_timing = |folded: &StyleDesc| crate::css::var_substitution::resolves_only(folded, &TIMING_KEYS);
-    let (off, on) = if only_timing(&off) && only_timing(&on) {
-        (off, on)
+    let compared = if only_timing(&off) && only_timing(&on) {
+        [off, on]
     } else {
         let resolved = |folded: StyleDesc| crate::css::var_substitution::resolve(&folded, &custom).map_or(folded, |resolved| *resolved);
-        (resolved(off), resolved(on))
+        [resolved(off), resolved(on)]
     };
-    transitions_stay_colours(&off, &on) && differs_by_paint_only(&off, &on, false)
+    transitions_stay_colours(&compared[0], &compared[1]) && differs_by_paint_only(&compared[0], &compared[1], false)
 }
 
 /// Whether an element declares a group or follows one (`groupHover`, `groupActive`, `groupFocusWithin`): the state of a
@@ -705,9 +705,9 @@ mod tests {
     fn a_var_in_how_a_transition_runs_makes_no_copy_of_the_style_at_a_hover() {
         let clones = |json: &str| {
             let style = crate::css::var_substitution::parse(json.as_bytes()).unwrap();
-            let (tree, id) = tree_of(style.clone());
+            let page = tree_of(style.clone());
             crate::perf_counters::reset();
-            assert!(hover_paints_only(&tree, id, &style), "{json}");
+            assert!(hover_paints_only(&page.0, page.1, &style), "{json}");
             crate::perf_counters::snapshot().style_desc_clones
         };
         let theme = r##""--d":"150ms","--e":"ease","--blue":"#3b82f6","--red":"#ef4444""##;

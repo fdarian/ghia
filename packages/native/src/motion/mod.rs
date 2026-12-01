@@ -97,7 +97,21 @@ pub(crate) enum PropKey {
     Svg(SvgAttr),
 }
 
+/// What a run on a property says to the stacking of the element (`Retain::stacking_runs`): it gives it a `z-index`, which sorts it
+/// in a context, or a `visibility`, which makes it and what it holds a lift barrier.
+pub(crate) const Z_INDEX_RUN: u8 = 1;
+pub(crate) const VISIBILITY_RUN: u8 = 2;
+
 impl PropKey {
+    /// [`Z_INDEX_RUN`] or [`VISIBILITY_RUN`] if a run on this property is one, else 0.
+    fn stacking_run(self) -> u8 {
+        match self {
+            Self::Style(AnimProp::ZIndex) => Z_INDEX_RUN,
+            Self::Style(AnimProp::Visibility) => VISIBILITY_RUN,
+            _ => 0,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Style(prop) => prop.name(),

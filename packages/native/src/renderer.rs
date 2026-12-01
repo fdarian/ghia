@@ -8864,9 +8864,11 @@ pub(crate) struct Inherited {
     pub underline_offset: crate::css::text_underline_offset::TextUnderlineOffset,
     /// Computed `visibility` is hidden, which an unset one of a transition or motion starts from.
     pub visibility_hidden: bool,
-    /// An element above, or the one built, sets `visibility` (hidden or not): a hidden element is a lift barrier for everything
-    /// it holds, `visible` ones too, so what is below one is not lifted into a context above it. Where this is set no element is
-    /// made a context for what it lifts (`Retain::forms_pseudo_context`): paint would differ from the build before it.
+    /// An element above, or the one built, sets `visibility` (hidden or not) in the style it is built with or in any block that
+    /// can be laid over it, or can have it set by an animation (`layout::stacking::may_set_visibility`; Motion is added by the
+    /// build): a hidden element is a lift barrier for everything it holds, `visible` ones too, so what is below one is not lifted
+    /// into a context above it. Where this is set no element is made a context for what it lifts (`Retain::forms_pseudo_context`):
+    /// paint would differ from the build before it.
     pub visibility_set: bool,
     /// The multiplier of the computed `line-height` when it is unitless, which an unset one of a
     /// transition or motion starts from.
@@ -9089,7 +9091,7 @@ impl Inherited {
             Some("visible") => self.visibility_hidden = false,
             _ => {}
         }
-        self.visibility_set |= style.visibility.is_some();
+        self.visibility_set |= crate::layout::stacking::may_set_visibility(style);
         match &style.line_height {
             Some(crate::css::line_height::LineHeight::Multiplier(multiplier)) => self.line_height = Some(*multiplier),
             Some(_) => self.line_height = None,
@@ -10119,6 +10121,15 @@ impl GpuixView {
         })
     }
 
+    /// The elements that an animation or a transition gives a `z-index` or a `visibility` while it runs or fills, a script's
+    /// `Element.animate()` included: what no style says (`Sources::stacking_runs`).
+    fn stacking_runs(&self) -> Vec<(u64, u8)> {
+        let mut runs = Vec::new();
+        self.css_animations.stacking_runs(&mut runs);
+        self.css_transitions.stacking_runs(&mut runs);
+        runs
+    }
+
     /// Everything a sync of the motions reads but the clock: what a motion that is not moving does
     /// with a sync is the same while it is the same. None while a measurement waits for a frame to
     /// take it, which a motion reads.
@@ -10495,6 +10506,7 @@ impl GpuixView {
             measured: self.measurements.peek_changed(),
             links: crate::accessibility::links::peek_changed(tree.id()),
             commanded,
+            stacking_runs: self.stacking_runs(),
             relevance: tree.relevance.pending(),
             customs: self.custom_registry.retain_states(),
             motion: running_motion(&tree, &self.motion_states, moving, (&self.css_animations, &self.css_transitions), &self.keyframes, now),
@@ -11118,6 +11130,7 @@ impl gpui::Render for GpuixView {
             measured: self.measurements.take_changed(),
             links: crate::accessibility::links::take_changed(tree.id()),
             commanded,
+            stacking_runs: self.stacking_runs(),
             relevance: tree.relevance.pending(),
             customs: self.custom_registry.retain_states(),
             motion: running_motion(&tree, &self.motion_states, None, (&self.css_animations, &self.css_transitions), &self.keyframes, now),
@@ -12570,6 +12583,7 @@ fn build_element_unpumped(
         .inherited
         .clone()
         .descend_with_custom(descend_style.as_deref(), element.has_inert_prop(), own_custom);
+    descended.visibility_set |= crate::events::hover_paint::runs_motion(element);
     let atomic_overlaid = contents_overlay
         .filter(|_| atomic_root)
         .map(|overlay| style.unwrap_or(&EMPTY_STYLE).with_inherited_overlay(&overlay).into_owned());
@@ -12619,20 +12633,15 @@ fn build_element_unpumped(
         style.is_some_and(|style| style.animating_opacity)
             || transform_runs(element, ctx.css_animations, ctx.css_transitions, ctx.motion_states, ctx.motion_values, ctx.now),
     );
-    // A `position` with `z-index: auto` that holds what it lifts as a context at 0 would (`Retain::forms_pseudo_context`). The
-    // guard is what is cheap and decides most elements, and all of it is the scan's to say again: it works out the same for a
-    // patch of the root and for the frame built whole.
-    let pseudo_context = !stacking_root
-        && !lift_absorbed
-        && crate::layout::stacking::is_context_candidate(&resolved, stacking_item)
-        && style.is_some_and(|style| style.visibility.is_none())
-        && ctx.retain.forms_pseudo_context(
-            tree,
-            id,
-            &ctx.inherited.colors,
-            &ctx.inherited.lengths,
-            ctx.inherited.visibility_set,
-        );
+    let pseudo_context = ctx.retain.forms_pseudo_context(
+        tree,
+        id,
+        &resolved,
+        stacking_item,
+        style,
+        stacking_root || lift_absorbed,
+        &ctx.inherited,
+    );
     ctx.retain.stacking(|| {
         (
             if lift_absorbed { None } else { crate::layout::stacking::lift_z(&resolved, stacking_item) },

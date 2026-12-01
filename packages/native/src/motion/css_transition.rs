@@ -603,7 +603,7 @@ pub(crate) fn transitions_only_colours(style: &StyleDesc) -> bool {
 /// not known yet or does not parse, which matches every property. A run is a `z-index` between the value it left and the one it
 /// goes to, which the style does not declare at the instant the run starts.
 pub(crate) fn can_transition_z_index(style: &StyleDesc) -> bool {
-    style.any_block(&|block| {
+    crate::layout::stacking::any_block(style, &|block| {
         if holds_unknown_list(block) {
             return true;
         }
@@ -2036,6 +2036,20 @@ impl CssTransitions {
             .is_some_and(|state| {
                 state.running.keys().chain(state.disowned.iter().map(|(key, _)| key)).any(|key| matches!(key, PropKey::Style(prop) if prop.is_transform()))
             })
+    }
+
+    /// [`CssAnimations::stacking_runs`] for the transitions that are running.
+    pub(crate) fn stacking_runs(&self, into: &mut Vec<(u64, u8)>) {
+        for (id, state) in &self.states {
+            let bits = state
+                .running
+                .keys()
+                .chain(state.disowned.iter().map(|(key, _)| key))
+                .fold(0, |bits, key| bits | key.stacking_run());
+            if bits != 0 {
+                into.push((*id, bits));
+            }
+        }
     }
 
     /// Whether every transition running on `id` is on a property that only changes what it paints.

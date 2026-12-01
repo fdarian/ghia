@@ -96,11 +96,34 @@ pub(crate) fn is_context_candidate(resolved: &Resolved, item: bool) -> bool {
         && !creates_context(resolved, item)
 }
 
+/// Whether `test` holds for `style` or for any block that can be laid over it: a state (and what a state holds), or an
+/// `@container` rule. For a property that no block may set, the answer is the same in every state the element is built in.
+pub(crate) fn any_block(style: &StyleDesc, test: &dyn Fn(&StyleDesc) -> bool) -> bool {
+    test(style)
+        || crate::css::var_substitution::state_blocks(style)
+            .into_iter()
+            .any(|(_, state)| state.is_some_and(|state| any_block(state, test)))
+        || style.container_rules.as_ref().is_some_and(|rules| rules.any_style(|block| any_block(block, test)))
+}
+
+/// Whether the style of an element, in any block, gives it a `visibility` or can move it (an animation, or a `var()` that may be
+/// one): the elements above a context candidate that do are lift barriers when they hide it, and `visible` ones are inside
+/// one (`Inherited::visibility_set`). A transition list is not a reason of its own: it runs only from a change of the computed
+/// `visibility`, which a block declares or an element above it does.
+pub(crate) fn may_set_visibility(style: &StyleDesc) -> bool {
+    any_block(style, &|block| {
+        block.visibility.is_some()
+            || crate::css::var_substitution::holds_key(block, &["visibility"])
+            || crate::motion::declares_animation(block)
+    })
+}
+
 /// Whether `element` alone, apart from what it holds, may be made a context under the rule of [`is_context_candidate`]: it is a
 /// candidate by its declared style, and no block that can be laid over that style gives it a `z-index`, a `visibility`, or
 /// a run of either, which would give it a `z-index` of its own where it does not declare one or end the lift of what it holds
 /// (a hidden element is a lift barrier, `Window::with_lift_barrier`: nothing in it is lifted). The elements above it are the
-/// build's to say (`Inherited::visibility_set`): they are not part of a scan of the subtree.
+/// build's to say (`Inherited::visibility_set`), and a run that a script started is the frame's (`Retain::stacking_runs`): they
+/// are not part of a scan of the subtree.
 pub(crate) fn may_form_context_alone(
     tree: &RetainedTree,
     element: &RetainedElement,
@@ -114,37 +137,48 @@ pub(crate) fn may_form_context_alone(
     is_context_candidate(&declared, false)
         && !is_forced_context(tree, element)
         && !is_virtual_row(tree, element)
-        && !style.any_block(&|block| {
+        && !any_block(style, &|block| {
             block.z_index.is_some()
-                || block.visibility.is_some()
-                || crate::css::var_substitution::holds_key(block, &["zIndex", "visibility", "position"])
+                || crate::css::var_substitution::holds_key(block, &["zIndex", "position"])
                 || crate::motion::declares_animation(block)
         })
+        && !may_set_visibility(style)
         && !crate::events::hover_paint::runs_motion(element)
 }
 
-/// Whether `element`, if it is lifted into the context it is in (or something below it that is not in a context of its own is),
-/// may sit at a `z-index` other than 0 in any state it is built in: it declares one in the style or in any block that can be laid
-/// over it (a state, a focus variant, an `@container` rule), declares one through a `var()`, is animated or moved by Motion
-/// (which can give it one: the keyframes are not known to a scan), or can have a run of a transition give it one. A run starts
-/// from a `z-index` that the style no longer declares, so a list that can match it counts when the element can be lifted at all
-/// (it is positioned in some state, or is an item) or declares any. `z-index: 0` is not one.
-pub(crate) fn may_leave_z_zero(tree: &RetainedTree, element: &RetainedElement) -> bool {
+/// How far an element reaches from `z-index: 0` when it is lifted into the context it is in (or something below it that is not
+/// in a context of its own is): in any state it is built in.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ZEscape {
+    /// It declares a `z-index` other than 0 in the style or in any block that can be laid over it (a state, a focus variant, an
+    /// `@container` rule) or through a `var()`, is animated or moved by Motion (which can give it one: the keyframes are not known
+    /// to a scan), or can have a run of a transition give it one from a `z-index` the style no longer declares, which a list that
+    /// matches it does when the element is positioned in some state or declares one. `z-index: 0` is not one.
+    pub always: bool,
+    /// A transition list that matches `z-index` is all that can give it one, which only an item of a flex or grid container
+    /// (`Div`'s flag for a `z-index` it takes without a `position`) is lifted by. Whether the element is one is its parent's to
+    /// say, and not part of what is cached of the subtree.
+    pub as_item: bool,
+}
+
+/// [`ZEscape`] of `element`, from its own style only.
+pub(crate) fn may_leave_z_zero(element: &RetainedElement) -> ZEscape {
     if crate::events::hover_paint::runs_motion(element) {
-        return true;
+        return ZEscape { always: true, as_item: false };
     }
     let Some(style) = element.style.as_deref() else {
-        return false;
+        return ZEscape::default();
     };
     let declares = |block: &StyleDesc| block.z_index.is_some() || crate::css::var_substitution::holds_key(block, &["zIndex"]);
-    style.any_block(&|block| {
+    let transitions = crate::motion::can_transition_z_index(style);
+    let always = any_block(style, &|block| {
         block.z_index.is_some_and(|z| round_z(z) != 0)
             || crate::css::var_substitution::holds_key(block, &["zIndex"])
             || crate::motion::declares_animation(block)
-    }) || (crate::motion::can_transition_z_index(style)
-        && (style.any_block(&declares)
-            || style.any_block(&|block| block.position.is_some() || crate::css::var_substitution::holds_key(block, &["position"]))
-            || is_item(tree, element)))
+    }) || (transitions
+        && (any_block(style, &declares)
+            || any_block(style, &|block| block.position.is_some() || crate::css::var_substitution::holds_key(block, &["position"]))));
+    ZEscape { always, as_item: transitions && !always }
 }
 
 /// The condition of zed's `Style::group_effect`: opacity below 1 or an animation of it that is
@@ -877,7 +911,8 @@ mod tests {
         assert!(forced(5));
     }
 
-    fn lone(json: &str) -> (RetainedTree, u64) {
+    /// The element 2 of `1 > 2 > 3` styled by `json`.
+    fn lone(json: &str) -> RetainedTree {
         let mut tree = RetainedTree::new();
         for id in 1..=3 {
             tree.create_element(id, "div".into());
@@ -886,7 +921,7 @@ mod tests {
         tree.append_child(1, 2);
         tree.append_child(2, 3);
         tree.set_style_arc(2, Arc::new(serde_json::from_str(json).expect("a style")));
-        (tree, 2)
+        tree
     }
 
     #[test]
@@ -907,28 +942,44 @@ mod tests {
     #[test]
     fn an_element_may_leave_z_zero_by_any_block_a_run_or_a_var() {
         let leaves = |json: &str| {
-            let (tree, id) = lone(json);
-            may_leave_z_zero(&tree, &tree.elements[&id])
+            let tree = lone(json);
+            let escape = may_leave_z_zero(&tree.elements[&2]);
+            (escape.always, escape.as_item)
         };
-        assert!(!leaves(r#"{"position":"absolute"}"#));
-        assert!(!leaves(r#"{"position":"absolute","zIndex":0}"#));
-        assert!(!leaves(r#"{"position":"absolute","zIndex":0.4}"#));
-        assert!(!leaves(r#"{"position":"absolute","transition":"color 1s"}"#));
-        assert!(!leaves(r#"{"transition":"all 1s"}"#), "not positioned, and declares no z-index");
-        assert!(leaves(r#"{"position":"absolute","zIndex":1}"#));
-        assert!(leaves(r#"{"position":"absolute","zIndex":-1}"#));
-        assert!(leaves(r#"{"hover":{"zIndex":2}}"#));
-        assert!(leaves(r#"{"position":"absolute","transition":"all 1s"}"#));
-        assert!(leaves(r#"{"hover":{"position":"absolute"},"transition":"all 1s"}"#));
-        assert!(leaves(r#"{"zIndex":0,"transition":"all 1s"}"#));
-        assert!(leaves(r#"{"position":"absolute","animation":"rise 1s"}"#));
+        assert_eq!(leaves(r#"{"position":"absolute"}"#), (false, false));
+        assert_eq!(leaves(r#"{"position":"absolute","zIndex":0}"#), (false, false));
+        assert_eq!(leaves(r#"{"position":"absolute","zIndex":0.4}"#), (false, false));
+        assert_eq!(leaves(r#"{"position":"absolute","transition":"color 1s"}"#), (false, false));
+        assert_eq!(leaves(r#"{"position":"absolute","zIndex":1}"#), (true, false));
+        assert_eq!(leaves(r#"{"position":"absolute","zIndex":-1}"#), (true, false));
+        assert_eq!(leaves(r#"{"hover":{"zIndex":2}}"#), (true, false));
+        assert_eq!(leaves(r#"{"position":"absolute","transition":"all 1s"}"#), (true, false));
+        assert_eq!(leaves(r#"{"hover":{"position":"absolute"},"transition":"all 1s"}"#), (true, false));
+        assert_eq!(leaves(r#"{"zIndex":0,"transition":"all 1s"}"#), (true, false));
+        assert_eq!(leaves(r#"{"position":"absolute","animation":"rise 1s"}"#), (true, false));
+        // Not positioned and declaring no z-index: a transition of one is a run only where the element is an item, which its parent says.
+        assert_eq!(leaves(r#"{"transition":"all 1s"}"#), (false, true));
+        assert_eq!(leaves(r#"{"transition":"z-index 1s"}"#), (false, true));
+    }
+
+    #[test]
+    fn an_element_may_set_visibility_by_any_block_a_var_or_an_animation() {
+        let sets = |json: &str| {
+            let tree = lone(json);
+            may_set_visibility(tree.elements[&2].style.as_deref().expect("a style"))
+        };
+        assert!(!sets(r#"{"position":"relative","transition":"all 1s"}"#), "a list alone changes nothing that is not declared");
+        assert!(sets(r#"{"visibility":"visible"}"#));
+        assert!(sets(r#"{"hover":{"visibility":"hidden"}}"#));
+        assert!(sets(r#"{"animation":"blink 1s"}"#));
+        assert!(sets(r#"{"focus":{"animation":"blink 1s"}}"#));
     }
 
     #[test]
     fn a_context_candidate_alone_declares_no_z_index_visibility_or_run() {
         let alone = |json: &str| {
-            let (tree, id) = lone(json);
-            may_form_context_alone(&tree, &tree.elements[&id], &ColorContext::root(Scheme::Light), &LengthContext::for_tests())
+            let tree = lone(json);
+            may_form_context_alone(&tree, &tree.elements[&2], &ColorContext::root(Scheme::Light), &LengthContext::for_tests())
         };
         assert!(alone(r#"{"position":"relative"}"#));
         assert!(alone(r#"{"position":"absolute","transition":"all 1s"}"#));
@@ -937,6 +988,7 @@ mod tests {
         assert!(!alone(r#"{"position":"relative","visibility":"visible"}"#));
         assert!(!alone(r#"{"position":"relative","focus":{"visibility":"hidden"}}"#));
         assert!(!alone(r#"{"position":"relative","animation":"rise 1s"}"#));
+        assert!(!alone(r#"{"position":"relative","hover":{"animation":"rise 1s"}}"#));
         assert!(!alone(r#"{}"#));
     }
 }
