@@ -100,14 +100,16 @@ pub(crate) fn describe_registries(window: WindowId) -> String {
     })
 }
 
-/// A frame moved the rows of a list in place: what the roots `roots` wrote here is `by` further.
-pub(crate) fn shift(window: WindowId, roots: &crate::tape::Roots, by: gpui::Point<gpui::Pixels>) {
+/// A frame moved the rows of a list in place: what each of the roots (the lists `roots` hold) wrote here is `by` further.
+pub(crate) fn shift(window: WindowId, roots: &[&rustc_hash::FxHashSet<u64>], by: gpui::Point<gpui::Pixels>) {
     with_frame(window, |frame| {
-        frame.registry.shift(roots, by, |entry, by| entry.to_window = moved_matrix(entry.to_window, by));
-        frame.start_regions.shift(roots, by, |region, by| {
-            region.bounds.origin += by;
-            region.to_window = moved_matrix(region.to_window, by);
-        });
+        for held in roots {
+            frame.registry.shift(held, by, |entry, by| entry.to_window = moved_matrix(entry.to_window, by));
+            frame.start_regions.shift(held, by, |region, by| {
+                region.bounds.origin += by;
+                region.to_window = moved_matrix(region.to_window, by);
+            });
+        }
     });
 }
 

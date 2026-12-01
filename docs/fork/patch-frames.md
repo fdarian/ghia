@@ -1314,7 +1314,7 @@ what the frame shown cut moved by the offset would be. So for each row it makes 
   a share of the tick that grows with the mounted rows. `ScrollRun::is_clipped_away_at` (zed `scene.rs` `RecordedReach`) tells it from the
   recording alone: the union of what the recorded operations draw, or open a layer for, moved by the delta and cut by the clip, one pixel to spare.
   A run for which that is empty before and after keeps its operations as the frame holds them (clipped away, so the scene places nothing for
-  them and their extents are not taken for the damage), and everything else of the move still runs: `run.delta`, `reach`, the hitboxes, `scrolled_to`, the hook. The
+  them and their extents are not taken for the damage), and everything else of the move still runs: `run.delta`, `reach`, the hitboxes, `scrolled_to`, the tape shift of the moved-roots callback. The
   total a later translate puts it at is made from the recording by the absolute delta, so the stale operations carry nothing. Not told by a box,
   so written as before (`RecordedReach::Unsaid`): a recording with a group, a surface or a native surface; an operation that draws, or a non-empty
   `StartLayer`, under a mask that replaced the one around it and that the clip does not cut (`Replaced { derived: false }`); and any `WidenGroups`, an empty box
@@ -1325,8 +1325,9 @@ what the frame shown cut moved by the offset would be. So for each row it makes 
   of the one in the frame. `hitboxes_changed` and the hit test at the pointer are redone (`mouse_hit_test`), as a draw does; the cursor
   is asked again.
 - **The root.** `RetainedState::scrolled_to` sets the delta the root is put at and runs `Relocation::apply` (the handles of text layouts and
-  scroll handles, `note_relocated`), and the root's replay listener is told with `RetainedPhase::Scrolled(shift)`. The listener of Ghia
-  (`replay_hook`) moves what the root wrote into the registries: `TapeStore::shift`.
+  scroll handles, `note_relocated`). What the roots wrote into the registries is moved once for the whole translate, not once per root: after
+  every root has its delta, gpui calls the owner's `Window::set_scroll_patch_moved` callback with the shift (the same for every root) and the roots that
+  have a replay listener, clipped away ones among them, and Ghia's (`install_scroll_gate`) calls `TapeStore::shift_all`.
 - **The list.** The run keeps the new delta and the list's `ListFrame::scrolled` the new position, so the frame after (a translate again, or
   a classification, or a whole frame) is from this one. `ListState`'s own position was set by `scroll()` and the list's scroll listener
   measures from the layout of the frame shown, which a translate does not change.
@@ -1345,11 +1346,15 @@ prediction still checked afterwards. `Window` is a draw that is a layout pass, m
 **Layout and reads (what was chosen).** A bounds read after a translate does not lay out again and sees the moved rows: the registries
 are made complete rather than left to a layout pass, so the window is marked layout-current as after a drawn frame. They are
 `Roots`-aware: each registry write remembers the list of its tape it was made into (`tape::owner`) and a list nested in a root is found
-through the parents the tapes record, so `TapeStore::shift` moves exactly what a root and the roots nested in it wrote, by the shift and
+through the parents the tapes record, so `TapeStore::shift_all` moves exactly what each root and the roots nested in it wrote, by the shift and
 not to an absolute place: the boxes of `getBoundingClientRect` (the replays that put a root back are further by it; the boxes a frame
 wrote for a root it built are moved where they are kept), the matrices of the text registry and the start regions (a press hits the text
 where it is), and the replays that have not been read. The paragraphs and the text layouts move by their handles. A registry that gains
-a writer has to be shifted here. The alternative (leave the window dirty so that the next read lays out) was not taken: a dirty window is
+a writer has to be shifted here. The cost is what the moved roots wrote, not the registries: `shift_all` takes the lists each root holds
+(`Roots::lists`) once and each registry finds the writes of those lists through its index by list (`Layered::shift`, the index `replace`
+keeps; it is made once, on the first shift after a write or a splice changed the registry, and a translate that only moves roots keeps it),
+and the live boxes by looking the lists up, so a translate that moves 30 roots of a page no longer walks the page's registries 30 times.
+The tape of a root that is clipped away is shifted all the same: the boxes of an overscan row are readable. The alternative (leave the window dirty so that the next read lays out) was not taken: a dirty window is
 drawn again whole by the frame loop.
 
 ### The accessibility tree
@@ -1505,8 +1510,8 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
   and `Region.bottom` that no longer hold.
 - **The translate** writes the runs as a list's, then the hitboxes no root holds (`Hitbox::scrolled_by`: the box moved, the clip around it stays), the
   scroller's `ScrollAnchoring` as its prepaint would leave it (`note_scrolled_in_place`: the anchor is dropped, the offset is the one the last step
-  left, and the next layout picks another), the thumbs, the runs' hooks (`RetainedPhase::Scrolled`, which moves what the roots wrote into the
-  registries), and tells the owner of the scroller (`InteractiveElement::on_scroll_translated(shift)`): Ghia's moves the boxes the build wrote for the
+  left, and the next layout picks another), the thumbs, the owner's moved-roots callback (`set_scroll_patch_moved`, which moves what the roots wrote into the
+  registries once for all of them), and tells the owner of the scroller (`InteractiveElement::on_scroll_translated(shift)`): Ghia's moves the boxes the build wrote for the
   elements between the scroller and the roots (`automation::shift_built`; a box a root's tape holds moves with the root). The `scroll` event of
   `onScroll` is not the translate's: it is reported from the offset by the frame steps ahead of the draw (`frame_steps.rs`), the same for a built frame.
   The owner says whether it can be told before anything is written (`on_scroll_translated(ready, ..)`): Ghia's can when the tree is not locked by an update, and
@@ -1738,7 +1743,7 @@ A scroll that changes which rows show is a translate as well, when every row tha
 
 **A programmatic write takes the same route.** `scrollTo`, `scrollTop = n` and what they are made of (`scroll_write::finish_write`) say that the list scrolled with `Window::note_list_scrolled` (`invalidate_after_scroll`), where only a wheel did before, and notify nothing ([a key in one draw](#a-key-in-one-draw-slice-g3c)). A scroll to a row (`scrollToItem`) is applied by the render that follows and is a whole frame, as is a write while the layout is behind the tree.
 
-**What Ghia keeps for a row.** gpui tells the owner nothing of the rows it takes out, so `TapeStore` works it out (`Rows`, `settle_rows`): `build_virtual_child` notes each row it builds, `RetainedPhase::Scrolled` each row that stayed, and the rows of the frame shown that are in a list that moved and are neither are the ones that left. The classifier's gate folds what was built since the last whole frame into the rows of the frame shown, and a frame built whole starts them over. What a row that left wrote is taken out of the registries (the boxes, the text and start regions, the paragraphs: `Layered::replace` with nothing in its place) and its tape goes; what the rows that came in wrote is at the end of the registries, so the ones that need an order (text, start regions, paragraphs) are put where the rows of the list are, in the order of the list (`Layered::order_by_rows`). Then the page forgets the row (`Retain::forget_left_rows`): its records and dynamic entries, the patch roots and anchors under it and its entry in the rows the next whole frame sweeps. This has to be done before the next frame builds, because a row that came in again with a record would be skipped, and gpui dropped the recording the skip stands for with the row. It runs when the translate is settled (`set_scroll_patch_settled`, before the sweeps that read boxes), before a frame is built, before the classifier asks again, and, under the verifier, when the registries are described. `visibleRange` and `seen_rows` are as they were: the first is reported by the scroll handler of a wheel and by `scrollToItem`, the second is the rows built so far.
+**What Ghia keeps for a row.** gpui tells the owner nothing of the rows it takes out, so `TapeStore` works it out (`Rows`, `settle_rows`): `build_virtual_child` notes each row it builds, `TapeStore::shift_all` each row that stayed, and the rows of the frame shown that are in a list that moved and are neither are the ones that left. The classifier's gate folds what was built since the last whole frame into the rows of the frame shown, and a frame built whole starts them over. What a row that left wrote is taken out of the registries (the boxes, the text and start regions, the paragraphs: `Layered::replace` with nothing in its place) and its tape goes; what the rows that came in wrote is at the end of the registries, so the ones that need an order (text, start regions, paragraphs) are put where the rows of the list are, in the order of the list (`Layered::order_by_rows`). Then the page forgets the row (`Retain::forget_left_rows`): its records and dynamic entries, the patch roots and anchors under it and its entry in the rows the next whole frame sweeps. This has to be done before the next frame builds, because a row that came in again with a record would be skipped, and gpui dropped the recording the skip stands for with the row. It runs when the translate is settled (`set_scroll_patch_settled`, before the sweeps that read boxes), before a frame is built, before the classifier asks again, and, under the verifier, when the registries are described. `visibleRange` and `seen_rows` are as they were: the first is reported by the scroll handler of a wheel and by `scrollToItem`, the second is the rows built so far.
 
 **Pinned** by `scroll-patch-membership.test.tsx` (react): a list of 80 rows of different heights, every row measured, scrolled by `scrollTo` and by wheel to bring in 1, 2 and 5 rows at the bottom and at the top, each a membership translate, with the picture, the boxes of every row, what is under points and the clicks on the rows that came in equal to the ones with the translate off; the same steps compared with the frame built whole by the retention verifier, registries included (the frame before each is built whole with nothing replayed, `rebuild`); a row that comes back is built, and one that left has no box. Also in `tape.rs` and `retain.rs`.
 
@@ -1772,7 +1777,7 @@ The two things G3c's measurement left holding the translate are done by zed (`32
 
 **The overdraw is measured inside the draw.** When a list scroll is noted, before the classifier reads the list, gpui measures the rows in the leading and trailing overdraw that have no size, as `layout_items` does (`render_item`, then laid out as a root at the content width, `MinContent`), so the extent, the clamp of a wheel and the thumb are the ones a frame built whole leaves, and `Membership.unmeasuredOverdraw` is held only when a row that shows has no size. The measuring runs `build_virtual_child` for those rows, which does there what a whole frame's `layout_items` does: `seen_rows` and `Retain::begin_row` note the row, the row gets its tape (empty: nothing is painted), and nothing is written into the registries, since the registries are written by paint and the rows are not painted. `visibleRange` is reported by the scroll handler and `scrollToItem` and is not touched. Rows the list measured above the scroll position at another height than it estimated move the position, as they do in a frame built whole, and the translate shifts the rows by it.
 
-**A row that stays and no longer fits is built again.** A row whose recording does not cover the clip at the place the scroll puts it (`Region`, half a list's height from where it was recorded) or meets a clip differently (`Clip`) is taken out and built where it is, as a row that comes in is: `rowsBuilt` counts it, `rowsRebuilt` says how many of those stayed. It is not moved, so `RetainedPhase::Scrolled` is not called for it, and its frame is a membership translate.
+**A row that stays and no longer fits is built again.** A row whose recording does not cover the clip at the place the scroll puts it (`Region`, half a list's height from where it was recorded) or meets a clip differently (`Clip`) is taken out and built where it is, as a row that comes in is: `rowsBuilt` counts it, `rowsRebuilt` says how many of those stayed. It is not moved, so it is not among the roots `set_scroll_patch_moved` is given, and its frame is a membership translate.
 
 **What Ghia keeps for a row built again.** The frame shown holds the row, and the build writes what the row writes a second time, so `TapeStore::row_built` (told by `build_virtual_child`, with whether the build records, which a pass that only lays out does not) says the row is one of the frame shown, built again:
 

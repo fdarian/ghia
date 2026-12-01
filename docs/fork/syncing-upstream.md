@@ -339,7 +339,7 @@ each entry or applies it again.
   window (`Window::set_scroll_patch`; a window that does not turn it on is drawn as upstream draws it). A scroll of a list that
   changes which rows show, and a scroll that comes in the same draw as a patch, are a frame that moves the rows of the frame
   shown instead of a frame built whole.
-- **What it changes.** The rows that stay are moved (`RetainedPhase::Scrolled`), the rows that leave are taken out of every frame
+- **What it changes.** The rows that stay are moved (and what they wrote outside the frame is handed to the owner's `set_scroll_patch_moved` once), the rows that leave are taken out of every frame
   vector (`patch_splice.rs`, the insertion and removal forms), and the rows that come in are built through the builder the list
   was given, each laid out as a root of its own and spliced in at its place; `ScrollPatchCounters` counts them
   (`membership_frames`, `rows_built`, `rows_rebuilt`, `rows_removed`, `composed`) and the reasons a frame stays whole (`Membership.*`, `Region`,

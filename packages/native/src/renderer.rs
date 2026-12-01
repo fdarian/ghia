@@ -11730,7 +11730,6 @@ pub(crate) fn replay_hook(
             gpui::RetainedPhase::LiftedBegin(rel) => return tapes.begin_lifted(id, rel),
             gpui::RetainedPhase::LiftedEnd => return tapes.end_lifted(id),
             gpui::RetainedPhase::LiftedPaint(rel) => crate::tape::Phase::Lifted(rel),
-            gpui::RetainedPhase::Scrolled(shift) => return tapes.shift(window.window_handle().window_id(), id, shift),
         };
         tapes.replay(window.window_handle().window_id(), id, phase, delta, &tapes.doc_of(id));
     }

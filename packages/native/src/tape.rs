@@ -756,22 +756,20 @@ impl<T> Layered<T> {
         }
     }
 
-    /// Moves every write that was made into one of the lists `roots` stand for, or into one
-    /// nested in them, `by` further, with `moves`, and every replay that puts one of them back.
-    pub(crate) fn shift(&mut self, roots: &Roots, by: Point<Pixels>, mut moves: impl FnMut(&mut T, Point<Pixels>)) {
-        for slot in &mut self.pending {
-            match slot {
-                Slot::One(value, list) if roots.hold(*list) => moves(value, by),
-                Slot::Live(live) if roots.hold(live.entries.serial) => live.delta = live.delta + by,
-                _ => {}
+    /// Moves every write that was made into one of the lists `held` (the lists of a root, [`Roots::lists`]) `by` further, and
+    /// every replay that puts one of them back. Like [`Self::replace`] it asks the index for the writes of those lists and does
+    /// not look at the others, so a translate that moves some rows of a page pays for what they wrote and not for the page.
+    pub(crate) fn shift(&mut self, held: &FxHashSet<u64>, by: Point<Pixels>, mut moves: impl FnMut(&mut T, Point<Pixels>)) {
+        for run in runs_held_by(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner(), held) {
+            for slot in &mut self.pending[run] {
+                match slot {
+                    Slot::One(value, _) => moves(value, by),
+                    Slot::Live(live) => live.delta = live.delta + by,
+                }
             }
         }
-        let mut last = (u64::MAX, false);
-        for (value, list) in self.read.iter_mut().zip(&self.owners) {
-            if last.0 != *list {
-                last = (*list, roots.hold(*list));
-            }
-            if last.1 {
+        for run in runs_held_by(&mut self.placed, self.owners.len(), |at| self.owners[at], held) {
+            for value in &mut self.read[run] {
                 moves(value, by);
             }
         }
@@ -850,7 +848,7 @@ impl Roots {
     }
 
     /// Every list that [`Self::hold`] holds: the roots and the lists nested in them, however deep.
-    fn lists(&self) -> FxHashSet<u64> {
+    pub(crate) fn lists(&self) -> FxHashSet<u64> {
         let mut lists: FxHashSet<u64> = self.0.iter().copied().collect();
         CHILDREN.with(|children| {
             let children = children.borrow();
@@ -1198,7 +1196,7 @@ pub(crate) struct Membership {
 }
 
 /// Which rows of virtual lists the frame shown has, and what a frame that moved them in place did to
-/// that: gpui puts the rows that stay where the scroll takes them (`RetainedPhase::Scrolled`), builds
+/// that: gpui puts the rows that stay where the scroll takes them ([`TapeStore::shift_all`]), builds
 /// the ones that come in, and the ones that stay but cannot be put where the scroll takes them, through
 /// the builder of the list, and takes out the ones that leave without saying which. A row that is in the
 /// frame shown, in a list that moved, and neither stayed nor was built, left ([`TapeStore::settle_rows`]).
@@ -1389,28 +1387,35 @@ impl TapeStore {
         tape.borrow().replay(window, phase, delta, doc);
     }
 
-    /// A frame moved the rows of a list in place: the root `root` is `shift` further than the frame
-    /// shown had it, and everything it wrote into the registries that the frame shown made is moved
-    /// the same. Not written again, which would put it into the registries twice.
-    pub(crate) fn shift(&self, window: WindowId, root: u64, shift: Point<Pixels>) {
-        self.rows.borrow_mut().kept.insert(root);
+    /// A frame moved the rows of a list in place: each of `roots` is `shift` further than the frame shown had it, and everything
+    /// it wrote into the registries that the frame shown made is moved the same. Not written again, which would put it into the
+    /// registries twice. All the roots of a translate come in one call, so each registry is asked once and finds the writes of the
+    /// roots by list, not by looking at every write for each root.
+    pub(crate) fn shift_all(&self, window: WindowId, roots: &[u64], shift: Point<Pixels>) {
+        let mut moves = Vec::with_capacity(roots.len());
         {
+            let mut rows = self.rows.borrow_mut();
             let mut moved = self.moved.borrow_mut();
-            let at = moved.entry(root).or_default();
-            *at = *at + shift;
+            let tapes = self.tapes.borrow();
+            for root in roots {
+                rows.kept.insert(*root);
+                let at = moved.entry(*root).or_default();
+                *at = *at + shift;
+                let tape = tapes.get(root).expect("a root that a frame moves has the tape of the build it was recorded from").borrow();
+                let mut boxes = Vec::new();
+                tape.each(Kind::Bounds, &mut |data, _| boxes.push(crate::automation::id_of_bounds_write(data)));
+                moves.push((boxes, tape.roots().lists()));
+            }
         }
-        let tape = self
-            .tapes
-            .borrow()
-            .get(&root)
-            .expect("a root that a frame moves has the tape of the build it was recorded from")
-            .clone();
-        let tape = tape.borrow();
-        let roots = tape.roots();
-        let mut boxes = Vec::new();
-        tape.each(Kind::Bounds, &mut |data, _| boxes.push(crate::automation::id_of_bounds_write(data)));
-        crate::automation::shift(window, &boxes, &roots, shift);
-        crate::text::shift(window, &roots, shift);
+        crate::automation::shift(window, &moves, shift);
+        let held: Vec<_> = moves.iter().map(|(_, held)| held).collect();
+        crate::text::shift(window, &held, shift);
+    }
+
+    /// [`Self::shift_all`] for one root.
+    #[cfg(test)]
+    pub(crate) fn shift(&self, window: WindowId, root: u64, shift: Point<Pixels>) {
+        self.shift_all(window, &[root], shift);
     }
 
     /// A frame is built whole: the rows it builds are the rows of the frame shown.
@@ -2630,7 +2635,7 @@ mod tests {
         registry.push(3);
         log(window, "unrelated");
         let by = gpui::point(gpui::px(0.0), gpui::px(-5.0));
-        registry.shift(&roots(&outer), by, |value, by| *value += f32::from(by.y) as i32);
+        registry.shift(&roots(&outer).lists(), by, |value, by| *value += f32::from(by.y) as i32);
         let read: Vec<i32> = registry.all(Kind::Paragraph, |_, _, _| 0).to_vec();
         assert_eq!(read, [-4, -3, 3]);
     }
@@ -2852,6 +2857,136 @@ mod tests {
 
     fn owner_of(tape: &SharedTape) -> u64 {
         tape.borrow().paint.serial
+    }
+
+    /// What a registry holds and where: the values read with their lists, and for each write that was not read its list and
+    /// either its value or how far its replay is put.
+    fn laid(registry: &Layered<i32>) -> (Vec<(i32, u64)>, Vec<(u64, Result<i32, Point<Pixels>>)>) {
+        let read = registry.read.iter().copied().zip(registry.owners.iter().copied()).collect();
+        let pending = registry
+            .pending
+            .iter()
+            .map(|slot| match slot {
+                Slot::One(value, list) => (*list, Ok(*value)),
+                Slot::Live(live) => (live.entries.serial, Err(live.delta)),
+            })
+            .collect();
+        (read, pending)
+    }
+
+    /// What a shift did before the registry had an index: look at every write and ask whether the root holds its list.
+    fn shift_by_scanning(registry: &mut Layered<i32>, roots: &Roots, by: Point<Pixels>) {
+        for slot in &mut registry.pending {
+            match slot {
+                Slot::One(value, list) if roots.hold(*list) => *value += f32::from(by.y) as i32,
+                Slot::Live(live) if roots.hold(live.entries.serial) => live.delta = live.delta + by,
+                _ => {}
+            }
+        }
+        for (value, list) in registry.read.iter_mut().zip(&registry.owners) {
+            if roots.hold(*list) {
+                *value += f32::from(by.y) as i32;
+            }
+        }
+    }
+
+    #[test]
+    fn a_shift_finds_the_writes_of_each_root_by_list_as_a_scan_of_every_write_does() {
+        let (outer, inner, second, nested_in_second, replayed, writes_nothing, other) = (
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+        );
+        row_with_nested_list(&outer, &inner);
+        row_with_nested_list(&second, &nested_in_second);
+        record(&replayed, &[7]);
+        record(&other, &[8]);
+        record(&writes_nothing, &[]);
+        let (outer_list, inner_list, second_list, nested_list, other_list) =
+            (owner_of(&outer), owner_of(&inner), owner_of(&second), owner_of(&nested_in_second), owner_of(&other));
+
+        let registry = || {
+            let mut registry: Layered<i32> = Layered::default();
+            push_owned(&mut registry, 0, &[10]);
+            push_owned(&mut registry, outer_list, &[20]);
+            push_owned(&mut registry, inner_list, &[21]);
+            push_owned(&mut registry, second_list, &[30]);
+            push_owned(&mut registry, other_list, &[40]);
+            push_owned(&mut registry, nested_list, &[31]);
+            push_owned(&mut registry, outer_list, &[22]);
+            registry
+        };
+        let with_replays = || {
+            let mut registry = registry();
+            numbers(&mut registry);
+            // Not read: writes and replays after the ones that were.
+            registry.push_live(lives_of(&replayed).remove(0));
+            registry.push_live(lives_of(&other).remove(0));
+            push_owned(&mut registry, second_list, &[32]);
+            push_owned(&mut registry, nested_list, &[33]);
+            registry
+        };
+
+        let down = |dy: f32| gpui::point(gpui::px(0.0), gpui::px(dy));
+        for (name, make) in [("unread", &registry as &dyn Fn() -> Layered<i32>), ("with replays", &with_replays)] {
+            let (mut found, mut scanned) = (make(), make());
+            for (at, root) in [&outer, &second, &writes_nothing, &replayed, &nested_in_second, &other, &outer].into_iter().enumerate() {
+                let by = down(-(at as f32) - 1.0);
+                found.shift(&root.borrow().roots().lists(), by, |value, by| *value += f32::from(by.y) as i32);
+                shift_by_scanning(&mut scanned, &root.borrow().roots(), by);
+                assert_eq!(laid(&found), laid(&scanned), "{name}: after root {at}");
+            }
+        }
+
+        // A write after the index was made is of any list, so the next shift makes it again.
+        let mut found = registry();
+        found.shift(&outer.borrow().roots().lists(), down(-1.0), |value, by| *value += f32::from(by.y) as i32);
+        assert!(found.placed.is_some());
+        push_owned(&mut found, outer_list, &[23]);
+        found.shift(&outer.borrow().roots().lists(), down(-1.0), |value, by| *value += f32::from(by.y) as i32);
+        assert_eq!(numbers(&mut found), [10, 18, 19, 30, 40, 31, 20, 22]);
+    }
+
+    #[test]
+    fn a_translate_that_moves_several_roots_at_once_leaves_the_registries_as_moving_them_one_by_one_does() {
+        let (batched, one_by_one) = (WindowId::from(925), WindowId::from(926));
+        let by = gpui::point(gpui::px(-7.0), gpui::px(0.0));
+        let build = |window: WindowId| {
+            crate::automation::forget_window(window);
+            let tapes = TapeStore::default();
+            tapes.begin_rows();
+            for row in 1..=6 {
+                built_row(&tapes, window, 100, row);
+            }
+            tapes.fold_rows(window);
+            // A new frame puts the rows that stay back, so that what they wrote is a replay the registries hold and not a write.
+            crate::automation::forget_window(window);
+            for row in [1, 2, 4, 6] {
+                tapes.replay(window, row, Phase::Paint, Point::default(), &DocPath::default());
+            }
+            tapes
+        };
+        let (tapes_batched, tapes_one_by_one) = (build(batched), build(one_by_one));
+
+        // 1 and 2 and 4 are put back by a replay, 3 and 5 are not in the frame (their tapes are shifted all the same), and 6, put back too,
+        // is not in the translate.
+        tapes_batched.shift_all(batched, &[1, 2, 3, 4, 5], by);
+        for root in [1, 2, 3, 4, 5] {
+            tapes_one_by_one.shift(one_by_one, root, by);
+        }
+        for row in 1..=6 {
+            assert_eq!(x_of(batched, row), x_of(one_by_one, row), "the box of row {row}");
+            assert_eq!(tapes_batched.moved(row), tapes_one_by_one.moved(row), "how far row {row} moved");
+        }
+        assert_eq!(crate::text::describe_registries(batched), crate::text::describe_registries(one_by_one));
+        assert_eq!(tapes_batched.moved(6), Point::default(), "a root that is not in the translate is where it was");
+        assert_eq!(tapes_batched.moved(1), by);
+        assert_eq!(x_of(batched, 1), Some(1.0 - 7.0), "the box of a root that was replayed moved");
+        assert_eq!(x_of(batched, 6), Some(6.0), "the box of a root that is not in the translate did not");
     }
 
     /// A row of a list: the tape of its build, with the box it painted (`x` from the row, which is what says it was built again
