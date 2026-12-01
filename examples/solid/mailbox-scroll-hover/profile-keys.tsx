@@ -19,6 +19,8 @@
 //   PER_KEY=1            prints every key's instructions (and, with BATCHES=1, its mutation ops: a key that changes the list window has hundreds)
 //   PRE_GC=1             Bun.gc(true) before the first key (separates startup garbage from the keys')
 //   HEAP=1               prints bun:jsc heapStats and the JIT compile counters before and after the keys
+//   ALLOC=1              per key, the JavaScriptCore heap's growth (bytes and objects by type, from bun:jsc heapStats before and after the key, minus the
+//                        cost of one heapStats call); a key during which a collection ran is dropped. Prints per run of the sequence and the top types
 //   MARK_RUNS=1          prints "=== run n done" on stderr after each run of the sequence, to split BUN_JSC_reportCompileTimes=1 output
 //   BATCHES=1            counts the applyBatch calls, their wire bytes and mutation ops per key (parses each batch itself, so not for instruction counts)
 //   HOLD_MS=0            waits before the keys (time to attach `sample`)
@@ -42,6 +44,7 @@ const PER_KEY = process.env.PER_KEY === "1"
 const HEAP = process.env.HEAP === "1"
 const MARK_RUNS = process.env.MARK_RUNS === "1"
 const BATCHES = process.env.BATCHES === "1"
+const ALLOC = process.env.ALLOC === "1"
 const HOLD_MS = Number(process.env.HOLD_MS ?? "0")
 const FRAME_MS = 1000 / 120
 const KEY_UP_AT_MS = 15
@@ -188,6 +191,23 @@ if (process.env.PRE_GC === "1") Bun.gc(true)
 if (HEAP) await jscStats("before keys")
 
 const perKey: number[] = []
+const jsc = ALLOC ? await import("bun:jsc") : undefined
+interface AllocSample {
+  run: number
+  bytes: number
+  extra: number
+  types: Map<string, number>
+}
+const allocSamples: AllocSample[] = []
+let droppedForGc = 0
+function typeCountsDelta(after: Record<string, number>, before: Record<string, number>) {
+  const delta = new Map<string, number>()
+  for (const type of Object.keys(after)) {
+    const change = after[type] - (before[type] ?? 0)
+    if (change !== 0) delta.set(type, change)
+  }
+  return delta
+}
 const opsPerKey: number[] = []
 batchStats.calls = batchStats.chars = batchStats.ops = 0
 /**
@@ -230,7 +250,25 @@ for (let index = 0; index < TOTAL_KEYS; index++) {
   if (key === undefined) throw new Error("empty key sequence")
   const before = readInstructions()
   const opsBefore = batchStats.ops
+  const heapBefore = jsc ? [jsc.heapStats(), jsc.heapStats()] : undefined
   pressKey(key, restOfPeriod)
+  if (jsc && heapBefore) {
+    const heapAfter = jsc.heapStats()
+    const first = heapBefore[0]
+    const second = heapBefore[1]
+    if (heapAfter.objectCount < second.objectCount || heapAfter.heapSize < second.heapSize) droppedForGc++
+    else {
+      const ownTypes = typeCountsDelta(second.objectTypeCounts, first.objectTypeCounts)
+      const types = typeCountsDelta(heapAfter.objectTypeCounts, second.objectTypeCounts)
+      for (const [type, count] of ownTypes) types.set(type, (types.get(type) ?? 0) - count)
+      allocSamples.push({
+        run: Math.floor(index / SEQUENCE.length) + 1,
+        bytes: heapAfter.heapSize - second.heapSize - (second.heapSize - first.heapSize),
+        extra: heapAfter.extraMemorySize - second.extraMemorySize - (second.extraMemorySize - first.extraMemorySize),
+        types,
+      })
+    }
+  }
   perKey.push(readInstructions() - before)
   opsPerKey.push(batchStats.ops - opsBefore)
   if (MARK_RUNS && (index + 1) % SEQUENCE.length === 0) console.error(`=== run ${(index + 1) / SEQUENCE.length} done`)
@@ -289,6 +327,19 @@ if (perRun.length > 0) {
   console.log(`  CPU ms per key, by run: main ${perRun.map((run) => (run.main / SEQUENCE.length).toFixed(2)).join(" ")}`)
   console.log(`                          JIT  ${perRun.map((run) => (run.jit / SEQUENCE.length).toFixed(2)).join(" ")}`)
   console.log(`                          GC   ${perRun.map((run) => (run.gc / SEQUENCE.length).toFixed(2)).join(" ")}`)
+}
+if (ALLOC) {
+  const runs = [...new Set(allocSamples.map((sample) => sample.run))]
+  console.log(`  JS heap growth per key (bytes, objects; keys with a collection dropped: ${droppedForGc} of ${TOTAL_KEYS})`)
+  for (const run of runs) {
+    const samples = allocSamples.filter((sample) => sample.run === run)
+    const objects = sum(samples.map((sample) => sum([...sample.types.values()])))
+    console.log(`    run ${run}: ${samples.length} keys, ${(sum(samples.map((sample) => sample.bytes)) / samples.length / 1024).toFixed(0)} KB, ${(objects / samples.length).toFixed(0)} objects, extra ${(sum(samples.map((sample) => sample.extra)) / samples.length / 1024).toFixed(0)} KB`)
+  }
+  const totals = new Map<string, number>()
+  for (const sample of allocSamples) for (const [type, count] of sample.types) totals.set(type, (totals.get(type) ?? 0) + count)
+  const top = [...totals].sort((a, b) => b[1] - a[1]).slice(0, 14)
+  console.log(`  top object types per key: ${top.map(([type, count]) => `${type} ${(count / allocSamples.length).toFixed(0)}`).join(", ")}`)
 }
 if (HEAP) await jscStats("after keys")
 root.unmount()
