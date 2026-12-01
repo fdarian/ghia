@@ -93,7 +93,14 @@ fn vars_paint_only(tree: &RetainedTree, id: u64, style: &StyleDesc, states: Poin
     if ![&off, &on].into_iter().all(|folded| crate::css::var_substitution::all_resolve(folded, &custom)) {
         return false;
     }
-    let resolved = |folded: StyleDesc| crate::css::var_substitution::resolve(&folded, &custom).map_or(folded, |resolved| *resolved);
+    // A `var()` in how a transition runs says nothing to the rules below, which read the same value in both states: that is
+    // not a reason for a copy of the style per crossing (`holds_unknown_list` reads the held declarations as they are).
+    let resolved = |folded: StyleDesc| {
+        if crate::css::var_substitution::resolves_only(&folded, &TIMING_KEYS) {
+            return folded;
+        }
+        crate::css::var_substitution::resolve(&folded, &custom).map_or(folded, |resolved| *resolved)
+    };
     let (off, on) = (resolved(off), resolved(on));
     transitions_stay_colours(&off, &on) && differs_by_paint_only(&off, &on, false)
 }
@@ -690,6 +697,31 @@ mod tests {
         )));
         assert!(!held(r##"{"--d":"1s","opacity":0.5,"transitionDuration":"var(--d)","hover":{"opacity":0.8}}"##));
         assert!(!held(r##"{"--p":"color, width","opacity":0.5,"transitionProperty":"var(--p)","transitionDuration":"1s","hover":{"opacity":0.8}}"##));
+    }
+
+    #[test]
+    fn a_var_in_how_a_transition_runs_makes_no_copy_of_the_style_at_a_hover() {
+        let clones = |json: &str| {
+            let style = crate::css::var_substitution::parse(json.as_bytes()).unwrap();
+            let (tree, id) = tree_of(style.clone());
+            crate::perf_counters::reset();
+            assert!(hover_paints_only(&tree, id, &style), "{json}");
+            crate::perf_counters::snapshot().style_desc_clones
+        };
+        let theme = r##""--d":"150ms","--e":"ease","--blue":"#3b82f6","--red":"#ef4444""##;
+        let literal = clones(&format!(
+            r##"{{{theme},"backgroundColor":"#223344","transitionProperty":"background-color","transitionDuration":"150ms","transitionTimingFunction":"ease","hover":{{"backgroundColor":"#eee"}}}}"##
+        ));
+        let timing = clones(&format!(
+            r##"{{{theme},"backgroundColor":"#223344","transitionProperty":"background-color","transitionDuration":"var(--d)","transitionTimingFunction":"var(--e)","hover":{{"backgroundColor":"#eee"}}}}"##
+        ));
+        // The one copy more is the probe `differs_by_paint_only` compares with, which the literal style never reaches.
+        assert_eq!(timing, literal + 1, "a `var()` in a duration or a timing function is read as it is held");
+        // A colour that a `var()` gives is still resolved, which is a copy.
+        let colour = clones(&format!(
+            r##"{{{theme},"backgroundColor":"var(--blue)","transitionProperty":"background-color","transitionDuration":"var(--d)","hover":{{"backgroundColor":"var(--red)"}}}}"##
+        ));
+        assert!(colour > timing, "{colour} against {timing}");
     }
 
     #[test]
