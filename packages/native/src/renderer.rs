@@ -2338,6 +2338,8 @@ impl GpuixRenderer {
         // Last window close quits AppKit; tick() returns false and JS exits.
         let app = gpui::Application::with_platform(platform.clone())
             .with_quit_mode(gpui::QuitMode::LastWindowClosed);
+        // Before AppKit launches, so the thread overlaps its main-thread work: docs/fork/frames-and-wakes.md#startup-order.
+        crate::text::prewarm::start(app.text_system());
         let app_handle = app.run_embedded(move |cx: &mut gpui::App| {
             crate::custom_elements::input::init(cx);
             crate::custom_elements::img::init(cx);

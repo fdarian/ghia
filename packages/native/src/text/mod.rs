@@ -26,6 +26,8 @@ mod leaf;
 pub mod paint;
 pub mod paragraph;
 pub(crate) mod plan_cache;
+#[cfg(target_os = "macos")]
+pub(crate) mod prewarm;
 pub mod runs;
 pub mod search;
 pub mod selection;
