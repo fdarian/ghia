@@ -27,6 +27,13 @@
 //                        handler and what it triggers (Solid, host ops, the forced-read flush) is the "input:input:capture -> input:input:bubble" row
 //   MARK_RUNS=1          prints "=== run n done" on stderr after each run of the sequence, to split BUN_JSC_reportCompileTimes=1 output
 //   BATCHES=1            counts the applyBatch calls, their wire bytes and mutation ops per key (parses each batch itself, so not for instruction counts)
+//   FRAMES=1             per draw (drawFrame) of the keys: whether it painted and how (whole or patch), and the deltas of getFrameWorkCounters,
+//                        getRetainedCounters, getBuildCounters and getPatchCounters since the draw before (JSON counters such as the decline reasons
+//                        are flattened to name.key); prints the mean per key over the keys from FRAMES_FROM_RUN (3), by the step the draw came from
+//                        (draw1 after the key down, draw2 after the key up, tick the display-link frames of the rest of the period)
+//   FRAMES=2             also prints every draw of those keys, one line each
+//   FRAMES_FROM_RUN=3    first run (1-based) the FRAMES summary counts, so the JIT warm-up is left out; use LOOPS=4 or more
+//   FRAMES_DEBUG=a,b     with GPUIX_RETAIN_DEBUG=1: prints getRetainDebug() after every painted draw of keys a and b (0-based key indexes)
 //   HOLD_MS=0            waits before the keys (time to attach `sample`)
 // Under a profiler: `bun --cpu-prof` and `--heap-prof` need the script as a Bun entry, so build it first (see testing.md): `ghia build` gives
 // one JavaScript file that `bun --cpu-prof <file>` runs.
@@ -49,6 +56,9 @@ const HEAP = process.env.HEAP === "1"
 const MARK_RUNS = process.env.MARK_RUNS === "1"
 const BATCHES = process.env.BATCHES === "1"
 const ALLOC = process.env.ALLOC === "1"
+const FRAMES = Number(process.env.FRAMES ?? "0")
+const FRAMES_FROM_RUN = Number(process.env.FRAMES_FROM_RUN ?? "3")
+const FRAMES_DEBUG = new Set((process.env.FRAMES_DEBUG ?? "").split(",").filter(Boolean).map(Number))
 const HOLD_MS = Number(process.env.HOLD_MS ?? "0")
 const FRAME_MS = 1000 / 120
 const KEY_UP_AT_MS = 15
@@ -116,6 +126,10 @@ const renderer = root.renderer
 const native = (renderer as unknown as { native: { flushIfDirty(): void; simulateKeyDown(key: string): void; simulateKeyUp(key: string): void } }).native
 
 const batchStats = { calls: 0, chars: 0, ops: 0, byOp: new Map<string, number>(), longStyles: 0 }
+// setStyle ops by what they do to an element: on one created by the same key, changing the last style sent for it, or repeating it
+const styleSets = { created: 0, changed: 0, repeated: 0 }
+const lastStyleSent = new Map<number, string>()
+const createdThisKey = new Set<number>()
 if (BATCHES) {
   const target = renderer as unknown as { applyBatch: (bytes: Uint8Array) => number[] }
   const apply = target.applyBatch.bind(renderer)
@@ -124,7 +138,22 @@ if (BATCHES) {
     batchStats.chars += bytes.length
     const decoded = decodeWireBatchForTest(bytes)
     batchStats.ops += decoded.length
-    for (const op of decoded) batchStats.byOp.set(op[0], (batchStats.byOp.get(op[0]) ?? 0) + 1)
+    for (const op of decoded) {
+      batchStats.byOp.set(op[0], (batchStats.byOp.get(op[0]) ?? 0) + 1)
+      if (op[0] === "createElement") createdThisKey.add(op[1] as number)
+      if (op[0] === "destroyElement") {
+        lastStyleSent.delete(op[1] as number)
+        createdThisKey.delete(op[1] as number)
+      }
+      if (op[0] === "setStyle") {
+        const id = op[1] as number
+        const style = JSON.stringify(op[2])
+        if (createdThisKey.has(id)) styleSets.created++
+        else if (lastStyleSent.get(id) === style) styleSets.repeated++
+        else styleSets.changed++
+        lastStyleSent.set(id, style)
+      }
+    }
     return apply(bytes)
   }
 }
@@ -247,18 +276,82 @@ if (marksJsc) {
   }
 }
 
+// FRAMES=1|2: wraps drawFrame to log what each draw did (see the header).
+type FrameCounters = Map<string, number>
+interface FrameRecord {
+  key: number
+  step: string
+  kind: "whole" | "patch" | "none"
+  deltas: FrameCounters
+}
+const frameRecords: FrameRecord[] = []
+let frameStepName = "tick"
+let frameKeyIndex = -1
+let framePrevious: FrameCounters | undefined
+const frameNative = (renderer as unknown as { native: {
+  getFrameWorkCounters(): object
+  getRetainedCounters(): object
+  getBuildCounters(): object
+  getPatchCounters(): object
+  getRetainDebug(): string
+} }).native
+function flattenCounters(prefix: string, value: unknown, out: FrameCounters) {
+  if (typeof value === "number") {
+    out.set(prefix, value)
+  } else if (typeof value === "string") {
+    if (value.startsWith("{")) flattenCounters(prefix, JSON.parse(value), out)
+  } else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    for (const name of Object.keys(value)) flattenCounters(`${prefix}.${name}`, (value as Record<string, unknown>)[name], out)
+  }
+}
+function frameSnapshot(): FrameCounters {
+  const out: FrameCounters = new Map()
+  flattenCounters("work", frameNative.getFrameWorkCounters(), out)
+  flattenCounters("retained", frameNative.getRetainedCounters(), out)
+  flattenCounters("build", frameNative.getBuildCounters(), out)
+  flattenCounters("patch", frameNative.getPatchCounters(), out)
+  out.set("painted-frames", renderer.getPaintedFrameCount())
+  return out
+}
+if (FRAMES > 0) {
+  const target = renderer as unknown as { drawFrame: () => void }
+  const draw = target.drawFrame.bind(renderer)
+  framePrevious = frameSnapshot()
+  target.drawFrame = () => {
+    draw()
+    const now = frameSnapshot()
+    const deltas: FrameCounters = new Map()
+    for (const [name, value] of now) {
+      const before = framePrevious?.get(name)
+      const change = value - (before === undefined ? 0 : before)
+      if (change !== 0) deltas.set(name, change)
+    }
+    framePrevious = now
+    if (frameKeyIndex < 0) return
+    const painted = (deltas.get("painted-frames") ?? 0) > 0
+    const patched = (deltas.get("patch.patchedFrames") ?? 0) > 0
+    frameRecords.push({ key: frameKeyIndex, step: frameStepName, kind: patched ? "patch" : painted ? "whole" : "none", deltas })
+    if ((painted || patched) && FRAMES_DEBUG.has(frameKeyIndex)) {
+      console.log(`--- retain debug, key ${frameKeyIndex} ${frameStepName} ${patched ? "patch" : "whole"}: ${frameNative.getRetainDebug()}`)
+    }
+  }
+}
 function pressKey(key: string, tail: () => void) {
   mark("start")
   step("flushIfDirty", () => native.flushIfDirty())
   step("dispatch0", () => renderer.dispatchNativeEvents())
   step("keyDown", () => native.simulateKeyDown(key))
   step("dispatch1", () => renderer.dispatchNativeEvents())
+  frameStepName = "draw1"
   step("draw1", () => renderer.drawFrame())
+  frameStepName = "tick"
   step("clockAdvance", () => renderer.clockAdvance(KEY_UP_AT_MS))
   step("dispatch2", () => renderer.dispatchNativeEvents())
   step("keyUp", () => native.simulateKeyUp(key))
   step("dispatch3", () => renderer.dispatchNativeEvents())
+  frameStepName = "draw2"
   step("draw2", () => renderer.drawFrame())
+  frameStepName = "tick"
   step("restOfPeriod", tail)
   endStepKey()
   endMarksKey()
@@ -344,6 +437,8 @@ for (let index = 0; index < TOTAL_KEYS; index++) {
   if (key === undefined) throw new Error("empty key sequence")
   const before = readInstructions()
   const opsBefore = batchStats.ops
+  createdThisKey.clear()
+  frameKeyIndex = index
   const heapBefore = jsc ? [jsc.heapStats(), jsc.heapStats()] : undefined
   pressKey(key, restOfPeriod)
   if (jsc && heapBefore) {
@@ -386,6 +481,42 @@ const wallMs = performance.now() - startWall
 const cpu = process.cpuUsage(cpuBefore)
 if (THREADS) pollThreads()
 
+function printFrames() {
+  const from = (FRAMES_FROM_RUN - 1) * SEQUENCE.length
+  const counted = frameRecords.filter((record) => record.key >= from)
+  const keys = TOTAL_KEYS - from
+  if (keys <= 0) throw new Error(`FRAMES_FROM_RUN ${FRAMES_FROM_RUN} leaves no keys of ${TOTAL_KEYS}`)
+  console.log(`  FRAMES: ${keys} keys (runs ${FRAMES_FROM_RUN}..), mean per key; kind of draw by step`)
+  for (const step of ["draw1", "draw2", "tick"]) {
+    const of = counted.filter((record) => record.step === step)
+    const count = (kind: string) => of.filter((record) => record.kind === kind).length
+    console.log(`    ${step.padEnd(6)} draws/key ${(of.length / keys).toFixed(2)}: whole ${(count("whole") / keys).toFixed(2)}, patch ${(count("patch") / keys).toFixed(2)}, none ${(count("none") / keys).toFixed(2)}`)
+  }
+  for (const kind of ["whole", "patch"]) {
+    const of = counted.filter((record) => record.kind === kind)
+    const totals = new Map<string, number>()
+    for (const record of of) for (const [name, value] of record.deltas) totals.set(name, (totals.get(name) ?? 0) + value)
+    console.log(`  ${kind} frames, ${(of.length / keys).toFixed(2)} per key; counters per key (and per ${kind} frame)`)
+    for (const [name, total] of [...totals].sort((a, b) => a[0].localeCompare(b[0]))) {
+      if (name === "painted-frames") continue
+      console.log(`    ${name.padEnd(46)} ${(total / keys).toFixed(2).padStart(10)}  ${(total / of.length).toFixed(2).padStart(10)}`)
+    }
+  }
+  const quiet = counted.filter((record) => record.kind === "none")
+  if (quiet.length > 0) {
+    const totals = new Map<string, number>()
+    for (const record of quiet) for (const [name, value] of record.deltas) totals.set(name, (totals.get(name) ?? 0) + value)
+    console.log(`  unpainted draws, ${(quiet.length / keys).toFixed(2)} per key; counters per key`)
+    for (const [name, total] of [...totals].sort((a, b) => a[0].localeCompare(b[0]))) console.log(`    ${name.padEnd(46)} ${(total / keys).toFixed(2).padStart(10)}`)
+  }
+  if (FRAMES >= 2) {
+    for (const record of counted) {
+      const fields = ["work.paintedPrimitives", "work.replayedPrimitives", "work.boundsInserts", "build.elementsBuilt", "retained.hits", "retained.replays", "retained.builds", "retained.relocations"]
+      console.log(`    key ${record.key} ${record.step} ${record.kind}: ${fields.map((name) => `${name.split(".")[1]} ${record.deltas.get(name) ?? 0}`).join(" ")}`)
+    }
+  }
+}
+
 const conversations = renderer.findByType("#text").find((element) => element.text?.endsWith(" conversations"))?.text
 console.error(`after the keys: "${conversations}"`)
 console.log(`${PHASE}: ${TOTAL_KEYS} keys, ${M(totalInstructions, 1)}M instructions (${M(totalInstructions / TOTAL_KEYS)}M per key, median ${M(median(perKey))}M), wall ${wallMs.toFixed(0)} ms, process cpu user ${(cpu.user / 1000).toFixed(0)} ms system ${(cpu.system / 1000).toFixed(0)} ms`)
@@ -409,6 +540,7 @@ if (PER_KEY) console.log(`  per key (M): ${perKey.map((value) => M(value, 2)).jo
 if (PER_KEY && BATCHES) console.log(`  ops per key: ${opsPerKey.join(" ")}`)
 if (BATCHES) {
   console.log(`  ops per key by kind: ${[...batchStats.byOp].sort((a, b) => b[1] - a[1]).map(([name, count]) => `${name} ${(count / TOTAL_KEYS).toFixed(0)}`).join(", ")}`)
+  console.log(`  setStyle per key: on elements created by the same key ${(styleSets.created / TOTAL_KEYS).toFixed(1)}, changing the style sent before ${(styleSets.changed / TOTAL_KEYS).toFixed(1)}, repeating it ${(styleSets.repeated / TOTAL_KEYS).toFixed(1)}`)
   console.log(`  applyBatch per key: ${(batchStats.calls / TOTAL_KEYS).toFixed(2)} calls, ${(batchStats.chars / TOTAL_KEYS / 1024).toFixed(1)} KB of wire bytes, ${(batchStats.ops / TOTAL_KEYS).toFixed(0)} ops (the wrapper parses each batch: not for instruction counts)`)
 }
 if (THREADS) {
@@ -453,6 +585,7 @@ if (ALLOC_STEPS) {
     console.log(`    ${name.padEnd(14)} ${total.toFixed(0).padStart(6)}  ${top.map(([type, count]) => `${type} ${(count / stepKeys).toFixed(0)}`).join(", ")}`)
   }
 }
+if (FRAMES > 0) printFrames()
 if (HEAP) await jscStats("after keys")
 root.unmount()
 process.exit(0)
