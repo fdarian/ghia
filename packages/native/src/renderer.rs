@@ -11461,18 +11461,7 @@ fn build_element_in(
             // The root that scrolls the document is no root of any kind: an anchor of it would lay out and repaint the whole page
             // for an edit that a box in it holds, and a patch root or box root is a root that is excluded as a scroller and
             // would be recorded by nothing, while it keeps the elements below it from being tried (`viewport` module docs).
-            // While it has nothing to scroll it is not excluded (`build_host_container`), and is a root as it is without the scroller.
-            let scrolls_document = scrolls
-                && crate::viewport::role_of(ctx.tree, known) == Some(crate::viewport::Role::Root)
-                && ctx.scroll_handles.get(&id).is_some_and(|handle| {
-                    crate::retain::Scroller::of(
-                        handle,
-                        window.window_handle().window_id(),
-                        window.viewport_size(),
-                        gpui::point(axes.x.scrolls_for_user(), axes.y.scrolls_for_user()),
-                    )
-                    .is_some()
-                });
+            let scrolls_document = scrolls && crate::viewport::role_of(ctx.tree, known) == Some(crate::viewport::Role::Root);
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
             // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it.
             if scrolls && !scrolls_document {
