@@ -231,7 +231,12 @@ pub(crate) fn used_style(
 
 /// Paints the canvas on the root, once its children are built: the fill the body was built with. The root has no
 /// background of its own then, so this is all it paints behind its content.
-pub(crate) fn paint_canvas<E: gpui::Styled>(mut el: E, tree: &RetainedTree, element: &RetainedElement) -> E {
+///
+/// A colour fills the box of the root, the window. The layers are positioned against that box as it is with the
+/// document at its start, as a root's background is against the root element's, and scroll with the document, repeating
+/// over what it holds as `background-repeat` says: the box of the root does not move, so they follow the offset of
+/// `scroll`, read when the root is built (a layout that clamps the offset after shows the canvas a frame behind).
+pub(crate) fn paint_canvas<E: gpui::Styled>(mut el: E, tree: &RetainedTree, element: &RetainedElement, scroll: Option<&gpui::ScrollHandle>) -> E {
     if role_of(tree, element) != Some(Role::Root) {
         return el;
     }
@@ -244,9 +249,26 @@ pub(crate) fn paint_canvas<E: gpui::Styled>(mut el: E, tree: &RetainedTree, elem
         el = el.bg(color);
     }
     if !fill.layers.is_empty() {
-        el.style().background_layers = Some(fill.layers);
+        let offset = scroll.map_or_else(gpui::Point::default, |handle| crate::scroll::clamp_offset(handle.offset(), handle.max_offset()));
+        let layers = fill.layers.into_iter().map(|layer| scrolled(layer, -offset.x, -offset.y)).collect();
+        el.style().background_layers = Some(layers);
     }
     el
+}
+
+/// `layer` moved up and left by the distance the document is scrolled.
+fn scrolled(mut layer: gpui::BackgroundLayer, left: gpui::Pixels, top: gpui::Pixels) -> gpui::BackgroundLayer {
+    let follow = |axis: gpui::BackgroundPositionAxis, by: gpui::Pixels| {
+        let by = if axis.from_end { by } else { -by };
+        let offset = match axis.offset {
+            gpui::LengthPercentage::Length(length) => gpui::LengthPercentage::Length(length + by),
+            gpui::LengthPercentage::Percent(percent) => gpui::LengthPercentage::Calc { length: by, percent },
+            gpui::LengthPercentage::Calc { length, percent } => gpui::LengthPercentage::Calc { length: length + by, percent },
+        };
+        gpui::BackgroundPositionAxis { offset, ..axis }
+    };
+    layer.position = gpui::BackgroundPosition { x: follow(layer.position.x, left), y: follow(layer.position.y, top) };
+    layer
 }
 
 /// The overflow `element` is painted with, from what is declared, for an element no build has
@@ -402,5 +424,21 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), 25);
+    }
+
+    #[test]
+    fn a_layer_of_the_canvas_follows_the_scroll_of_the_document() {
+        let layer = crate::css::background::solid_layer(gpui::red(), gpui::BackgroundBox::BorderBox);
+        let moved = scrolled(layer.clone(), gpui::px(30.), gpui::px(200.));
+        assert_eq!(moved.position.x.offset, gpui::LengthPercentage::Calc { length: gpui::px(-30.), percent: 0. });
+        assert_eq!(moved.position.y.offset, gpui::LengthPercentage::Calc { length: gpui::px(-200.), percent: 0. });
+        let mut anchored = layer;
+        anchored.position = gpui::BackgroundPosition {
+            x: gpui::BackgroundPositionAxis::from_end(gpui::LengthPercentage::Length(gpui::px(10.))),
+            y: gpui::BackgroundPositionAxis::from_start(gpui::LengthPercentage::Calc { length: gpui::px(5.), percent: 0.5 }),
+        };
+        let moved = scrolled(anchored, gpui::px(30.), gpui::px(200.));
+        assert_eq!(moved.position.x.offset, gpui::LengthPercentage::Length(gpui::px(40.)), "from the end, the distance grows");
+        assert_eq!(moved.position.y.offset, gpui::LengthPercentage::Calc { length: gpui::px(-195.), percent: 0.5 });
     }
 }

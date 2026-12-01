@@ -3150,7 +3150,7 @@ A traversal restores the scroll of the document, as in Chrome ([`history.scrollR
 
 `overflow` of `<html>` and `<body>` is propagated as CSS says: the viewport takes the overflow of `<html>`, or the one of `<body>` when `<html>`'s is `visible`, with `visible` becoming `auto` and `clip` becoming `hidden`, and the element it came from is then `visible`. So `body { overflow: hidden }` stops the user scrolling the page (no wheel, no keys, no bar) and `scrollTo` still moves it, and `html { overflow: hidden }` does the same and leaves the body's own overflow to the body. `getComputedStyle` answers with what was declared.
 
-The `background` of `<html>` is the canvas behind the whole window. When it paints nothing, the canvas is `<body>`'s background (colour, gradient and image, with its `:hover`) and `<body>` paints none; when it paints something, the two paint their own.
+The `background` of `<html>` is the canvas behind the whole window. When it paints nothing, the canvas is `<body>`'s background (colour, gradient and image, with its `:hover`) and `<body>` paints none; when it paints something, the two paint their own. A colour fills the window wherever the page is scrolled to, and a gradient or an image is positioned against the window as it is at the top of the page and scrolls with the page, repeating as `background-repeat` says. `background-attachment` is not supported, so nothing stays fixed.
 
 ### Reading and moving a scroller
 
@@ -9239,7 +9239,7 @@ layers, `position / size`, repeat, origin and clip boxes, and a final colour.
 
 A longhand written after the shorthand wins over it. `image-set()` layers are skipped, an interpolation space other than `srgb` and
 `oklab` skips the layer, `backgroundOrigin` and `backgroundClip` move the layers only (the background colour
-fills the border box, or the glyphs under `text`), and `backgroundAttachment` is ignored in the shorthand:
+fills the border box, or the glyphs under `text`), and `backgroundAttachment` is ignored in the shorthand, so a layer scrolls with its box (the canvas of the document with the document):
 [deviations](./fork/deviations.md#paint-and-transforms).
 
 #### Image backgrounds

@@ -112,6 +112,10 @@ function colourAt(renderer: TestRenderer, x: number, y: number, shown = false): 
   return rows[Math.round(y * scale)].subarray(Math.round(x * scale) * channels).subarray(0, 3).toString("hex")
 }
 
+/** Whether two colours, as hex, differ by at most `by` in every channel. */
+const near = (a: string, b: string, by = 2) =>
+  [0, 2, 4].every((at) => Math.abs(Number.parseInt(a.slice(at, at + 2), 16) - Number.parseInt(b.slice(at, at + 2), 16)) <= by)
+
 const noMismatches = (renderer: TestRenderer) => expect(renderer.getRetainedCounters().mismatches).toBe(0)
 
 describe.skipIf(!hasNativeTestRenderer)("the document scrolls through <html>", () => {
@@ -309,12 +313,42 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     renderer.dispose()
   })
 
-  it("paints a gradient of the body over the whole window", () => {
+  it("paints a gradient of the body over the whole window, which is its tile at the start of the document", () => {
     const renderer = mount({}, { backgroundImage: "linear-gradient(#ff0000, #0000ff)", height: 100 }, [])
     // The body is 100 px high, and the canvas is the window: the gradient is sized by the root, as in Chrome.
     const upper = colourAt(renderer, 200, 20)
     const lower = colourAt(renderer, 200, 380)
     expect(upper).not.toBe(lower)
+    renderer.dispose()
+  })
+
+  it("scrolls a gradient of the body with the document and repeats it, a tile of the window each", () => {
+    const transparent = [...box(10, 400, "transparent"), ...box(11, 400, "transparent"), ...box(12, 400, "transparent")]
+    const renderer = mount({}, { backgroundImage: "linear-gradient(#ff0000, #0000ff)" }, transparent)
+    const sample = (y: number) => colourAt(renderer, 200, y)
+    const [start, below] = [sample(20), sample(220)]
+    expect(near(start, below, 40)).toBe(false)
+    const scrollTo = (top: number) => {
+      renderer.scrollTo(HTML, undefined, top)
+      renderer.flush()
+      renderer.flush()
+    }
+    scrollTo(200)
+    expect(near(sample(20), below)).toBe(true)
+    scrollTo(400)
+    expect(near(sample(20), start)).toBe(true)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("fills the window with a colour of the body wherever the document is scrolled to", () => {
+    const transparent = [...box(10, 400, "transparent"), ...box(11, 400, "transparent"), ...box(12, 400, "transparent")]
+    const renderer = mount({}, { backgroundColor: "#ff0000" }, transparent)
+    renderer.scrollTo(HTML, undefined, 300)
+    renderer.flush()
+    renderer.flush()
+    expect([20, 200, 380].map((y) => colourAt(renderer, 200, y))).toEqual(["ff0000", "ff0000", "ff0000"])
+    noMismatches(renderer)
     renderer.dispose()
   })
 

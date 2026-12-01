@@ -298,7 +298,7 @@ fn round_half_up(value: f64) -> f64 {
     (value + 0.5).floor()
 }
 
-fn clamp_offset(
+pub(crate) fn clamp_offset(
     offset: gpui::Point<gpui::Pixels>,
     max: gpui::Point<gpui::Pixels>,
 ) -> gpui::Point<gpui::Pixels> {
