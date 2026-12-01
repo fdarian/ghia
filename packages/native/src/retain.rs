@@ -51,6 +51,7 @@ mod patch;
 pub(crate) mod scroll_gate;
 
 pub(crate) use patch::Patching;
+pub(crate) use scroll_gate::Asked;
 
 use crate::events::hover_paint::PATCH_ROOT_MAX_ELEMENTS;
 use crate::renderer::{GroupScope, Inherited};
@@ -805,13 +806,14 @@ impl Node {
     }
 
     /// Whether what runs in the element and below it, if anything does, is what a patch of the element as a root follows: transitions
-    /// that only paint ([`Self::runs_a_paint_transition`]). Not in a scroller: a scroll moves what a scroller holds without a build,
-    /// and a run in a root that is recorded is left at the instant it was recorded, or painted by a patch where the clip culls it.
+    /// that only paint ([`Self::runs_a_paint_transition`]). Not in a `div` scroller: a scroll moves what a scroller holds without a
+    /// build, and a run in a root that is recorded is left at the instant it was recorded. A row of a list is the exception: a frame
+    /// that moves the rows builds the ones that hold a run again at their new place (`Retain::running_rows`).
     fn holds_only_a_run_a_patch_follows(&self, below: &Below) -> bool {
         if self.vol.dynamic == 0 && !below.dynamic {
             return true;
         }
-        self.scroller.is_none() && !below.busy && (self.vol.dynamic == 0 || self.runs_a_paint_transition())
+        !self.scroller.is_some_and(|scroller| scroller.div) && !below.busy && (self.vol.dynamic == 0 || self.runs_a_paint_transition())
     }
 
     /// Whether something below is handed to a stacking context around the element, which a patch of the element
@@ -822,6 +824,24 @@ impl Node {
     fn hands_lifts_out(&self, below: &Below) -> bool {
         !self.forms_context && below.lifts
     }
+}
+
+/// What orders two roots as a frame built whole emits their events: the roots outside the rows of a list first (the page's own build
+/// emits those), then the roots inside a row (each row's build emits its own, as the list lays out), each in the order of the
+/// document (the index of the element among the children of each element above it, from the root).
+fn emission_order(tree: &crate::retained_tree::RetainedTree, id: u64) -> (bool, Vec<usize>) {
+    let mut path = Vec::new();
+    let mut in_row = false;
+    let mut at = id;
+    while let Some(element) = tree.elements.get(&at) {
+        let Some(parent) = element.parent else { break };
+        in_row |= crate::layout::stacking::is_virtual_row(tree, element);
+        let siblings = &tree.elements.get(&parent).expect("the parent of an element is in the tree").children;
+        path.push(siblings.iter().position(|sibling| *sibling == at).expect("an element is among the children of its parent"));
+        at = parent;
+    }
+    path.reverse();
+    (in_row, path)
 }
 
 /// Whether building the element alone costs more than replaying it: it carries text (its own, or a
@@ -1313,6 +1333,10 @@ pub(crate) struct Retain {
     /// Some row built since the last frame ended could be skipped by the next, which the page's
     /// session cannot see (`finish_frame`).
     row_candidates: bool,
+    /// How many rows and roots that came into a scroller were built since the window was made. A row built again by a frame that moves
+    /// the rows has no record (the page's records of it are dropped) and no frame passed between two such builds, so the serial that
+    /// keys the first build alone would key the second too, and gpui would replay the recording the first made.
+    row_builds: u64,
     /// What the page's session decided, while a row's replaces it in `summary`.
     page_summary: Summary,
     selection: u64,
@@ -1552,6 +1576,7 @@ impl Retain {
             rows_seen: FxHashSet::default(),
             rows_before: FxHashSet::default(),
             row_candidates: false,
+            row_builds: 0,
             page_summary: Summary::default(),
             selection: 0,
             nodes: Vec::new(),
@@ -2213,6 +2238,7 @@ impl Retain {
     /// It is no row of a list, so the sweep of the rows a list stopped asking for does not know it.
     pub(crate) fn begin_entering(&mut self, parent_shape: u64) {
         debug_assert!(self.stack.is_empty(), "a row is not built inside an element");
+        self.row_builds += 1;
         self.open = self.enabled && !self.backoff.resting;
         self.row = true;
         self.row_parent_shape = parent_shape;
@@ -2730,6 +2756,31 @@ impl Retain {
         running(self.dynamic.get(&id)) || running(self.dormant.get(&id))
     }
 
+    /// The rows of virtual lists that hold what runs, if all of it is a transition and every element it runs on is in a row that
+    /// is a patch root: those rows have a recording of the paint they were built with, and ticks of the run that patch them. A
+    /// frame that moves the rows (`ScrollPatchRunning`) builds each again where it puts it, at the instant of the frame, so the
+    /// run is no reason to build the frame whole. `None` when anything else runs, or a transition runs in another root: the root
+    /// would be moved from a recording of the paint before. An element asleep is not running; one a build woke is
+    /// (`Self::sleeps`).
+    pub(crate) fn running_rows(&self, tree: &crate::retained_tree::RetainedTree) -> Option<Vec<u64>> {
+        const ONLY_TRANSITION: u8 = Dynamic::Transition as u8 | Dynamic::Spliced as u8;
+        let mut rows = FxHashSet::default();
+        for (&id, &bits) in &self.dynamic {
+            if self.sleeps(id) {
+                continue;
+            }
+            if bits & !ONLY_TRANSITION != 0 {
+                return None;
+            }
+            let root = self.root_holding(tree, id).filter(|root| self.plan.patch_root_ids.contains(root))?;
+            if !tree.elements.get(&root).is_some_and(|element| crate::layout::stacking::is_virtual_row(tree, element)) {
+                return None;
+            }
+            rows.insert(root);
+        }
+        Some(rows.into_iter().collect())
+    }
+
     /// Whether the last frame built whole has the element `id` as an anchor.
     pub(crate) fn is_anchor(&self, id: u64) -> bool {
         self.plan.anchor_ids.contains(&id)
@@ -3120,10 +3171,16 @@ impl Retain {
             found.sort_unstable();
             found.into_iter().map(|(.., id)| id).collect()
         };
-        let units: Vec<u64> = in_plan_order(&touched, &[&self.plan.units, &self.plan.patch_roots])
+        let mut units: Vec<u64> = in_plan_order(&touched, &[&self.plan.units, &self.plan.patch_roots])
             .into_iter()
             .filter(|id| !covered(*id))
             .collect();
+        // The roots are built, and the events of what runs in them emitted, in the order a frame built whole emits them (see
+        // `emission_order`): the plan has a row that a translate built again after the rows that were not, and the rows of a list that
+        // comes before an element outside it before that element.
+        if units.len() > 1 {
+            units.sort_by_cached_key(|id| emission_order(sources.tree, *id));
+        }
         // A root laid out again builds everything in it: one nested in another that is relaid has nothing to patch of its own, and
         // gpui declines a patch of both (the outer splices what the inner was).
         let outermost: FxHashSet<u64> = relaid.iter().copied().filter(|id| !self.nested_in(sources.tree, *id, &relaid)).collect();
@@ -3573,7 +3630,7 @@ impl Retain {
                     // turned off and on, `forget_unbuilt_dynamic`) until a frame passes it by, and a
                     // build that took the old key would be replayed from it. The serial is more than
                     // any epoch the element reached, since a build takes a frame.
-                    (None, _) => self.plan.serial,
+                    (None, _) => self.plan.serial + self.row_builds,
                 };
                 let mut token = Fingerprint::new();
                 token.word(node.enter.revision);
@@ -7084,6 +7141,29 @@ mod tests {
     }
 
     #[test]
+    fn a_row_built_again_where_it_is_between_two_frames_is_keyed_otherwise_each_time() {
+        // A frame that moves the rows builds one again as it would a row that came in (the page's records of it are dropped), and no
+        // frame passes between two such builds: gpui replays the recording of a build that has the key of the one it is asked for.
+        let mut page = Units::new();
+        let shape = page.list_frame(false);
+        let mut build = |page: &mut Units| {
+            page.retain.begin_row(shape, 3);
+            assert!(!page.enter(3), "a row with no record is built");
+            let recording = page.retain.exit().expect("a row that is built is recorded");
+            page.retain.finish_row();
+            recording.token
+        };
+        let first = build(&mut page);
+        let mut tokens = vec![first];
+        for _ in 0..3 {
+            page.retain.forget_left_rows(&[3], &page.tree);
+            tokens.push(build(&mut page));
+        }
+        let distinct: FxHashSet<u64> = tokens.iter().copied().collect();
+        assert_eq!(distinct.len(), tokens.len(), "{tokens:?}");
+    }
+
+    #[test]
     fn a_row_whose_revision_did_not_change_is_skipped_by_its_own_session() {
         let mut page = Units::new();
         let shape = page.list_frame(false);
@@ -7223,6 +7303,55 @@ mod tests {
         retain.land_patch(&[(1, 0)], &[]);
         assert!(retain.dynamic.is_empty());
         assert_eq!(retain.dormant.get(&1), Some(&TRANSITION), "a run that ended in the build of one asleep is not cleared by a patch");
+    }
+
+    #[test]
+    fn roots_outside_the_rows_of_a_list_are_emitted_before_the_ones_inside_a_row_each_in_document_order() {
+        // 1 > [2 (virtual-list) > [3 (a row) > 5, 4 (a row)], 6 beside the list, 7 > 8]
+        let tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "virtual-list", None),
+            (3, Some(2), "div", None),
+            (5, Some(3), "div", None),
+            (4, Some(2), "div", None),
+            (6, Some(1), "div", None),
+            (7, Some(1), "div", None),
+            (8, Some(7), "div", None),
+        ]);
+        let mut ids = vec![5, 4, 8, 3, 7, 6];
+        ids.sort_by_cached_key(|id| emission_order(&tree, *id));
+        assert_eq!(ids, vec![6, 7, 8, 3, 5, 4], "the document has the list first, and a frame built whole builds its rows after the page");
+    }
+
+    #[test]
+    fn the_rows_that_hold_what_runs_are_those_a_translate_builds_again_and_anything_else_that_runs_is_none() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        // 1 > 2 (virtual-list) > 3 (a row) > 4, and 5 beside the list.
+        let tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "virtual-list", None),
+            (3, Some(2), "div", None),
+            (4, Some(3), "div", None),
+            (5, Some(1), "div", None),
+        ]);
+        let mut retain = Retain::new();
+        assert_eq!(retain.running_rows(&tree), Some(vec![]), "nothing runs");
+        retain.dynamic.insert(4, TRANSITION);
+        assert_eq!(retain.running_rows(&tree), None, "the row is no patch root: its recording is not of what a patch can repaint");
+        retain.plan.patch_root_ids.insert(3);
+        assert_eq!(retain.running_rows(&tree), Some(vec![3]));
+        retain.dynamic.insert(3, TRANSITION | Dynamic::Spliced as u8);
+        assert_eq!(retain.running_rows(&tree), Some(vec![3]), "two runs in a row are the row once");
+        retain.dynamic.insert(5, TRANSITION);
+        assert_eq!(retain.running_rows(&tree), None, "a transition in a root that is no row of a list");
+        retain.dormant.insert(5, TRANSITION);
+        assert_eq!(retain.running_rows(&tree), Some(vec![3]), "one asleep is not running");
+        retain.woken.insert(5);
+        assert_eq!(retain.running_rows(&tree), None, "one a build woke is no longer asleep, and runs where it is no row");
+        retain.woken.remove(&5);
+        retain.dynamic.remove(&5);
+        retain.dynamic.insert(4, TRANSITION | Dynamic::Animation as u8);
+        assert_eq!(retain.running_rows(&tree), None, "an animation in the row");
     }
 
     #[test]

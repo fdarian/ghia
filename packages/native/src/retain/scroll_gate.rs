@@ -52,15 +52,30 @@ impl ShownFrame {
     }
 }
 
-/// Whether the last frame that ran (a build or a patched tick) asked for another because something
-/// follows the clock: a transition, an animation, motion, a motion value that wants frames.
+/// What the last frame that ran (a build or a patched tick) asked the next one for.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Asked {
+    /// A transition runs.
+    pub transitions: bool,
+    /// An animation, motion, a motion value that wants frames, or an animation of the scroll.
+    pub other: bool,
+}
+
+/// Whether the last frame that ran asked for another because something follows the clock.
 #[derive(Clone, Default)]
-pub(crate) struct ClockAsked(Rc<Cell<bool>>);
+pub(crate) struct ClockAsked(Rc<Cell<Asked>>);
 
 impl Retain {
-    /// Says whether the frame that ran asked for the next one.
-    pub(crate) fn note_clock_asked(&self, asked: bool) {
+    /// Says what the frame that ran asked the next one for.
+    pub(crate) fn note_clock_asked(&self, asked: Asked) {
         self.clock_asked.0.set(asked);
+    }
+
+    /// Adds what a row built after the frame asks for: a row is built while the list lays out, after the page's own build
+    /// said what it asked for.
+    pub(crate) fn add_clock_asked(&self, asked: Asked) {
+        let before = self.clock_asked.0.get();
+        self.clock_asked.0.set(Asked { transitions: before.transitions || asked.transitions, other: before.other || asked.other });
     }
 
     /// A patch drew the tree as it is at `revision`: the frame shown is the frame of that revision, so a list scroll noted in
@@ -132,8 +147,11 @@ impl ScrollGate {
         if crate::scroll::animating_in(window_id) || crate::scrollbar::needs_frames(window_id) {
             return answer(Some(ScrollPatchReason::ScrollAnimation));
         }
-        // A translate builds nothing, so it would leave what runs where the last frame left it.
-        if self.clock_asked.0.get() {
+        // A translate builds nothing, so it would leave what runs where the last frame left it. What only paints in the
+        // rows is built again by a translate of their list (`Retain::running_rows`, `ScrollGate::running`): a transition of
+        // a colour is no reason, anything else that runs is.
+        let asked = self.clock_asked.0.get();
+        if asked.other || asked.transitions && self.running(cx).is_none_or(|rows| rows.is_empty()) {
             return answer(Some(ScrollPatchReason::Clock));
         }
         // The view notifies for other sources than the tree too (a press that restyles, a selection, a
@@ -146,6 +164,20 @@ impl ScrollGate {
             return answer(Some(ScrollPatchReason::Edited));
         }
         answer(crate::scrollbar::container_bar_stale(window_id).then_some(ScrollPatchReason::Thumb))
+    }
+
+    /// The rows that hold everything that runs, when all of it is a transition that only paints in a row that is a patch root:
+    /// the retained ids of the rows a translate builds again. `None` when something else runs or the tree is not readable.
+    fn running(&self, cx: &gpui::App) -> Option<Vec<u64>> {
+        let view = self.view.upgrade().filter(|view| !view.is_updating(cx))?;
+        let view = view.read(cx);
+        // The ticks that carry the run on are patches; with patching off the rows ask for whole frames, which a translate
+        // that builds them could not repeat.
+        if !view.patches_ticks() {
+            return None;
+        }
+        let tree = self.tree.try_lock().ok()?;
+        view.retain.running_rows(&tree)
     }
 
     /// What a frame that moves the content of a scroller does for the children `removed` and `added` (each with its parent), or
@@ -305,6 +337,13 @@ impl GpuixView {
             tapes: self.tapes.clone(),
             view: view.clone(),
         };
+        window.set_scroll_patch_running(Some(Rc::new({
+            let gate = gate.clone();
+            move |_: &gpui::Window, cx: &gpui::App| {
+                let rows = gate.running(cx).unwrap_or_default();
+                rows.into_iter().map(crate::renderer::retained_id).collect()
+            }
+        })));
         window.set_scroll_patch_gate(Some(Rc::new({
             let gate = gate.clone();
             move |window: &gpui::Window, cx: &gpui::App, translating: Option<gpui::ScrollKey>| {

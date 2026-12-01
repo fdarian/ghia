@@ -246,11 +246,32 @@ impl GpuixView {
     /// Asks for the next frame of an animation that runs. A tick is drawn by patching the frame
     /// before when it can be, and whole when it cannot (a scroll animation never is patched).
     pub(crate) fn request_next_frame(&self, window: &mut gpui::Window, scroll_animating: bool) {
-        if self.patches_ticks() && !scroll_animating {
-            window.on_next_frame(|window, _| window.request_tick());
+        if self.ticks_next_frame(scroll_animating) {
+            Self::ask_tick(window);
         } else {
             window.request_animation_frame();
         }
+    }
+
+    /// [`Self::request_next_frame`] after the draw that is under way, for a row built while the list lays out: a frame callback or a
+    /// redraw request made while a row is built is an effect that a recording of the row, and the build of a row by a frame that
+    /// moves the rows (`gpui::NonReusable::FrameCallback`), cannot repeat.
+    pub(crate) fn request_next_frame_after_draw(&self, window: &mut gpui::Window, cx: &mut gpui::App, scroll_animating: bool) {
+        if self.ticks_next_frame(scroll_animating) {
+            window.defer(cx, |window, _| Self::ask_tick(window));
+        } else {
+            // The view `Window::request_animation_frame` would ask for in the draw, which the deferred call has no rendered view to find.
+            let view = window.current_view();
+            window.defer(cx, move |window, _| window.request_animation_frame_of(view));
+        }
+    }
+
+    fn ticks_next_frame(&self, scroll_animating: bool) -> bool {
+        self.patches_ticks() && !scroll_animating
+    }
+
+    fn ask_tick(window: &mut gpui::Window) {
+        window.on_next_frame(|window, _| window.request_tick());
     }
 
     /// Steps what a frame steps before it builds, at `now`, and builds the units the tick changes.
@@ -331,12 +352,13 @@ impl GpuixView {
                 return None;
             };
             let patch_root = self.retain.is_patch_root(id);
-            // A frame built whole records no run in a scroller (`Node::holds_only_a_run_a_patch_follows`), so a patch root there
+            // A frame built whole records no run in a `div` scroller (`Node::holds_only_a_run_a_patch_follows`), so a patch root there
             // that left one would be a frame the verifier finds no root to compare with, and its ticks would paint what a scroll
-            // moved from where the build left it. The frame is built whole instead. Only a patch root in a scroller: a patch root
-            // there never holds a run a frame found, so what it finds is what the patch started, where a unit in a scroller holds
-            // the run a frame found in it and its ticks patch it.
-            if patch_root && unit.in_scroller && unit.dynamic.iter().any(|&(_, bits)| bits & TRANSITION != 0) {
+            // moved from where the build left it. The frame is built whole instead. Only a patch root in a `div` scroller: a patch
+            // root there never holds a run a frame found, so what it finds is what the patch started, where a unit in a scroller holds
+            // the run a frame found in it and its ticks patch it. A row of a list is no such root: a frame that moves the rows builds
+            // the ones that hold a run again where it puts them.
+            if patch_root && unit.in_div_scroller && unit.dynamic.iter().any(|&(_, bits)| bits & TRANSITION != 0) {
                 self.patch.decline(declining.key("RunningInScroller".to_owned()));
                 return None;
             }
@@ -519,9 +541,11 @@ impl GpuixView {
             }
         }
         crate::renderer::layout_is_drawn(window.window_handle().window_id());
-        let running = self.css_transitions.take_active() | self.css_animations.take_active();
-        let asks_next_frame = running || stepped.motion || stepped.motion_values == crate::motion::Demand::Frame;
-        self.retain.note_clock_asked(asks_next_frame);
+        let transitions = self.css_transitions.take_active();
+        let animations = self.css_animations.take_active();
+        let other = animations || stepped.motion || stepped.motion_values == crate::motion::Demand::Frame;
+        let asks_next_frame = transitions || other;
+        self.retain.note_clock_asked(crate::retain::Asked { transitions, other });
         if asks_next_frame {
             self.request_next_frame(window, false);
         } else {

@@ -8435,12 +8435,13 @@ impl GpuixView {
         emit_motion_settled(&callback, &tree, &motion_settled);
         self.emit_css_events(&callback, &tree);
         emit_layout_events(&callback, &tree, self.layout_flips.take_events());
-        if self.css_transitions.take_active()
-            || self.css_animations.take_active()
-            || motion_active
-            || motion_values_active
-        {
-            window.request_animation_frame();
+        let transitions_running = self.css_transitions.take_active();
+        let other_running = self.css_animations.take_active() || motion_active || motion_values_active;
+        // Rows built to be measured (the overdraw of a scroll, the rows a layout measures and drops) are not drawn, and their frame callbacks are dropped: what they run is asked
+        // for by the frame that builds them to draw.
+        if (transitions_running || other_running) && !window.is_measuring_rows() {
+            self.retain.add_clock_asked(crate::retain::Asked { transitions: transitions_running, other: other_running });
+            self.request_next_frame_after_draw(window, cx, crate::scroll::animating_in(window_id));
         }
         let Some(focus_handle) = row_focus_handle else {
             return child;
@@ -10075,7 +10076,7 @@ impl GpuixView {
         self.note_pass(window);
         let mut env = self.retain.unit(id)?.env.clone();
         env.start.now = now;
-        let in_scroller = env.start.scroller.is_some();
+        let in_div_scroller = env.start.scroller.is_some_and(|scroller| scroller.div);
         let doc = env.start.doc_path();
         let effects = crate::tape::build_effects_len();
         let tree_arc = self.tree.clone();
@@ -10108,7 +10109,7 @@ impl GpuixView {
             element: crate::tape::Taped::new(element, tape.clone()).into_any_element(),
             tape,
             dynamic,
-            in_scroller,
+            in_div_scroller,
         })
     }
 
@@ -10604,8 +10605,8 @@ pub(crate) struct ScratchUnit {
     /// What running was found on the elements the build made (`Retain::take_unrecorded_dynamic`), for the patch that
     /// draws it to hand to `Retain::land_patch`.
     pub dynamic: Vec<(u64, u8)>,
-    /// Whether the root is inside a scroller a scroll can move.
-    pub in_scroller: bool,
+    /// Whether the root is inside a `div` scroller a scroll moves the content of from its recordings.
+    pub in_div_scroller: bool,
 }
 
 /// Whether an element can be left alone while nobody sees it, see `retain::Sources::dormant`.
@@ -11196,8 +11197,9 @@ impl gpui::Render for GpuixView {
         emit_motion_value_events(&callback, &motion_value_frame.events);
         self.emit_css_events(&callback, &tree);
         emit_layout_events(&callback, &tree, self.layout_flips.take_events());
-        let transitions_active =
-            self.css_transitions.take_active() | self.css_animations.take_active();
+        let transitions_running = self.css_transitions.take_active();
+        let animations_running = self.css_animations.take_active();
+        let transitions_active = transitions_running | animations_running;
         let (motion_awake, dormant_motion) = self.note_motion_split(&tree, motion_animating, now);
         let motion_active = !motion_awake.is_empty();
         // What a frame that changed nothing but a scroll offset is told from: the paint of the pointer frame asks.
@@ -11340,7 +11342,10 @@ impl gpui::Render for GpuixView {
             || transitions_active
             || motion_value_demand == crate::motion::Demand::Frame
             || scroll_animating;
-        self.retain.note_clock_asked(asks_next_frame);
+        self.retain.note_clock_asked(crate::retain::Asked {
+            transitions: transitions_running,
+            other: animations_running || motion_active || motion_value_demand == crate::motion::Demand::Frame || scroll_animating,
+        });
         if asks_next_frame {
             self.request_next_frame(window, scroll_animating);
         } else {
