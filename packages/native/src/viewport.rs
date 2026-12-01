@@ -19,16 +19,14 @@
 //! (`Retain::paints_for_parent`), because a patch repaints one element and the canvas is painted by the other.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::sync::{Arc, Weak};
-
-use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::css::custom_properties::CustomProperties;
 use crate::renderer::BuildCtx;
 use crate::retained_tree::{RetainedElement, RetainedTree};
 use crate::scroll::{Axes, Overflow};
-use crate::style::StyleDesc;
+use crate::style::{Fill, StyleDesc};
+use crate::style_memo::StyleMemo;
 
 /// Which of the two elements an element is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +38,16 @@ pub(crate) enum Role {
 }
 
 const VISIBLE: Axes = Axes { x: Overflow::Visible, y: Overflow::Visible };
+
+/// The canvas of the window: whether `<html>` paints the background of `<body>`, and the fill `<body>` was last built
+/// with. `<body>` is built after `<html>` has begun, so `<html>` paints it once its children are built, from here. It
+/// also keeps the styles the two are painted with, which are the declared ones with a rewrite.
+#[derive(Default)]
+pub(crate) struct Canvas {
+    pub from_body: bool,
+    pub fill: Option<Fill>,
+    rewrites: StyleMemo<Arc<StyleDesc>>,
+}
 
 /// The role of `element` in the viewport, if it has one.
 pub(crate) fn role_of(tree: &RetainedTree, element: &RetainedElement) -> Option<Role> {
@@ -100,7 +108,7 @@ pub(crate) fn used_overflow(root: Axes, body: Option<Axes>) -> (Axes, Option<Axe
 }
 
 /// Whether a fill paints nothing: the root has no background of its own, so the canvas is the body's.
-fn is_transparent(fill: &crate::style::Fill) -> bool {
+fn is_transparent(fill: &Fill) -> bool {
     fill.layers.is_empty() && fill.color.as_ref().is_none_or(gpui::Background::is_transparent)
 }
 
@@ -133,47 +141,41 @@ fn has_background(style: &StyleDesc) -> bool {
     style.background.is_some() || style.background_color.is_some() || style.background_image.is_some() || style.keeps_background_quad()
 }
 
-/// The styles that only the overflow of a declared style was rewritten for, by the address of the declared one: nearly
-/// every build of the root is one, and a clone of a `StyleDesc` is thousands of bytes (and counted, `perf_counters`).
-struct Rewritten {
-    /// Keeps the allocation, so the address the entry is keyed by cannot go to another style while the entry lives.
-    source: Weak<StyleDesc>,
-    axes: Axes,
-    used: Arc<StyleDesc>,
+fn overflow_code(overflow: Overflow) -> usize {
+    match overflow {
+        Overflow::Visible => 0,
+        Overflow::Clip => 1,
+        Overflow::Hidden => 2,
+        Overflow::Scroll => 3,
+        Overflow::Auto => 4,
+    }
 }
 
-/// The most styles kept: one for the root and one for the body of each window.
-const LIMIT: usize = 64;
-
-thread_local! {
-    static REWRITTEN: RefCell<FxHashMap<usize, Rewritten>> = RefCell::new(FxHashMap::default());
+fn axes_code(axes: Axes) -> usize {
+    overflow_code(axes.x) * 5 + overflow_code(axes.y)
 }
 
-fn with_overflow(element: &RetainedElement, style: Option<&StyleDesc>, axes: Axes) -> Arc<StyleDesc> {
-    let rewrite = || {
-        let mut used = style.cloned().unwrap_or_default();
-        set_overflow(&mut used, axes);
+/// `style` with the overflow `axes` (if any) and without its background if `clears_background`. A style that is the
+/// one the element declared is rewritten once and kept (`StyleMemo`): nearly every build of the root is one, and so is a
+/// body with a background, and a clone of a `StyleDesc` is thousands of bytes (and counted, `perf_counters`).
+fn rewritten(tree: &RetainedTree, element: &RetainedElement, style: Option<&StyleDesc>, axes: Option<Axes>, clears_background: bool) -> Arc<StyleDesc> {
+    let rewrite = |source: &StyleDesc| {
+        let mut used = source.clone();
+        if let Some(axes) = axes {
+            set_overflow(&mut used, axes);
+        }
+        if clears_background {
+            clear_background(&mut used);
+        }
         Arc::new(used)
     };
-    let Some(source) = element.style.as_ref().filter(|source| style.is_some_and(|style| std::ptr::eq(Arc::as_ptr(source), style))) else {
-        return rewrite();
+    let declared = element.style.as_ref().filter(|declared| style.is_some_and(|style| std::ptr::eq(Arc::as_ptr(declared), style)));
+    let Some(declared) = declared else {
+        return rewrite(style.unwrap_or(&StyleDesc::default()));
     };
-    let key = Arc::as_ptr(source) as usize;
-    REWRITTEN.with(|kept| {
-        let mut kept = kept.borrow_mut();
-        if let Some(found) = kept.get(&key).filter(|found| found.axes == axes) {
-            return found.used.clone();
-        }
-        if kept.len() >= LIMIT {
-            kept.retain(|_, found| found.source.strong_count() > 0);
-            if kept.len() >= LIMIT {
-                kept.clear();
-            }
-        }
-        let used = rewrite();
-        kept.insert(key, Rewritten { source: Arc::downgrade(source), axes, used: used.clone() });
-        used
-    })
+    // The axes and whether the background goes are what makes one answer of another for the same style.
+    let tag = (axes.map_or(0, |axes| axes_code(axes) + 1) << 1) | usize::from(clears_background);
+    tree.resolved.borrow_mut().canvas_mut().rewrites.of_one_tagged(declared, tag, rewrite)
 }
 
 /// The style the root or the body is painted with, if it is not `style`, the one the build
@@ -207,12 +209,12 @@ pub(crate) fn used_style(
     match role {
         Role::Root => {
             tree.resolved.borrow_mut().canvas_mut().from_body = canvas_is_the_body;
-            (current != root_used).then(|| with_overflow(element, style, root_used))
+            (current != root_used).then(|| rewritten(tree, element, style, Some(root_used), false))
         }
         Role::Body => {
             let new_axes = body_used.filter(|used| *used != current);
             if !canvas_is_the_body {
-                return new_axes.map(|axes| with_overflow(element, style, axes));
+                return new_axes.map(|axes| rewritten(tree, element, style, Some(axes), false));
             }
             ctx.retain.paints_for_parent();
             // The fill of the style the body is built with, which the animations, transitions and states of the
@@ -220,14 +222,9 @@ pub(crate) fn used_style(
             let fill = style.filter(|style| has_background(style)).map(|style| style.resolved_fill(&ctx.inherited.colors, &ctx.inherited.lengths));
             tree.resolved.borrow_mut().canvas_mut().fill = fill;
             if !style.is_some_and(has_background) {
-                return new_axes.map(|axes| with_overflow(element, style, axes));
+                return new_axes.map(|axes| rewritten(tree, element, style, Some(axes), false));
             }
-            let mut used = style.cloned().unwrap_or_default();
-            if let Some(axes) = new_axes {
-                set_overflow(&mut used, axes);
-            }
-            clear_background(&mut used);
-            Some(Arc::new(used))
+            Some(rewritten(tree, element, style, new_axes, true))
         }
     }
 }
@@ -376,5 +373,34 @@ mod tests {
     fn an_html_style_change_names_the_body_that_reads_it() {
         let tree = document("{}", "{}");
         assert_eq!((body_that_reads(&tree, 1), body_that_reads(&tree, 3), body_that_reads(&tree, 4)), (Some(3), None, None));
+    }
+
+    #[test]
+    fn a_rewrite_of_a_declared_style_is_made_once_per_axes_and_background() {
+        let tree = document("{}", r##"{"backgroundColor":"#ff0000"}"##);
+        let body = &tree.elements[&3];
+        let declared = body.style.as_deref();
+        let first = rewritten(&tree, body, declared, Some(HIDDEN), true);
+        assert!(Arc::ptr_eq(&first, &rewritten(&tree, body, declared, Some(HIDDEN), true)));
+        assert!(!has_background(&first));
+        assert_eq!(Axes::of(&first), HIDDEN);
+        let kept_background = rewritten(&tree, body, declared, Some(HIDDEN), false);
+        assert!(!Arc::ptr_eq(&first, &kept_background));
+        assert!(has_background(&kept_background));
+        assert!(!Arc::ptr_eq(&first, &rewritten(&tree, body, declared, None, true)));
+        let animated = declared.cloned();
+        assert!(
+            !Arc::ptr_eq(&rewritten(&tree, body, animated.as_ref(), Some(HIDDEN), true), &rewritten(&tree, body, animated.as_ref(), Some(HIDDEN), true)),
+            "a style that is not the declared one has no allocation to be kept by"
+        );
+    }
+
+    #[test]
+    fn the_axes_of_every_overflow_pair_have_a_code_of_their_own() {
+        let all = [Overflow::Visible, Overflow::Clip, Overflow::Hidden, Overflow::Scroll, Overflow::Auto];
+        let mut codes: Vec<usize> = all.iter().flat_map(|x| all.iter().map(move |y| axes_code(axes(*x, *y)))).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), 25);
     }
 }

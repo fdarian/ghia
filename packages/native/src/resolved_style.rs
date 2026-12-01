@@ -166,15 +166,7 @@ pub(crate) struct ResolvedStyles {
     /// How many entries are `absolute` or `fixed`: a clip above them may not reach them.
     escaping: usize,
     /// What `<html>` paints as the canvas, see [`crate::viewport`].
-    canvas: Canvas,
-}
-
-/// The canvas of the window: whether `<html>` paints the background of `<body>`, and the fill `<body>` was last built
-/// with. `<body>` is built after `<html>` has begun, so `<html>` paints it once its children are built, from here.
-#[derive(Default)]
-pub(crate) struct Canvas {
-    pub from_body: bool,
-    pub fill: Option<crate::style::Fill>,
+    canvas: crate::viewport::Canvas,
 }
 
 impl ResolvedStyles {
@@ -203,11 +195,11 @@ impl ResolvedStyles {
         self.borders.get(&id).copied()
     }
 
-    pub(crate) fn canvas_mut(&mut self) -> &mut Canvas {
+    pub(crate) fn canvas_mut(&mut self) -> &mut crate::viewport::Canvas {
         &mut self.canvas
     }
 
-    pub(crate) fn canvas(&self) -> &Canvas {
+    pub(crate) fn canvas(&self) -> &crate::viewport::Canvas {
         &self.canvas
     }
 

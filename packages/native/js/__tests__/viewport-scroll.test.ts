@@ -337,6 +337,22 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     renderer.dispose()
   })
 
+  it("clones no style to paint a body that has a background, build after build", () => {
+    const renderer = mount({}, { backgroundColor: "#ff0000" }, tall(), false)
+    // Every frame builds both elements, so a rewrite that is made again shows as a clone each.
+    renderer.setRetainEnabled(false)
+    renderer.flush()
+    renderer.resetBuildCounters()
+    for (const top of [100, 200, 300, 400, 500, 600]) {
+      renderer.scrollTo(HTML, undefined, top)
+      renderer.flush()
+    }
+    const built = renderer.getBuildCounters()
+    expect(built.elementsBuilt).toBeGreaterThanOrEqual(6 * 5)
+    expect(built.styleDescClones).toBe(0)
+    renderer.dispose()
+  })
+
   it("follows a transition of the body's background, as a transition of the root's own would run", () => {
     const transition = "background-color 400ms linear"
     const fade = (target: number) => {
