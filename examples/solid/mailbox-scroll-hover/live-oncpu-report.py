@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """On-CPU main-thread profile of the bench's type and navigate phases, Ghia against GPUI.
 
-  python3 live-oncpu-report.py <run dir> [--top N]
+  python3 live-oncpu-report.py <run dir> [--top N] [--bun-symbols <unstripped bun binary>] [--bun-symbols-cache <json>]
 
 <run dir> is the output of `SAMPLE=1 live-ab-tiers.sh`: runs.jsonl plus <arm>-<pair>.<phase@label>.txt `sample` files for type@steady,
 navigate@steady and idle@post. Per sample file only the main thread's call graph is read. A sample whose leaf frame is a blocking wait
@@ -13,9 +13,16 @@ navigate@steady and idle@post. Per sample file only the main thread's call graph
                 idle@post, per second, times the seconds the sample ran beyond the phase, are subtracted (the sampler covers a little
                 idle before and after the keys). ms per key = share of the (net) on-CPU samples x the main thread's CPU ms / keys.
   symbols       leaf self time by symbol (Rust v0 names reduced to their last identifiers).
+
+--bun-symbols names the unstripped Bun build with the app's UUID (the app's Bun is stripped, its frames print as `???  (in Mailbox-Ghia)
+load address 0x.. + 0xOFFSET`). The offsets are symbolized with `atos -l 0x100000000` (cached in --bun-symbols-cache, default
+<run dir>/bun-symbols-cache.json) and Ghia's JS bucket is split into JIT code, LLInt, JSC runtime operations, GC, string search, napi/Bun glue,
+event loop/microtasks and other, with the top self-time symbols of the bucket and a split of all main-thread time by the innermost domain
+(Ghia addon, Bun API, JS). The bucket table above keeps classifying by the stripped names, so its numbers do not move with the option.
 """
 import json
 import re
+import subprocess
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -100,6 +107,82 @@ def readable(frame):
     return "::".join(identifiers[-3:]) if identifiers else frame[:90]
 
 
+BUN_LOAD_ADDRESS = 0x100000000
+BUN_FRAME = re.compile(r"in Mailbox-Ghia\)\s+load address 0x[0-9a-f]+ \+ (0x[0-9a-f]+)")
+BUN_SYMBOLS = {}
+BUN_RUST = set()
+
+
+def collapse_templates(symbol):
+    """`a::f<T, U>::g` -> `a::f<...>::g`; the arguments of a template only make the line longer."""
+    if symbol.startswith("<"):
+        return symbol
+    out, depth = [], 0
+    for character in symbol:
+        if character == "<" and not "".join(out).endswith("operator"):
+            if depth == 0:
+                out.append("<...>")
+            depth += 1
+        elif character == ">" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(character)
+    return "".join(out)
+
+
+def clean_cpp(symbol):
+    """atos output of a C++ symbol -> `ns::f`: no arguments, no return type, template arguments collapsed."""
+    symbol = re.sub(r"\s+\(in [^)]*\)\s*\+\s*\d+$", "", symbol.strip())
+    symbol = re.sub(r"\s+(const|&&?)$", "", symbol)
+    if symbol.endswith(")") and not symbol.startswith("("):
+        depth = 0
+        for index in range(len(symbol) - 1, 0, -1):
+            depth += {")": 1, "(": -1}.get(symbol[index], 0)
+            if depth == 0:
+                symbol = symbol[:index].strip()
+                break
+    symbol = collapse_templates(symbol)
+    return symbol.split(" ")[-1] or symbol
+
+
+def load_bun_symbols(out, binary, cache_path):
+    """Symbolizes every Mailbox-Ghia offset in the run's ghia-* sample files into BUN_SYMBOLS (offset -> short name)."""
+    offsets = set()
+    for path in out.glob("ghia-*@*.txt"):
+        offsets.update(int(m.group(1), 16) for m in BUN_FRAME.finditer(path.read_text(errors="replace")))
+    cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+    if cache.get("binary") != str(binary):
+        cache = {"binary": str(binary), "symbols": {}}
+    known = cache["symbols"]
+    missing = sorted(offset for offset in offsets if hex(offset) not in known)
+    for start in range(0, len(missing), 500):
+        chunk = missing[start:start + 500]
+        result = subprocess.run(["atos", "-o", str(binary), "-l", hex(BUN_LOAD_ADDRESS)] + [hex(BUN_LOAD_ADDRESS + offset) for offset in chunk],
+                                capture_output=True, text=True, check=True)
+        lines = result.stdout.rstrip("\n").split("\n")
+        if len(lines) != len(chunk):
+            raise RuntimeError(f"atos returned {len(lines)} lines for {len(chunk)} addresses")
+        for offset, line in zip(chunk, lines):
+            known[hex(offset)] = line
+    if missing:
+        cache_path.write_text(json.dumps(cache))
+    for offset in offsets:
+        line = known[hex(offset)]
+        text = re.sub(r"\s+\(in [^)]*\)\s*\+\s*\d+$", "", line.strip())
+        if text.startswith("_R"):
+            BUN_RUST.add(offset)
+            BUN_SYMBOLS[offset] = readable(text)
+        else:
+            BUN_SYMBOLS[offset] = clean_cpp(line)[:120]
+
+
+def symbol_of(name, lib):
+    """Symbolized name of a frame: Bun offsets through BUN_SYMBOLS, everything else as parse_frame printed it."""
+    if name.startswith("???+") and lib == "Mailbox-Ghia":
+        return BUN_SYMBOLS[int(name[4:], 16)]
+    return name
+
+
 def parse_frame(rest):
     rest = re.sub(r"\s+\+\s+\d+\s+\[0x[0-9a-f]+\]$", "", rest)
     m = re.match(r"^(.*?)\s+\(in ([^)]*)\)(.*)$", rest)
@@ -166,6 +249,7 @@ def profile(path):
     """Counters for one sample file: total main-thread samples, on-CPU samples, buckets, caller of allocator samples, leaf symbols."""
     total = oncpu = 0
     buckets, alloc_callers, leaves, inclusive = Counter(), Counter(), Counter(), Counter()
+    detail = {"domains": Counter(), "js_sub": Counter(), "js_labels": Counter(), "js_leaves": Counter(), "under_addon": Counter(), "entries": Counter(), "reentries": Counter()}
     for count, frames in main_stacks(path):
         total += count
         leaf = frames[-1][0]
@@ -177,12 +261,120 @@ def profile(path):
                 inclusive[label] += count
         bucket, caller = classify(frames)
         buckets[bucket] += count
+        if BUN_SYMBOLS:
+            resolved = symbolized(frames)
+            detail["domains"][domain(resolved)] += count
+            if any(lib.endswith(".node") for _, lib, _ in resolved):
+                detail["under_addon"]["any addon frame" + (" (entered from JS)" if entered_from_js(resolved) else " (entered from Bun native)")] += count
+                detail["entries"][next(readable(name) for name, lib in frames if lib.endswith(".node"))] += count
+                reentry = reentered_addon(resolved)
+                if reentry is not None:
+                    detail["reentries"][readable(frames[reentry][0])] += count
+            if bucket == JS_BUCKET:
+                sub, label = js_sub_bucket(resolved)
+                detail["js_sub"][sub] += count
+                detail["js_labels"][(sub, label)] += count
+                detail["js_leaves"][(resolved[-1][0], resolved[-1][1])] += count
         if bucket == ALLOC:
             alloc_callers[caller] += count
         # Ghia's GPUI is inside the addon (.node), GPUI's own app is the executable: both are "app" so shared symbols line up.
         leaf_lib = "app" if re.search(r"\.node$|^Mailbox-GPUI$", frames[-1][1]) else frames[-1][1]
         leaves[(readable(leaf), leaf_lib)] += count
-    return {"total": total, "oncpu": oncpu, "buckets": buckets, "alloc_callers": alloc_callers, "leaves": leaves, "inclusive": inclusive}
+    return {"total": total, "oncpu": oncpu, "buckets": buckets, "alloc_callers": alloc_callers, "leaves": leaves, "inclusive": inclusive, "detail": detail}
+
+
+JS_BUCKET = "JS (JSC/Bun, unsymbolicated)"
+JIT, LLINT, RUNTIME_OPS, GC, STRING_SEARCH, NAPI_GLUE, EVENT_LOOP, JSC_CPP, MIMALLOC, JS_OTHER = (
+    "JIT code (???, <unknown binary>)", "LLInt interpreter", "JSC runtime operations (operation*, slow paths)", "GC (heap, marking, sweep, allocation slow path)",
+    "string search (AdaptiveStringSearcher, StringView::find, indexOf)", "napi / Bun glue (napi_*, Bun::, Zig, Rust bun)",
+    "event loop / microtasks / timers / mi_on_thread_idle", "JSC C++ (builtins, object model, JIT compile)", "mimalloc / memcpy / libc leaf", "other")
+JS_ORDER = [JIT, LLINT, RUNTIME_OPS, JSC_CPP, GC, STRING_SEARCH, NAPI_GLUE, EVENT_LOOP, MIMALLOC, JS_OTHER]
+
+GC_ANYWHERE = re.compile(r"Heap::(collect|runBegin|runEnd|runNotRunning|stopIfNecessary|reconcileWeak|handleNeedCollection|addToRememberedSet|reportExtraMemory|collectIfNecessary|deleteUnmarked|sweep|didAllocate|writeBarrier)|"
+                         r"Collector::|SlotVisitor|MarkedBlock|BlockDirectory|LocalAllocator|MarkedSpace|WeakSet|WeakGCMap|WriteBarrier|writeBarrier|ConservativeRoots|MarkingConstraint|"
+                         r"GCIncoming|GCAware|FreeList|Subspace::|IsoSubspace|visitChildren|visitOutputConstraints|FastMallocAlignedMemoryAllocator|allocateSlow|allocateFromDirectory|"
+                         r"MarkedVectorBase|RecordedStatuses::reconcile|StructureIDTable|lastChanceToFinalize|JSC::Weak|HandleSet|StopTheWorld|callWithCurrentThreadState|sanitizeStack")
+STRING_SEARCH_NAME = re.compile(r"AdaptiveStringSearcher|StringView::find|StringImpl::find|operationStringIndexOf|stringProtoFunc(IndexOf|Includes|StartsWith|LastIndexOf)|findIgnoringCase|WTF::find")
+RUNTIME_OP_NAME = re.compile(r"^(operation[A-Z]\w*|slow_path_\w+|llint_slow_path_\w+|llint_\w+|iterator_\w+_slow\w*|\w*_slow_path\w*)$")
+LLINT_NAME = re.compile(r"LowLevelInterpreter|^jsc_llint|^llint|vmEntryToJavaScript|doVMEntry|^op_")
+EVENT_LOOP_NAME = re.compile(r"^us_|uWS::|event_loop|EventLoop|auto_tick|drainMicrotasks|JSTimeout|fire_timer|drain_timers|^timer::|mi_on_thread_idle|enter_context|virtual_machine::|"
+                             r"functionSetImmediate|AsyncContextFrame|run_command|cli::|boot_standalone|exit_maybe_drain")
+NAPI_NAME = re.compile(r"^(napi_|Napi|NAPI)|Napi|Bun::|Bun__|BunString|Zig::|WebCore::|node::|identifierFromUtf8|^bun::|bun_|HandleScope|ConstructorFunction")
+MIMALLOC_NAME = re.compile(r"^(mi_|_mi_)|DYLD-STUB|_platform_mem|^__bzero|memcpy|memmove")
+
+
+def js_sub_bucket(frames):
+    """(sub-bucket, label) for a sample of the JS bucket. `frames` are (symbolized name, library, raw name), root to leaf.
+    A sample in a GC cycle anywhere on its stack is GC. Otherwise the innermost frame a pattern matches decides: JSC C++ and Bun code
+    below JIT code count to what they are, and a stack of JIT code with only unnamed helpers below it is JIT code."""
+    stack = frames
+    if any(GC_ANYWHERE.search(symbol) for symbol, _, _ in stack):
+        return GC, next(symbol for symbol, _, _ in reversed(stack) if GC_ANYWHERE.search(symbol))
+    for symbol, lib, raw in reversed(stack):
+        if raw == "???" and lib == "<unknown binary>":
+            return JIT, symbol
+        if STRING_SEARCH_NAME.search(symbol):
+            return STRING_SEARCH, symbol
+        if LLINT_NAME.search(symbol):
+            return LLINT, symbol
+        if RUNTIME_OP_NAME.match(symbol):
+            return RUNTIME_OPS, symbol
+        if EVENT_LOOP_NAME.search(symbol):
+            return EVENT_LOOP, symbol
+        if NAPI_NAME.search(symbol):
+            return NAPI_GLUE, symbol
+        if MIMALLOC_NAME.search(symbol):
+            return MIMALLOC, symbol
+        if re.match(r"^(JSC::|WTF::|bmalloc::|\w+::)", symbol) and lib == "Mailbox-Ghia":
+            return JSC_CPP, symbol
+    return JS_OTHER, stack[-1][0]
+
+
+# innermost-domain split of all on-CPU samples: the first of these a frame belongs to when the stack is read from the leaf
+DOM_ADDON, DOM_NAPI, DOM_BUN, DOM_JS_NATIVE, DOM_JS_TOP = (
+    "Ghia addon (.node frame innermost: native code the JS called, Ghia + GPUI + system libs)", "napi glue in Bun (napi_*, handle scopes)",
+    "JS calling Bun APIs / event loop / timers / mimalloc", "JS engine in a callback from native (an addon frame further out)", "JS engine at top level (no addon frame)")
+DOM_ORDER = [DOM_ADDON, DOM_NAPI, DOM_BUN, DOM_JS_NATIVE, DOM_JS_TOP]
+NAPI_GLUE_NAME = re.compile(r"^(napi_|Napi|NAPI|NapiHandleScope|NapiUngatedScope|Bun::HandleScope|Bun::Napi|Zig::Napi)|Napi")
+JSC_NAME = re.compile(r"^(JSC::|WTF::|bmalloc::|operation[A-Z]|llint|slow_path|iterator_\w+)")
+
+
+def is_js_frame(symbol, lib, raw):
+    return (raw == "???" and lib == "<unknown binary>") or bool(JSC_NAME.match(symbol)) or bool(LLINT_NAME.search(symbol))
+
+
+def domain(frames):
+    """Domain of the innermost frame that is addon, napi glue, Bun or JS engine code (frames: symbolized name, library, raw name; root to leaf)."""
+    nested = any(lib.endswith(".node") for _, lib, _ in frames)
+    for symbol, lib, raw in reversed(frames):
+        if lib.endswith(".node"):
+            return DOM_ADDON
+        if is_js_frame(symbol, lib, raw):
+            return DOM_JS_NATIVE if nested else DOM_JS_TOP
+        if lib == "Mailbox-Ghia" and symbol != "<deduplicated_symbol>":
+            return DOM_NAPI if NAPI_GLUE_NAME.search(symbol) else DOM_BUN
+    return DOM_BUN
+
+
+def entered_from_js(frames):
+    """Whether a JS engine frame sits outside the outermost addon frame (the addon was called from JS, not from Bun's own native code)."""
+    first = next((i for i, (_, lib, _) in enumerate(frames) if lib.endswith(".node")), None)
+    return first is not None and any(is_js_frame(*frame) for frame in frames[:first])
+
+
+def reentered_addon(frames):
+    """Index of the addon frame a JS callback calls into (addon -> JS -> addon, e.g. a handler calling applyBatch), or None."""
+    first = next((i for i, (_, lib, _) in enumerate(frames) if lib.endswith(".node")), None)
+    if first is None:
+        return None
+    js = next((i for i in range(first + 1, len(frames)) if is_js_frame(*frames[i])), None)
+    if js is None:
+        return None
+    return next((i for i in range(js + 1, len(frames)) if frames[i][1].endswith(".node")), None)
+
+
+def symbolized(frames):
+    return [(symbol_of(name, lib), lib, name) for name, lib in frames]
 
 
 # the second type / navigate of the session ran without a sampler; the sampler roughly doubles the main thread's CPU time
@@ -235,8 +427,85 @@ def analyse(out):
             "sampled_ms_per_key": {key: net[key] / net_total * sampled_ms / keys for key in ORDER},
             "inclusive": {k: data["inclusive"][k] / data["oncpu"] * cpu_ms / keys for k, _, _ in INCLUSIVE},
             "alloc_callers": data["alloc_callers"], "leaves": data["leaves"], "buckets": data["buckets"],
+            "detail": js_detail(data, net, cpu_ms, keys),
         })
     return result
+
+
+def js_detail(data, net, cpu_ms, keys):
+    """ms per key of the JS bucket's parts and of the innermost domains; the JS parts add up to the bucket's idle-corrected ms per key."""
+    detail = data["detail"]
+    if not BUN_SYMBOLS or not data["buckets"][JS_BUCKET]:
+        return None
+    net_total = sum(net.values())
+    bucket_ms = net[JS_BUCKET] / net_total * cpu_ms / keys
+    in_bucket = data["buckets"][JS_BUCKET]
+    scale = cpu_ms / keys / data["oncpu"]
+    return {
+        "sub": {key: value / in_bucket * bucket_ms for key, value in detail["js_sub"].items()},
+        "labels": {key: value / in_bucket * bucket_ms for key, value in detail["js_labels"].items()},
+        "leaves": {key: value / in_bucket * bucket_ms for key, value in detail["js_leaves"].items()},
+        "domains": {key: value * scale for key, value in detail["domains"].items()},
+        "under_addon": {key: value * scale for key, value in detail["under_addon"].items()},
+        "entries": {key: value * scale for key, value in detail["entries"].items()},
+        "reentries": {key: value * scale for key, value in detail["reentries"].items()},
+        "bucket_ms": bucket_ms,
+    }
+
+
+def mean_of(runs, getter, keys=None):
+    """Mean over runs of a dict of numbers (a missing key counts as 0)."""
+    dicts = [getter(r) for r in runs]
+    keys = keys or sorted({key for d in dicts for key in d}, key=str)
+    return {key: sum(d.get(key, 0.0) for d in dicts) / len(dicts) for key in keys}
+
+
+def print_js_detail(result):
+    """Ghia only: the JS bucket split by what the samples are doing, the top symbols inside it, and the main thread by innermost domain."""
+    phases = list(KEYS)
+    runs = {phase: [r for r in result[("ghia", phase)]["runs"] if r["detail"]] for phase in phases}
+    print("\n===== Ghia main-thread JS bucket, symbolized (Bun symbols), ms per key (idle-corrected, scaled like the bucket table; mean over runs: "
+          + ", ".join(f"{phase} {len(runs[phase])}" for phase in phases) + ")")
+    subs = {phase: mean_of(runs[phase], lambda r: r["detail"]["sub"], JS_ORDER) for phase in phases}
+    print(f"   {'sub-bucket':<72}" + "".join(f"{phase:>10}" for phase in phases))
+    for sub in JS_ORDER:
+        print(f"   {sub:<72}" + "".join(f"{subs[phase][sub]:10.3f}" for phase in phases))
+    print(f"   {'JS bucket total':<72}" + "".join(f"{sum(subs[phase].values()):10.3f}" for phase in phases))
+    print("\ntop innermost matched symbol per sub-bucket (ms/key; the symbol that put the sample there, not the leaf):")
+    for sub in JS_ORDER:
+        labels = {phase: mean_of(runs[phase], lambda r: {k[1]: v for k, v in r["detail"]["labels"].items() if k[0] == sub}) for phase in phases}
+        names = sorted({n for phase in phases for n in labels[phase]}, key=lambda n: -sum(labels[phase].get(n, 0) for phase in phases))[:8]
+        if not names:
+            continue
+        print(f"  {sub}")
+        for name in names:
+            print(f"     {name[:78]:<78}" + "".join(f"{labels[phase].get(name, 0):9.3f}" for phase in phases))
+    top = int(sys.argv[sys.argv.index("--top-js") + 1]) if "--top-js" in sys.argv else 25
+    leaves = {phase: mean_of(runs[phase], lambda r: r["detail"]["leaves"]) for phase in phases}
+    names = sorted({n for phase in phases for n in leaves[phase]}, key=lambda n: -sum(leaves[phase].get(n, 0) for phase in phases))[:top]
+    print(f"\ntop {top} self-time symbols inside the JS bucket (ms/key; leaf frame, library in brackets; ??? is JIT code)" + "".join(f"{phase:>10}" for phase in phases))
+    for name in names:
+        print(f"   {name[0][:70]:<70} [{name[1][:14]:<14}]" + "".join(f"{leaves[phase].get(name, 0):10.3f}" for phase in phases))
+    domains = {phase: mean_of(runs[phase], lambda r: r["detail"]["domains"], DOM_ORDER) for phase in phases}
+    print("\nall on-CPU main-thread time by innermost domain, ms per key (unsampled scale, no idle correction; read the stack from the leaf: first addon / napi / Bun / JS frame)")
+    for domain_name in DOM_ORDER:
+        print(f"   {domain_name:<92}" + "".join(f"{domains[phase][domain_name]:9.3f}" for phase in phases))
+    print(f"   {'total on-CPU':<92}" + "".join(f"{sum(domains[phase].values()):9.3f}" for phase in phases))
+    under = {phase: mean_of(runs[phase], lambda r: r["detail"]["under_addon"]) for phase in phases}
+    print("inclusive: time with a Ghia addon frame anywhere on the stack (napi call from JS into the addon, everything below it incl. JS callbacks and Bun napi glue):")
+    for name in sorted({n for phase in phases for n in under[phase]}):
+        print(f"   {name:<92}" + "".join(f"{under[phase].get(name, 0):9.3f}" for phase in phases))
+    print(f"   {'any addon frame, total':<92}" + "".join(f"{sum(under[phase].values()):9.3f}" for phase in phases))
+    entries = {phase: mean_of(runs[phase], lambda r: r["detail"]["entries"]) for phase in phases}
+    print("outermost addon frame (the napi function JS called into), inclusive ms/key:")
+    for name in sorted({n for phase in phases for n in entries[phase]}, key=lambda n: -sum(entries[phase].get(n, 0) for phase in phases))[:8]:
+        print(f"   {name[:92]:<92}" + "".join(f"{entries[phase].get(name, 0):9.3f}" for phase in phases))
+    reentries = {phase: mean_of(runs[phase], lambda r: r["detail"]["reentries"]) for phase in phases}
+    print(f"napi calls from a JS callback back into the addon (addon -> JS -> addon), inclusive, by the first addon frame below the JS: total"
+          + "".join(f"{sum(reentries[phase].values()):9.3f}" for phase in phases))
+    for name in sorted({n for phase in phases for n in reentries[phase]}, key=lambda n: -sum(reentries[phase].get(n, 0) for phase in phases))[:8]:
+        print(f"   {name[:92]:<92}" + "".join(f"{reentries[phase].get(name, 0):9.3f}" for phase in phases))
+    print(f"   {'  of which JS callbacks called by the addon (JS engine, addon frame further out)':<92}" + "".join(f"{domains[phase][DOM_JS_NATIVE]:9.3f}" for phase in phases))
 
 
 def mean(values):
@@ -249,6 +518,9 @@ def main():
     top = 30
     if "--top" in sys.argv:
         top = int(sys.argv[sys.argv.index("--top") + 1])
+    if "--bun-symbols" in sys.argv:
+        cache = Path(sys.argv[sys.argv.index("--bun-symbols-cache") + 1]) if "--bun-symbols-cache" in sys.argv else out / "bun-symbols-cache.json"
+        load_bun_symbols(out, Path(sys.argv[sys.argv.index("--bun-symbols") + 1]), cache)
     result = analyse(out)
     arms = ["ghia", "gpui"]
     for phase in KEYS:
@@ -342,6 +614,8 @@ def main():
         print(f"\nGhia JS-bucket leaves grouped (samples over {leaves['ghia'][2]} runs; the Bun binary is stripped, offsets are into Mailbox-Ghia): " + "; ".join(f"{k} {v}" for k, v in js.most_common(10)))
         alloc = {a: sum(v for (name, lib), v in leaves[a][0].items() if is_allocator_leaf(name, lib)) / leaves[a][1] * 100 for a in arms}
         print(f"\nallocator/memcpy leaf share of on-CPU samples: ghia {alloc['ghia']:.1f}%  gpui {alloc['gpui']:.1f}%")
+    if BUN_SYMBOLS:
+        print_js_detail(result)
 
 
 if __name__ == "__main__":
