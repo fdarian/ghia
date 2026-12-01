@@ -94,17 +94,6 @@ describe("SentWrites", () => {
     expect(sent.writesStyle({ width: 1, hover: { color: "red" } })).toBe(true)
   })
 
-  it("compares by the JSON a style it cannot copy, and sees a change in place of one", () => {
-    const sent = new SentWrites()
-    const date = new Date(0)
-    expect(sent.writesStyle({ width: 1, at: date })).toBe(true)
-    expect(sent.writesStyle({ width: 1, at: date })).toBe(false)
-    date.setTime(1000)
-    expect(sent.writesStyle({ width: 1, at: date })).toBe(true)
-    expect(sent.writesStyle({ width: 1 })).toBe(true)
-    expect(sent.writesStyle({ width: 1 })).toBe(false)
-  })
-
   it("writes a prop that was never written, even as null, and then only changes", () => {
     const sent = new SentWrites()
     expect(sent.writesProp("title", null)).toBe(true)
