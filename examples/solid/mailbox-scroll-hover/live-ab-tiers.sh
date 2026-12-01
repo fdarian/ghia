@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # A/B of ghia-bench's Mailbox apps on the bench's input phases, with counters per thread and per CPU tier (live-phase.ts).
 #   examples/solid/mailbox-scroll-hover/live-ab-tiers.sh [--pairs N] [--smoke] [--env-check]
-# Per pair, one launch of Mailbox-Ghia, then one of Mailbox-GPUI (and a third arm, "ghia-env", when GHIA_ENV is set), each in
-# its own process, run through the bench's order in that one process:
+# Per pair, one launch of each arm (default: Mailbox-Ghia, then Mailbox-GPUI, and a third arm, "ghia-env", when GHIA_ENV is set),
+# each in its own process, run through the bench's order in that one process:
 #   idle scroll hover type@first navigate@first type@2 navigate@2 type@steady navigate@steady
 # Each launch + its phases runs under `lockf -k /tmp/ghia-bench-screen.lock`, so sibling sessions never share the screen, and
 # the driver refuses to start while a `bench.ts` is running. The screen must be unlocked with the display awake (aborts otherwise)
@@ -11,6 +11,10 @@
 # ghia-bench/dist. Output: /tmp/ghia-cpu-ab/<timestamp>/runs.jsonl (one raw record per phase), <arm>-<pair>.txt (tables) and
 # summary.txt (medians across pairs).
 #   PAIRS=3            number of pairs (--pairs overrides)
+#   ARMS="ghia gpui"   the arms, in launch order. ghia = ghia-bench's Mailbox-Ghia, gpui = Mailbox-GPUI, ghia-env = Mailbox-Ghia with
+#                      GHIA_ENV, ghia-wt = /tmp/ghia-cpu-ab/apps/Mailbox-Ghia-wt.app, the bench app built from a worktree's JS by
+#                      build-wt-app.sh (never copied or rebuilt here), e.g. ARMS="ghia ghia-wt". The summary's ratio column is
+#                      the first arm over the second. Unset: "ghia gpui", plus ghia-env when GHIA_ENV is set.
 #   GHIA_ENV="K=V ..." environment for the third arm, e.g. GHIA_ENV="BUN_JSC_useFTLJIT=0". LaunchServices does not pass the
 #                      caller's environment, so that arm is launched with `open -n --env K=V` and its pid found by bundle path
 #   POLL_MS, IDLE_SECONDS  passed to live-phase.ts (defaults 50 ms, 10 s)
@@ -50,6 +54,7 @@ check_screen() {
 bundle_of() {
   case "$1" in
     ghia | ghia-env) echo "$apps/Mailbox-Ghia.app" ;;
+    ghia-wt) echo "$apps/Mailbox-Ghia-wt.app" ;;
     gpui) echo "$apps/Mailbox-GPUI.app" ;;
     *) die "unknown arm $1" ;;
   esac
@@ -156,9 +161,6 @@ done
 
 refuse_if_bench_running
 mkdir -p "$apps"
-for name in Mailbox-Ghia.app Mailbox-GPUI.app; do
-  [ -d "$apps/$name" ] || ditto "$dist/$name" "$apps/$name"
-done
 out="$base/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 : > "$out/runs.jsonl"
@@ -168,9 +170,22 @@ if [ "${SAMPLE:-0}" = 1 ] && [ "$smoke" = 0 ]; then
   for n in $(seq 2 "${SAMPLE_REPS:-1}"); do phases="$phases type@steady$n navigate@steady$n"; done
   phases="$phases idle@post"
 fi
-arms=(ghia gpui)
-[ -z "${GHIA_ENV:-}" ] || arms+=(ghia-env)
-if [ "$smoke" = 1 ]; then arms=(ghia); fi
+if [ -n "${ARMS:-}" ]; then
+  read -r -a arms <<< "$ARMS"
+else
+  arms=(ghia gpui)
+  [ -z "${GHIA_ENV:-}" ] || arms+=(ghia-env)
+fi
+if [ "$smoke" = 1 ] && [ -z "${ARMS:-}" ]; then arms=(ghia); fi
+[ "${#arms[@]}" -gt 0 ] || die "no arms"
+for arm in "${arms[@]}"; do
+  [ "$arm" != ghia-env ] || [ -n "${GHIA_ENV:-}" ] || die "the ghia-env arm needs GHIA_ENV"
+  bundle="$(bundle_of "$arm")"
+  if [ ! -d "$bundle" ]; then
+    [ "$arm" != ghia-wt ] || die "$bundle is missing: run $here/build-wt-app.sh"
+    ditto "$dist/$(basename "$bundle")" "$bundle"
+  fi
+done
 if [ "$env_check" = 1 ]; then
   [ -n "${GHIA_ENV:-}" ] || die "--env-check needs GHIA_ENV"
   arms=(ghia-env)
