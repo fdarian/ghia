@@ -288,7 +288,6 @@ describe.skipIf(!hasNativeTestRenderer)("overflow propagates from the body to th
     noMismatches(renderer)
     renderer.dispose()
   })
-
   it("takes the overflow of the body through a var(), as getComputedStyle resolves it", () => {
     const renderer = mount({ "--lock": "hidden" }, { overflow: "var(--lock)" }, tall())
     expect(metrics(renderer).scrollHeight).toBe(1200)
@@ -516,28 +515,110 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     expect(colourAt(renderer, 200, 300, true)).toBe("0000ff")
     renderer.dispose()
   })
+})
 
-  it("follows the hover of the body", () => {
-    const renderer = mount({}, { backgroundColor: "#ff0000", hover: { backgroundColor: "#0000ff" } }, [])
-    const rest = colourAt(renderer, ...at)
-    renderer.nativeSimulateMouseMove(...at)
-    renderer.flush()
-    const hovered = colourAt(renderer, ...at)
-    expect(hovered).not.toBe(rest)
-    renderer.nativeSimulateMouseMove(-10, -10)
-    renderer.flush()
-    expect(colourAt(renderer, ...at)).toBe(rest)
-    noMismatches(renderer)
+/**
+ * The root paints the canvas that the body supplies, so a patch (a hover that only paints, a commit that only paints) of the
+ * one leaves what the other painted as it was. gpui declines a patch whose operations differ from the recording's, which is
+ * what saves some of these by accident, so the tests count what was tried (`patched` and `declined`) as well as what was shown:
+ * none is tried, the frame is built whole. They are drawn as a display link draws them and not under the verifier, which shows
+ * the frame built whole after a patch, and the pixels read are the frame drawn last (`captureShownFrame`).
+ */
+describe.skipIf(!hasNativeTestRenderer)("a restyle of the body or the root is never a patch of one of them", () => {
+  const RED = "ff0000"
+  const BLUE = "0000ff"
+  const GREEN = "00ff00"
+  /** Over the body, which is 100 px high with a box of 50 px in it, and below it, where only the canvas paints. */
+  const inBox = [200, 25] as const
+  const inBody = [200, 75] as const
+  const belowBody = [200, 300] as const
+
+  function live(html: Style, body: Style, content: Op[] = box(10, 50, "#999999")) {
+    const renderer = mount(html, { height: 100, ...body }, content, false)
+    renderer.setInlineDraws(false)
+    renderer.drawFrame()
+    return renderer
+  }
+
+  /** The patches that were tried: drawn, or declined by gpui after they were made. */
+  const tried = (renderer: TestRenderer) => {
+    const counters = renderer.getPatchCounters()
+    const declined = Object.values(JSON.parse(counters.declines) as Record<string, number>).reduce((sum, count) => sum + count, 0)
+    return counters.patchedFrames + declined
+  }
+  const shown = (renderer: TestRenderer, [x, y]: readonly [number, number]) => colourAt(renderer, x, y, true)
+  const commit = (renderer: TestRenderer, ops: Op[]) => {
+    renderer.applyBatch(encodeWireBatchForTest(ops))
+    renderer.drawFrame()
+  }
+
+  it("tries a hover that only paints on a box of the body, which the root does not paint (control)", () => {
+    const renderer = live({}, { backgroundColor: "#ff0000" }, box(10, 50, "#999999", { hover: { backgroundColor: "#0000ff" } }))
+    const before = tried(renderer)
+    renderer.nativeSimulateMouseMove(...inBox)
+    renderer.drawFrame()
+    expect(tried(renderer)).toBe(before + 1)
+    expect(shown(renderer, inBox)).toBe(BLUE)
+    expect(shown(renderer, belowBody)).toBe(RED)
     renderer.dispose()
   })
 
-  it("keeps painting a root's own background when a hover of the body is the only change", () => {
-    const renderer = mount({ backgroundColor: "#00ff00" }, { backgroundColor: "#ff0000", hover: { backgroundColor: "#0000ff" } }, [])
-    const rest = colourAt(renderer, ...at)
-    renderer.nativeSimulateMouseMove(...at)
-    renderer.flush()
-    expect(colourAt(renderer, ...at)).not.toBe(rest)
-    noMismatches(renderer)
+  it("paints the hover of the body on the canvas", () => {
+    const renderer = live({}, { backgroundColor: "#ff0000", hover: { backgroundColor: "#0000ff" } })
+    expect(shown(renderer, belowBody)).toBe(RED)
+    const before = tried(renderer)
+    renderer.nativeSimulateMouseMove(...inBody)
+    renderer.drawFrame()
+    expect(shown(renderer, belowBody)).toBe(BLUE)
+    renderer.nativeSimulateMouseMove(-10, -10)
+    renderer.drawFrame()
+    expect(shown(renderer, belowBody)).toBe(RED)
+    expect(tried(renderer)).toBe(before)
+    renderer.dispose()
+  })
+
+  it("paints the :has() hover of the body on the canvas", () => {
+    const renderer = live({}, { backgroundColor: "#ff0000", hasHover: { backgroundColor: "#0000ff" } })
+    expect(shown(renderer, belowBody)).toBe(RED)
+    const before = tried(renderer)
+    renderer.nativeSimulateMouseMove(...inBox)
+    renderer.drawFrame()
+    expect(shown(renderer, belowBody)).toBe(BLUE)
+    expect(tried(renderer)).toBe(before)
+    renderer.dispose()
+  })
+
+  it("keeps the background of a root that has one, and paints the hover of the body over it", () => {
+    const renderer = live({ backgroundColor: "#00ff00" }, { backgroundColor: "#ff0000", hover: { backgroundColor: "#0000ff" } })
+    expect([shown(renderer, inBody), shown(renderer, belowBody)]).toEqual([RED, GREEN])
+    const before = tried(renderer)
+    renderer.nativeSimulateMouseMove(...inBody)
+    renderer.drawFrame()
+    expect([shown(renderer, inBody), shown(renderer, belowBody)]).toEqual([BLUE, GREEN])
+    // The hover of the body is not told apart from the one that paints the canvas: the frame is built whole either way.
+    expect(tried(renderer)).toBe(before)
+    renderer.dispose()
+  })
+
+  it("paints a commit that only changes the background of the body, or of the root, on the canvas", () => {
+    const renderer = live({}, { backgroundColor: "#ff0000" })
+    const before = tried(renderer)
+    commit(renderer, [["setStyle", BODY, { height: 100, backgroundColor: "#0000ff" }]])
+    expect(shown(renderer, belowBody)).toBe(BLUE)
+    commit(renderer, [["setStyle", HTML, { backgroundColor: "#00ff00" }]])
+    expect([shown(renderer, inBody), shown(renderer, belowBody)]).toEqual([BLUE, GREEN])
+    commit(renderer, [["setStyle", HTML, {}]])
+    expect(shown(renderer, belowBody)).toBe(BLUE)
+    expect(tried(renderer)).toBe(before)
+    renderer.dispose()
+  })
+
+  it("tries a commit that only changes the background of a box of the body (control)", () => {
+    const renderer = live({}, { backgroundColor: "#ff0000" })
+    const before = tried(renderer)
+    commit(renderer, [["setStyle", 10, { height: 50, flexShrink: 0, backgroundColor: "#00ff00" }]])
+    expect(shown(renderer, inBox)).toBe(GREEN)
+    expect(tried(renderer)).toBe(before + 1)
     renderer.dispose()
   })
 })

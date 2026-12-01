@@ -383,9 +383,12 @@ mod tests {
 
     #[test]
     fn a_root_that_is_visible_on_one_axis_only_is_not_visible() {
-        // `visible` beside `hidden` computes to `auto`, so the computed root is never half visible.
-        let root = axes(Overflow::Auto, Overflow::Hidden);
-        assert_eq!(used_overflow(root, Some(HIDDEN)), (root, Some(HIDDEN)));
+        // The computed root is never half visible (`visible` beside `hidden` computes to `auto`), but a style that
+        // names one axis is, before `Axes::of`: the body keeps its own then, and the axis that is visible becomes `auto`.
+        let root = axes(Overflow::Visible, Overflow::Hidden);
+        assert_eq!(used_overflow(root, Some(AUTO)), (axes(Overflow::Auto, Overflow::Hidden), Some(AUTO)));
+        let root = axes(Overflow::Clip, Overflow::Visible);
+        assert_eq!(used_overflow(root, Some(HIDDEN)), (axes(Overflow::Hidden, Overflow::Auto), Some(HIDDEN)));
     }
 
     #[test]
