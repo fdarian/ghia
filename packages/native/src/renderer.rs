@@ -14936,10 +14936,11 @@ fn scroll_reporter(
     ctx: &BuildCtx,
 ) -> Option<crate::automation::PaintReporter> {
     let id = element.id;
+    // The handle first: `wants` walks the ancestors, and most elements have no scroller.
+    let handle = ctx.scroll_handles.get(&id)?.clone();
     if !ctx.tree.scroll_reporting().wants(ctx.tree, element) {
         return None;
     }
-    let handle = ctx.scroll_handles.get(&id)?.clone();
     let reports = ctx.paint_reports.clone();
     Some(Rc::new(move |_, _, window, _| {
         // A layout-only pass paints nothing, and the event of the offset it left is the next
