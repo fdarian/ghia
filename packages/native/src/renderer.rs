@@ -13318,12 +13318,15 @@ pub(crate) fn build_host_container(
             gpui::point(false, false),
             |axes| gpui::point(axes.x.scrolls_for_user(), axes.y.scrolls_for_user()),
         );
-        if declared.x || declared.y {
+        let moves = crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared);
+        // The root that scrolls the document is every page's root: while it has laid out and has nothing to scroll (and is not
+        // scrolled), excluding it would build it and the body on every idle frame of a page that fits. Growth marks its chain,
+        // and its offset and the viewport size are in the key, so the first frame it can scroll builds it again.
+        let idle_document = moves.is_none() && crate::viewport::role_of(ctx.tree, element) == Some(crate::viewport::Role::Root);
+        if (declared.x || declared.y) && !idle_document {
             ctx.retain.exclude(crate::retain::Exclusion::Scroller);
         }
-        ctx.scroller =
-            crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared)
-                .or(ctx.scroller);
+        ctx.scroller = moves.or(ctx.scroller);
     }
 
     // If a FocusHandle was pre-created for this element (by sync_focus_handles),
