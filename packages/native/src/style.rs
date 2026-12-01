@@ -1525,6 +1525,7 @@ impl StyleDesc {
 }
 
 /// What a style paints behind its content.
+#[derive(Clone)]
 pub(crate) struct Fill {
     pub color: Option<gpui::Background>,
     /// First is on top.

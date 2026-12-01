@@ -117,43 +117,16 @@ fn set_overflow(style: &mut StyleDesc, axes: Axes) {
     style.overflow_y = name(axes.y).map(str::to_owned);
 }
 
-fn take_background(style: &mut StyleDesc, from: &StyleDesc) {
-    style.background = from.background.clone();
-    style.background_color = from.background_color.clone();
-    style.background_image = from.background_image.clone();
-    style.background_size = from.background_size.clone();
-    style.background_position = from.background_position.clone();
-    style.background_repeat = from.background_repeat.clone();
-    style.background_origin = from.background_origin.clone();
-    style.background_clip = from.background_clip.clone();
-    style.keeps_background = from.keeps_background_quad();
-}
-
 fn clear_background(style: &mut StyleDesc) {
-    take_background(style, &StyleDesc::default());
-}
-
-/// What the element declares with its pointer states folded in and its `var()` substituted, which
-/// is the style the canvas is made of. Container queries, transitions and the focus variants of
-/// the body are not in it (see `docs/fork/deviations.md`).
-fn resolved<'a>(ctx: &BuildCtx, element: &'a RetainedElement, parent_custom: &CustomProperties) -> Cow<'a, StyleDesc> {
-    let Some(declared) = element.style.as_deref() else {
-        return Cow::Owned(StyleDesc::default());
-    };
-    let states = ctx.pointer_states(element.id, declared, element.has_inert_prop());
-    let folded = states.any().then(|| crate::events::state_styles::resolve_pointer_states(declared, states));
-    let (substituted, _) = crate::css::var_substitution::substitute_for_element(
-        &ctx.focus_styles,
-        ctx.focus_handles.contains_key(&element.id),
-        element.id,
-        Some(folded.as_ref().unwrap_or(declared)),
-        parent_custom,
-    );
-    match (substituted, folded) {
-        (Some(substituted), _) => Cow::Owned(*substituted),
-        (None, Some(folded)) => Cow::Owned(folded),
-        (None, None) => Cow::Borrowed(declared),
-    }
+    style.background = None;
+    style.background_color = None;
+    style.background_image = None;
+    style.background_size = None;
+    style.background_position = None;
+    style.background_repeat = None;
+    style.background_origin = None;
+    style.background_clip = None;
+    style.keeps_background = false;
 }
 
 fn has_background(style: &StyleDesc) -> bool {
@@ -222,9 +195,8 @@ pub(crate) fn used_style(
         Some(substituted) => Cow::Owned(*substituted),
         None => root.style.as_deref().map_or_else(|| Cow::Owned(StyleDesc::default()), Cow::Borrowed),
     };
-    let body_resolved = body.filter(|_| role == Role::Root).map(|body| resolved(ctx, body, root_custom));
     let body_axes = match role {
-        Role::Root => body_resolved.as_deref().map(Axes::of),
+        Role::Root => body.map(|body| body.style.as_deref().map_or(VISIBLE, Axes::of)),
         Role::Body => style.map(Axes::of),
     };
     let (root_used, body_used) = used_overflow(Axes::of(&root_declared), body_axes);
@@ -234,19 +206,19 @@ pub(crate) fn used_style(
     let current = style.map_or(VISIBLE, Axes::of);
     match role {
         Role::Root => {
-            let donor = body_resolved.as_deref().filter(|body| canvas_is_the_body && has_background(body));
-            if donor.is_none() {
-                return (current != root_used).then(|| with_overflow(element, style, root_used));
-            }
-            let mut used = style.cloned().unwrap_or_default();
-            set_overflow(&mut used, root_used);
-            take_background(&mut used, donor?);
-            Some(Arc::new(used))
+            tree.resolved.borrow_mut().canvas_mut().from_body = canvas_is_the_body;
+            (current != root_used).then(|| with_overflow(element, style, root_used))
         }
         Role::Body => {
             let new_axes = body_used.filter(|used| *used != current);
-            let clears = canvas_is_the_body && style.is_some_and(has_background);
-            if !clears {
+            if !canvas_is_the_body {
+                return new_axes.map(|axes| with_overflow(element, style, axes));
+            }
+            // The fill of the style the body is built with, which the animations, transitions and states of the
+            // body have resolved, is what the root paints in the same frame (`paint_canvas`).
+            let fill = style.filter(|style| has_background(style)).map(|style| style.resolved_fill(&ctx.inherited.colors, &ctx.inherited.lengths));
+            tree.resolved.borrow_mut().canvas_mut().fill = fill;
+            if !style.is_some_and(has_background) {
                 return new_axes.map(|axes| with_overflow(element, style, axes));
             }
             let mut used = style.cloned().unwrap_or_default();
@@ -257,6 +229,26 @@ pub(crate) fn used_style(
             Some(Arc::new(used))
         }
     }
+}
+
+/// Paints the canvas on the root, once its children are built: the fill the body was built with. The root has no
+/// background of its own then, so this is all it paints behind its content.
+pub(crate) fn paint_canvas<E: gpui::Styled>(mut el: E, tree: &RetainedTree, element: &RetainedElement) -> E {
+    if role_of(tree, element) != Some(Role::Root) {
+        return el;
+    }
+    let resolved = tree.resolved.borrow();
+    let canvas = resolved.canvas();
+    let Some(fill) = canvas.fill.clone().filter(|_| canvas.from_body) else {
+        return el;
+    };
+    if let Some(color) = fill.color {
+        el = el.bg(color);
+    }
+    if !fill.layers.is_empty() {
+        el.style().background_layers = Some(fill.layers);
+    }
+    el
 }
 
 /// The overflow `element` is painted with, from what is declared, for an element no build has

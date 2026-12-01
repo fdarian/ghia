@@ -165,6 +165,16 @@ pub(crate) struct ResolvedStyles {
     borders: FxHashMap<u64, [crate::css::border::SideBorder; 4]>,
     /// How many entries are `absolute` or `fixed`: a clip above them may not reach them.
     escaping: usize,
+    /// What `<html>` paints as the canvas, see [`crate::viewport`].
+    canvas: Canvas,
+}
+
+/// The canvas of the window: whether `<html>` paints the background of `<body>`, and the fill `<body>` was last built
+/// with. `<body>` is built after `<html>` has begun, so `<html>` paints it once its children are built, from here.
+#[derive(Default)]
+pub(crate) struct Canvas {
+    pub from_body: bool,
+    pub fill: Option<crate::style::Fill>,
 }
 
 impl ResolvedStyles {
@@ -191,6 +201,14 @@ impl ResolvedStyles {
 
     pub(crate) fn borders_of(&self, id: u64) -> Option<[crate::css::border::SideBorder; 4]> {
         self.borders.get(&id).copied()
+    }
+
+    pub(crate) fn canvas_mut(&mut self) -> &mut Canvas {
+        &mut self.canvas
+    }
+
+    pub(crate) fn canvas(&self) -> &Canvas {
+        &self.canvas
     }
 
     fn get(&self, id: u64) -> Option<Resolved> {

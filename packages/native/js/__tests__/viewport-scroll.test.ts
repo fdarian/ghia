@@ -138,6 +138,37 @@ describe.skipIf(!hasNativeTestRenderer)("the document scrolls through <html>", (
     renderer.dispose()
   })
 
+  it("starts to scroll when content that fitted grows past the window, after frames that had nothing to do", () => {
+    const renderer = mount({}, {}, [...box(10, 100, "#cc3333"), ...box(11, 100, "#33cc33")])
+    for (let frame = 0; frame < 4; frame++) renderer.flush()
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 80)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    apply(renderer, [["setStyle", 10, { height: 1200, flexShrink: 0, backgroundColor: "#cc3333" }]])
+    expect(metrics(renderer)).toEqual({ scrollTop: 0, scrollHeight: 1300, clientHeight: 400 })
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBeGreaterThan(0)
+    expect(top(renderer, 11)).toBeLessThan(1200)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("starts to scroll when the window shrinks under content that fitted", () => {
+    const renderer = mount({}, {}, [...box(10, 300, "#cc3333")])
+    for (let frame = 0; frame < 4; frame++) renderer.flush()
+    expect(metrics(renderer).scrollHeight).toBe(400)
+    renderer.setWindowSize(400, 200)
+    renderer.flush()
+    renderer.flush()
+    expect(metrics(renderer)).toEqual({ scrollTop: 0, scrollHeight: 300, clientHeight: 200 })
+    renderer.nativeSimulateScrollWheel(200, 100, 0, 60)
+    renderer.flush()
+    expect(offset(renderer)).toBeGreaterThan(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
   it("scrolls on the wheel over the window", () => {
     const renderer = mount({}, {}, tall())
     renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
@@ -299,6 +330,28 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     expect(colourAt(renderer, ...at)).toBe(green)
     noMismatches(renderer)
     renderer.dispose()
+  })
+
+  it("follows a transition of the body's background, as a transition of the root's own would run", () => {
+    const transition = "background-color 400ms linear"
+    const fade = (target: number) => {
+      const renderer = mount(target === BODY ? {} : { backgroundColor: "#ff0000", transition }, target === BODY ? { backgroundColor: "#ff0000", transition } : {}, [])
+      apply(renderer, [["setStyle", target, { backgroundColor: "#0000ff", transition }]])
+      renderer.clockFastForward(200)
+      renderer.flush()
+      const middle = colourAt(renderer, ...at)
+      renderer.clockFastForward(400)
+      renderer.flush()
+      return { renderer, middle, end: colourAt(renderer, ...at) }
+    }
+    const body = fade(BODY)
+    const root = fade(HTML)
+    expect(body.middle).toBe(root.middle)
+    expect(body.middle).not.toBe(body.end)
+    expect(body.middle).not.toBe(colourAt(mount({}, { backgroundColor: "#ff0000" }, []), ...at))
+    expect(body.end).toBe(root.end)
+    noMismatches(body.renderer)
+    for (const { renderer } of [body, root]) renderer.dispose()
   })
 
   it("follows the hover of the body", () => {

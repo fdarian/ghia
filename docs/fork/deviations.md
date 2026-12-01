@@ -228,7 +228,7 @@ An HTML tag ([docs/reference.md](../reference.md#html-tags)) is the user agent s
 
 ## Scroll
 
-- **The canvas takes the body's background as the root builds, not as the body does.** A CSS transition or animation of the body's `background-color` is not carried to the canvas, which takes the new colour at once while the body paints nothing; the `@container` blocks and the focus variants (`focusWithin`, `hasFocus`) of the body are left out of the fill; and a `currentColor` or `em` in it resolves in the root's context. See [the viewport scroller](scroll.md#the-viewport-scroller).
+- **The canvas leaves out the body's focus variants.** The fill the root paints is the one the body is built with (`var()`, pointer states, `@container` blocks, transitions and animations included), but a `focusWithin` or `hasFocus` background of the body is laid over the body by its builder and does not reach the canvas, and a `currentColor` or `em` in it resolves in the context of the element the body is inside. See [the viewport scroller](scroll.md#the-viewport-scroller).
 - **A virtual list truncates a large single-frame scroll delta.** A delta above the 512 px overdraw is cut to it in a single frame. Unmounted placeholder rows count as 1 px without `estimatedItemHeight`.
 - **A virtual list's classic scrollbar overlays its rows.** With macOS "Show scroll bars: Always" the bar does not take layout space, as a div's does.
 - **The border ring of a rounded `<virtual-list>` is hit differently from Chrome's within about 0.5 px of the outer arc.** The rows, clipped and hit through the rounded padding box, match; the list's own box does not.

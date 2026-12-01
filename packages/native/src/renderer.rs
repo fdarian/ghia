@@ -13451,6 +13451,7 @@ pub(crate) fn build_host_container(
         build_content(element, planned.as_ref().map_or(&[], |planned| &planned.children), ctx, window, cx)
     };
     ctx.inside_marker = outer_inside_marker;
+    el = crate::viewport::paint_canvas(el, ctx.tree, element);
     if collapsed_table {
         let key = crate::layout::table_grid::BoxKey::Element(element.id);
         settle_collapsed_borders(ctx, key, used_from, window);
