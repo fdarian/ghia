@@ -142,6 +142,12 @@ pub(crate) fn replace(window: WindowId, old: &crate::tape::Roots, new: &[crate::
     });
 }
 
+/// [`replace`] for a root that is where it was and has another path in the document: the text writes of the lists `old` are written
+/// again under it.
+pub(crate) fn renumber(window: WindowId, old: &crate::tape::Roots, new: &[crate::tape::Live]) {
+    with_frame(window, |frame| frame.registry.replace(old, new, Kind::Text, reg_entry));
+}
+
 /// How many writes and replays each registry of `window` holds, in the order text, start regions, painted text, paragraphs.
 #[cfg(feature = "test-support")]
 pub(crate) fn registry_slots(window: WindowId) -> [usize; 4] {
@@ -151,7 +157,7 @@ pub(crate) fn registry_slots(window: WindowId) -> [usize; 4] {
 
 /// A frame brought rows in, and what they wrote is at the end of the registries: it goes where the rows of
 /// each of `rows` (in the order of the list) are.
-pub(crate) fn order_by_rows(window: WindowId, rows: &[crate::tape::Roots]) {
+pub(crate) fn order_by_rows(window: WindowId, rows: &crate::tape::RowIndex) {
     with_frame(window, |frame| {
         frame.registry.order_by_rows(rows, Kind::Text, reg_entry);
         frame.start_regions.order_by_rows(rows, Kind::StartRegion, start_region);
