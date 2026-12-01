@@ -28,7 +28,16 @@ const median = (values: number[]) => {
   return sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
 }
 
-const METRICS: { name: string; of: (record: RunRecord) => number; format: (value: number) => string }[] = [
+const MIB = 1024 * 1024
+// Records from before live-phase.ts read the footprint have no such field: they count as absent, not as 0.
+const footprintOf = (record: RunRecord) => (typeof record.process.footprintBytes === "number" ? record.process.footprintBytes : undefined)
+const medianOf = (runs: RunRecord[], of: (record: RunRecord) => number | undefined) => {
+  const measured = runs.map(of).filter((value): value is number => value !== undefined)
+  return measured.length > 0 ? median(measured) : undefined
+}
+const ratioText = (a: number | undefined, b: number | undefined) => (a === undefined || b === undefined ? "-" : (a / b).toFixed(2))
+
+const METRICS: { name: string; of: (record: RunRecord) => number | undefined; format: (value: number) => string }[] = [
   { name: "process Minstr", of: (r) => r.process.instructions, format: (v) => (v / 1e6).toFixed(0) },
   { name: "process Mcycles", of: (r) => r.process.cycles, format: (v) => (v / 1e6).toFixed(0) },
   { name: "process IPC", of: (r) => r.process.instructions / r.process.cycles, format: (v) => v.toFixed(2) },
@@ -38,6 +47,7 @@ const METRICS: { name: string; of: (record: RunRecord) => number; format: (value
   { name: "helper-thread Mcycles", of: (r) => r.helperCycles, format: (v) => (v / 1e6).toFixed(0) },
   { name: "runnable ms", of: (r) => r.process.runnableNs / 1e6, format: (v) => v.toFixed(0) },
   { name: "context switches", of: (r) => r.process.contextSwitches, format: (v) => v.toFixed(0) },
+  { name: "footprint after phase MiB", of: footprintOf, format: (v) => (v / MIB).toFixed(0) },
 ]
 
 const arms = [...new Set(records.map((record) => record.arm))]
@@ -50,10 +60,17 @@ for (const column of columns) {
   console.log(`\n${column}   (median over pairs; n = ${arms.map((arm, index) => `${arm} ${perArm[index]!.length}`).join(", ")})`)
   console.log(`  ${"".padEnd(24)}${arms.map((arm) => pad(arm, 12)).join("")}${arms.length > 1 ? pad(`${arms[0]}/${arms[1]}`, 14) : ""}`)
   for (const metric of METRICS) {
-    const values = perArm.map((runs) => (runs.length > 0 ? median(runs.map(metric.of)) : Number.NaN))
-    const ratio = arms.length > 1 ? pad((values[0]! / values[1]!).toFixed(2), 14) : ""
-    console.log(`  ${metric.name.padEnd(24)}${values.map((value) => pad(Number.isNaN(value) ? "-" : metric.format(value), 12)).join("")}${ratio}`)
+    const values = perArm.map((runs) => medianOf(runs, metric.of))
+    const ratio = arms.length > 1 ? pad(ratioText(values[0], values[1]), 14) : ""
+    console.log(`  ${metric.name.padEnd(24)}${values.map((value) => pad(value === undefined ? "-" : metric.format(value), 12)).join("")}${ratio}`)
   }
+}
+
+console.log("\nfootprint after the last phase (MiB), navigate@steady (median over pairs):")
+for (const arm of arms) {
+  const runs = records.filter((record) => record.arm === arm && record.phase === "navigate" && record.label === "steady")
+  const value = medianOf(runs, footprintOf)
+  console.log(`  ${arm.padEnd(10)} ${value === undefined ? pad("-", 6) : pad((value / MIB).toFixed(0), 6)}   n = ${runs.length}`)
 }
 
 console.log("\n1-min load average at each phase's start-to-end (per run, type@first):")

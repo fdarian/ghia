@@ -62,7 +62,8 @@ const nowNs = () => ticksToNs(libSystem.symbols.mach_absolute_time())
 // <sys/resource.h> struct rusage_info_v6 (RUSAGE_INFO_V6 = 6, 464 bytes); offsets checked with offsetof against the SDK header.
 const RUSAGE_INFO_V6 = 6
 const RUSAGE_SIZE = 464
-// kind: "ticks" are mach absolute time (converted to ns), "count" are plain counters.
+// kind: "ticks" are mach absolute time (converted to ns), "count" are plain counters, "level" is a byte count read as it is
+// (not differenced over the window). footprintBytes is ri_phys_footprint, maxFootprintBytes its lifetime maximum.
 const RUSAGE_FIELDS = {
   userNs: { offset: 16, kind: "ticks" },
   systemNs: { offset: 24, kind: "ticks" },
@@ -84,10 +85,14 @@ const RUSAGE_FIELDS = {
   superCycles: { offset: 328, kind: "count" },
   energyNj: { offset: 336, kind: "count" },
   superEnergyNj: { offset: 344, kind: "count" },
+  footprintBytes: { offset: 72, kind: "level" },
+  maxFootprintBytes: { offset: 240, kind: "level" },
 } as const
 type ProcessField = keyof typeof RUSAGE_FIELDS | "contextSwitches"
 type ProcessTotals = Record<ProcessField, number>
-const PROCESS_FIELDS = [...(Object.keys(RUSAGE_FIELDS) as (keyof typeof RUSAGE_FIELDS)[]), "contextSwitches" as const]
+const RUSAGE_KEYS = Object.keys(RUSAGE_FIELDS) as (keyof typeof RUSAGE_FIELDS)[]
+const PROCESS_FIELDS = [...RUSAGE_KEYS.filter((field) => RUSAGE_FIELDS[field].kind !== "level"), "contextSwitches" as const]
+const LEVEL_FIELDS = RUSAGE_KEYS.filter((field) => RUSAGE_FIELDS[field].kind === "level")
 
 const rusageBuffer = new ArrayBuffer(RUSAGE_SIZE)
 const rusageView = new DataView(rusageBuffer)
@@ -237,6 +242,7 @@ const addTiers = (a: Tier[], b: Tier[]): Tier[] => {
 
 const ipc = (tier: Tier) => (tier.cycles > 0 ? (tier.instructions / tier.cycles).toFixed(2) : "  - ")
 const m = (value: number) => (value / 1e6).toFixed(1)
+const mib = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1)
 const cell = (tier: Tier) =>
   `${m(tier.instructions).padStart(8)} ${m(tier.cycles).padStart(8)} ${ipc(tier).padStart(5)} ${m(tier.cpuNs).padStart(7)} ${m(tier.energyNj).padStart(7)}`
 const TIER_HEADER = `${"Minstr".padStart(8)} ${"Mcycles".padStart(8)} ${"IPC".padStart(5)} ${"cpu ms".padStart(7)} ${"mJ".padStart(7)}`
@@ -304,6 +310,8 @@ async function runPhase(spec: string) {
 
   const totals: ProcessTotals = {} as ProcessTotals
   for (const field of PROCESS_FIELDS) totals[field] = last.process[field] - first.process[field]
+  // Levels are not differenced: they are read at the snapshot nearest the after-instant, as the counters end there.
+  for (const field of LEVEL_FIELDS) totals[field] = last.process[field]
 
   const mainId = [...last.threads.keys()].reduce((lowest, id) => (BigInt(id) < BigInt(lowest) ? id : lowest))
   const deltas = threadDeltas(snapshots, firstIndex, lastIndex, mainId)
@@ -343,6 +351,7 @@ async function runPhase(spec: string) {
   console.log("  process (proc_pid_rusage v6, same instants):")
   console.log(`    instructions ${m(totals.instructions)}M  cycles ${m(totals.cycles)}M  IPC ${pipc};  Super: ${m(totals.superInstructions)}M instr ${m(totals.superCycles)}M cycles IPC ${superIpc}, ${((totals.superCycles / totals.cycles) * 100).toFixed(1)}% of cycles`)
   console.log(`    cpu ${m(totals.userNs + totals.systemNs)} ms (user ${m(totals.userNs)} system ${m(totals.systemNs)})  runnable ${m(totals.runnableNs)} ms  energy ${m(totals.energyNj)} mJ (Super ${m(totals.superEnergyNj)})`)
+  console.log(`    footprint ${mib(totals.footprintBytes)} MiB (max ${mib(totals.maxFootprintBytes)})`)
   console.log(`    qos cpu ms: interactive ${m(totals.qosUserInteractiveNs)} initiated ${m(totals.qosUserInitiatedNs)} default ${m(totals.qosDefaultNs)} utility ${m(totals.qosUtilityNs)} background ${m(totals.qosBackgroundNs)} maintenance ${m(totals.qosMaintenanceNs)} legacy ${m(totals.qosLegacyNs)}`)
   console.log(`    context switches ${totals.contextSwitches}  interrupt wakeups ${totals.interruptWakeups}  pkg idle wakeups ${totals.pkgIdleWakeups}`)
   console.log(`  main thread: ${m(mainAll.cycles)}M cycles, IPC ${ipc(mainAll)}, Super share of its cycles ${(mainSuperShare * 100).toFixed(1)}%;  JSC/Bun helper threads: ${m(helperCycles)}M cycles`)
