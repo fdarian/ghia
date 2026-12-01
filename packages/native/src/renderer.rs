@@ -14135,7 +14135,7 @@ fn paragraph_content(
         .inline_line
         .take()
         .or_else(|| (paragraph.atomics().next().is_some() || paragraph.has_placeholder() || paragraph.has_generated()).then(|| paragraph.key()));
-    let (aligned_boxes, atomics) = build_atomics(paragraph, &styles, &motion, line.as_ref(), ctx, window, cx);
+    let (aligned_boxes, atomics, atomics_subtree) = build_atomics(paragraph, &styles, &motion, line.as_ref(), ctx, window, cx);
     let verifying = ctx.retain.verifying();
     let (paragraph_element, subtree, boxes_digest) = {
         let ctx = &*ctx;
@@ -14181,19 +14181,22 @@ fn paragraph_content(
             Vec::new()
         };
         let inline_focus = focusable_inline_boxes(paragraph, ctx);
-        // Plain text draws inside the boxes of its lines. What a box around part of it paints, an
-        // inline element in the line and its tab stop, is not bounded by them.
-        let plain = atomics.is_empty()
-            && inline_decorations.is_empty()
+        // Text draws inside the boxes of its lines, and so does an atomic inline: they are the
+        // boxes of the line. What a box around part of the text paints, an inline element in
+        // the line, is not bounded by them, and neither is where the cursors and regions put
+        // their hitboxes. A focusable inline box is an anchor of no size and paints nothing of its own:
+        // its ring is one of the decorations.
+        let plain = inline_decorations.is_empty()
             && inline_cursors.is_empty()
             && inline_regions.is_empty()
-            && inline_focus.is_empty()
             && !insets.takes_space_along_the_line();
         let subtree = if plain {
-            crate::layout::cull::Subtree::of_text(
+            let mut subtree = crate::layout::cull::Subtree::of_text(
                 ctx.inherited.lengths.font_size as f32,
                 ctx.inherited.underline_reach.max(crate::text::paragraph::line_reach(&styles.runs)),
-            )
+            );
+            subtree.merge(atomics_subtree);
+            subtree
         } else {
             crate::layout::cull::Subtree::blocked()
         };
@@ -14266,7 +14269,7 @@ fn build_atomics(
     ctx: &mut BuildCtx,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<GpuixView>,
-) -> (Vec<crate::text::paragraph::BoxStyle>, Vec<gpui::AtomicInline>) {
+) -> (Vec<crate::text::paragraph::BoxStyle>, Vec<gpui::AtomicInline>, crate::layout::cull::Subtree) {
     use crate::css::vertical_align::ResolvedVerticalAlign;
 
     let tree = ctx.tree;
@@ -14367,6 +14370,7 @@ fn build_atomics(
     let listed = crate::text::paragraph::listed_boxes(paragraph, &styles.boxes, &shifted);
 
     let mut atomics = Vec::with_capacity(around.len());
+    let mut atomics_subtree = crate::layout::cull::Subtree::empty();
     let containing_height = Rc::new(Cell::new(gpui::Pixels::ZERO));
     for (id, piece, around) in around {
         let atomic_element = tree.elements.get(&id);
@@ -14390,7 +14394,9 @@ fn build_atomics(
         let hosts = ctx.doc_path().host(paragraph.index, piece.range.start);
         let outer_hosts = std::mem::replace(&mut ctx.doc_hosts, hosts);
         ctx.inline_line = line.cloned();
+        let enclosing = std::mem::replace(&mut ctx.subtree, crate::layout::cull::Subtree::empty());
         let (built, collected) = crate::text::atomic::collecting(|| build_element(id, ctx, window, cx));
+        let atomic_subtree = std::mem::replace(&mut ctx.subtree, enclosing);
         ctx.inline_line = None;
         ctx.doc_hosts = outer_hosts;
         ctx.inherited = outer.0;
@@ -14404,6 +14410,7 @@ fn build_atomics(
         inline.margin = extracted.margin;
         inline.width = extracted.width;
         inline.offset = extracted.offset;
+        atomics_subtree.merge(crate::layout::cull::Subtree::of_atomic(atomic_subtree, &inline.offset, &inline.margin));
         if crate::text::atomic::is_of_containing_height(inline.offset.y) {
             inline.containing_height = containing_height.clone();
             if !ctx.containing_heights.iter().any(|cell| Rc::ptr_eq(cell, &containing_height)) {
@@ -14420,7 +14427,7 @@ fn build_atomics(
         inline.baseline = crate::text::atomic::baseline(tree, kind, &collected, probe.as_ref());
         atomics.push(inline);
     }
-    (listed, atomics)
+    (listed, atomics, atomics_subtree)
 }
 
 /// The inline elements of a paragraph that report their own box.
