@@ -1,6 +1,39 @@
+import { sameMutationValue } from "./mutations.js"
 import type { MutationValue } from "./mutations.js"
 
 const NO_STYLE = "{}"
+const NO_STYLE_SNAPSHOT = Object.freeze({})
+const NOT_SNAPSHOTTABLE = Symbol("not snapshottable")
+
+/**
+ * A copy of a tree of plain objects, arrays and primitives that later changes to the original do
+ * not reach. `NOT_SNAPSHOTTABLE` for anything JSON treats by a rule of its own (a function, a
+ * class instance, a bigint), whose comparison is left to the JSON.
+ */
+function snapshotOf(value: unknown): unknown {
+  if (typeof value === "function" || typeof value === "bigint" || typeof value === "symbol") return NOT_SNAPSHOTTABLE
+  if (typeof value !== "object" || value === null) return value
+  if (Array.isArray(value)) {
+    const copy: unknown[] = new Array(value.length)
+    for (let index = 0; index < value.length; index++) {
+      const item = snapshotOf(value[index])
+      if (item === NOT_SNAPSHOTTABLE) return NOT_SNAPSHOTTABLE
+      copy[index] = item
+    }
+    return copy
+  }
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return NOT_SNAPSHOTTABLE
+  const copy: Record<string, unknown> = {}
+  for (const key in value) {
+    const item: unknown = Reflect.get(value, key)
+    if (item === undefined) continue
+    const copied = snapshotOf(item)
+    if (copied === NOT_SNAPSHOTTABLE) return NOT_SNAPSHOTTABLE
+    copy[key] = copied
+  }
+  return copy
+}
 
 /**
  * What a host last wrote for one element, so that writing it again queues nothing: the DOM
@@ -17,12 +50,15 @@ const NO_STYLE = "{}"
  */
 export class SentWrites {
   private style = NO_STYLE
+  /** A copy of the style whose JSON is `style`, so that an equal style is known without stringifying it; undefined when the style cannot be copied. */
+  private styleSnapshot: unknown = NO_STYLE_SNAPSHOT
   private props: Map<string, string> | undefined
   private attributes: Map<string, string> | undefined
 
   /** Call when the native element is created: it holds no style and no prop. */
   reset(): void {
     this.style = NO_STYLE
+    this.styleSnapshot = NO_STYLE_SNAPSHOT
     this.props = undefined
     this.attributes = undefined
   }
@@ -34,7 +70,11 @@ export class SentWrites {
 
   /** Whether `style` is not the style written last; remembers it when it is not. */
   writesStyle(style: object): boolean {
+    // Equal as a tree is equal as JSON, so the common re-set of an unchanged style costs no stringify.
+    if (this.styleSnapshot !== undefined && sameMutationValue(this.styleSnapshot, style)) return false
     const json = JSON.stringify(style)
+    const snapshot = snapshotOf(style)
+    this.styleSnapshot = snapshot === NOT_SNAPSHOTTABLE ? undefined : snapshot
     if (json === this.style) return false
     this.style = json
     return true
