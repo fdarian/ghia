@@ -782,15 +782,17 @@ builds the root that holds it: `Retain::preview` looks for the innermost unit or
 for what a hover started. A frame built whole that finds such a run does not give up the root: a patch root may hold running
 transitions that only paint (`Node::runs_a_paint_transition`, `Below::busy`; not a run of an opacity or a transform) and is still
 recorded as one while they run (`recording_as`), where any other motion in a root is a reason to build it again and record nothing.
-Not in a scroller (`Node::holds_only_a_run_a_patch_follows`): a scroll moves what a scroller holds without a build, so a patch root in a
-row of a list or a scroll container is not recorded while a run is in it. A patch does not leave a run where a frame built whole would
-not record one: a patch root inside a scroller (`ScratchUnit::in_scroller`, the row of a `<virtual-list>` or of a scroll container) whose
+Not in a `div` scroller (`Node::holds_only_a_run_a_patch_follows`): a scroll moves what a scroller holds without a build, so a patch root in
+a child of a scroll container is not recorded while a run is in it. A patch does not leave a run where a frame built whole would
+not record one: a patch root inside a `div` scroller (`ScratchUnit::in_div_scroller`) whose
 build finds a transition running is declined (`RunningInScroller`, in `unpatchable`) and the frame is built whole, for a hover and a
 commit alike. The verifier has no recorded root to compare such a patch with, and a tick of the run would paint what a scroll moved from
 where the build left it. The decline is for patch roots only: a patch root in a scroller never holds a run a frame found, so a transition it finds was started by the
 patch, where a unit in a scroller holds the run that a frame found in it and its ticks are patches of it, as before. A patch root outside a scroller is not moved by one, so a patch of it
 needs no such rule. Where a root outside a scroller holds its run, a whole frame inside the run still records the root, so the
-run's ticks have a unit.
+run's ticks have a unit. The row of a `<virtual-list>` is the exception to the exception: a frame that moves the rows builds the ones that
+hold a run again where it puts them, so its patch root is recorded while the run goes on and a hover on it is a patch
+([A row of a list that runs a colour transition](#a-row-of-a-list-that-runs-a-colour-transition)).
 
 - **`hasHover`.** An ancestor whose `:has(:hover)` state changed is named when its `hasHover` refinement paints only.
 - **A group is `Whole`.** An element that declares a group (`group`) restyles its followers, which may be anywhere below it, and
@@ -1257,7 +1259,7 @@ that holds is counted in `held`, so what else would stop the frame is known too:
 | `Focus` | the frame shown, or a layout there, builds a row outside the viewport for the focus it holds |
 | `A11y` | the frame shown has no accessibility tree to edit, or a screen reader came or went since it: the platform is told of a tree that is built or of none by a frame built whole ([the tree](#the-accessibility-tree)). A tree that is built is no reason; and a `div` scroller's frame is still held by it (it has no row runs to say which nodes its offset moves) |
 | `ScrollAnimation` | a smooth scroll, or a scrollbar that thickens or fades and is not a list's (a list's fades by thumb repaints, which the owner does not say), has frames of its own (the owner says it) |
-| `Clock` | something that follows the clock has a frame to draw: a tick was requested for this draw (`Window::request_tick`: a transition, a keyframe animation, a motion value, the blink of a caret, a hover paint), or the owner says its last frame asked for another (`ClockAsked`, published by the frame that ran: a transition, animation or motion running, a motion value that wants frames). A translate builds nothing, and `draw` takes the tick (`patch.tick`) before it classifies, so a translate that took it would leave nothing to ask for the next frame and what runs would stand still until a frame built whole. The tick is kept as a flag of the draw (`ScrollPatchWindow::ticked`) and refused, not left set, so the tick is drawn by the frame that is built whole |
+| `Clock` | something that follows the clock has a frame to draw: a tick was requested for this draw (`Window::request_tick`: a transition, a keyframe animation, a motion value, the blink of a caret, a hover paint), or the owner says its last frame asked for another (`ClockAsked`, published by the frame that ran: a transition, animation or motion running, a motion value that wants frames), unless all of it is a colour transition that runs in rows of a list that the translate builds again ([below](#a-row-of-a-list-that-runs-a-colour-transition)). A translate builds nothing, and `draw` takes the tick (`patch.tick`) before it classifies, so a translate that took it would leave nothing to ask for the next frame and what runs would stand still until a frame built whole. The tick is kept as a flag of the draw (`ScrollPatchWindow::ticked`) and refused, not left set, so the tick is drawn by the frame that is built whole |
 | `Thumb` | the thumb of a bar cannot be put where the scroll puts it ([The thumb](#the-thumb)): the bar of a list would be painted at another alpha, size or track than the frame shown painted it, would appear where the frame shown painted none, or is painted in a way that cannot be moved in place; or a bar of a scroll container is due a frame (`scrollbar::container_bar_stale`, said by the owner's gate). `held` also counts `Thumb.size`, `Thumb.alpha`, `Thumb.appear` and `Thumb.track` |
 | `NotRelocatable` | a row of the frame shown has no run (it is not a relocatable root, or holds several: the runs are not the rows), a run has no recording, or its recording cannot be put elsewhere (built late, a hole, a position kept past the frame). `held` also counts `NotRelocatable.noRun`, `.noRecording` and `.unmovable` |
 
@@ -1666,6 +1668,48 @@ the verifier; a root that is no run of the scroller is `Edited`), `scroll_patch/
 (`moved_sibling`), react `scroll-patch-div-membership.test.tsx` (absolute and transform rows, the pictures, boxes and `getBoundingClientRect` of the rows, hit points, clicks and the text selected across rows that came in, the hover over rows that came
 in and over one that left, rows in the flow, a row with no height, with focus, a spacer that grows and a commit that also restyles stay whole, plain and under the verifier).
 
+### A row of a list that runs a colour transition
+
+A row of a `<virtual-list>` that holds a colour transition (a `:hover` that paints under Tailwind's `transition-colors`) is a patch root that the
+frame built whole records while the run goes on, and the hover that starts the run is a patch frame, as are the ticks of the run. A wheel
+step while it goes on is a translate that builds the row again at its new place, at the instant of the draw, where it used to be a frame
+built whole (the clock gate held every translate while anything ran, and a patch root in a scroller could not be recorded or patched while a
+run was in it). Three parts:
+
+- **The row is built again by the translate, not moved.** The recording of a running row is of the paint of the instant it was recorded at, which a move would show at the new
+  place. `Retain::running_rows` names the rows that hold what runs when all of it is a transition that only paints (the bits of
+  `Retain::dynamic` are `Transition` and `Spliced` and nothing else, outside the dormant set) and every element it runs on is in a row that is a patch root (`plan.patch_root_ids`);
+  `Window::set_scroll_patch_running` hands them to gpui, which puts the rows of the list that scrolled among them in `Prediction::rebuilds`, the rows it already builds
+  again for a `Region` or `Clip` miss (`build_rows_in`), so a running row is built again even where its recording could be placed. A list with no builder, or a frame that moves the content of a `div`, is held by any of them (`Clock`):
+  the roots of a `div` are not built again by a translate, and a `div` scroller keeps the `RunningInScroller` decline.
+- **The clock gate does not hold it.** `ClockAsked` says whether the last frame asked for another for a transition (`transitions`) and for anything else (`other`: a keyframe animation,
+  motion, a motion value that wants frames, a scroll animation). `ScrollGate::answer` is `Clock` when `other`, or when a transition runs and `running_rows` is `None` or empty: a transition in a root that
+  is not a row (the box beside the list), a run of anything that is more than a colour, or patching off (the rows then ask for whole frames, which a translate could not repeat). The rows a patch does not build
+  ask for the next tick themselves: a row built (`build_virtual_child`) notes what it asked for (`Retain::add_clock_asked`, the rows are built after the page's own build said what it asked for) and asks
+  for a tick after the draw (`Window::defer`), not in it: a frame callback or a redraw request made while a row is built is an effect that a recording of the row, and the build of a row by a
+  translate (`ScrollApplyDecline::Effects`), cannot repeat. A patch and the translate of the same draw are as before (`translate_follows`): the tick patches what runs, the translate builds the rows that run again.
+- **A running patch root in a list is recorded and patched.** `holds_only_a_run_a_patch_follows` is false only in a `div` scroller (`Scroller::div`), and the `RunningInScroller` decline is for patch roots in one.
+
+Found on the way, and pinned by the tests below:
+
+- **A row built again twice between two frames was replayed.** The page's record of a row that a translate builds again is dropped (`Tapes::row_built`, `Retain::forget_left_rows`), so the row has none, and the epoch that keys
+  the build of an element with no record was the serial of the frame, which no frame moves between two translates: the second build had the key of the first and gpui replayed its recording (the box of the
+  row was left out of the registry, `getBoundingClientRect` found none). The key of a row built in a session of its own now carries how many such builds were made (`Retain::row_builds`).
+- **The events of a patch are in document order.** A row that a translate built again is added to the plan after the rows that were not, and `preview` ordered the units by the plan: the `transitionrun` of the row that was left came after the one of the row that was entered. `Retain::preview` sorts
+  the roots it builds by their place in the tree (`document_path`), and `UnitList::push` of a root the plan has replaces it where it is.
+
+**Measured** (`examples/profile-list-hover.tsx`, `bun profile-list-hover.tsx` with `NODE_ENV=production`: 1000 rows of 40 px with `transition: color, background-color ... 200ms`, a viewport of 400 px, a release addon, five runs of each phase, instructions of the input and the frame of a 16 ms tick, `ri_instructions`):
+
+| | before | after |
+|---|---|---|
+| the hover that enters a row | built whole, mean 1.78M | patched, mean 0.72M |
+| a tick of the run | built whole, mean 1.65M | patched, mean 0.60M |
+| a wheel step in the run (13 of them) | built whole, mean 1.73M | translated with the row built again, mean 1.42M (a translate with nothing running: 0.42M) |
+| the pointer crossing a row between wheel steps (24 crossings, 48 steps) | whole 107 frames of 86 steps a rep, mean 1.83M | patched 105, translated 46, whole 4, mean 1.46M |
+| the `hover-transition` scenario of the perf gate (20 crossings of rows of a list) | 20 frames built whole | 20 patched frames, 55 units |
+
+What is left of a wheel step in the run is the tick patch that precedes the translate in the draw and the build of the row it then makes again: skipping the patch of the rows the translate builds is not done.
+
 ### Rows that come in and leave (slice G3)
 
 A scroll that changes which rows show is a translate as well, when every row that comes in has a measured size (zed `window/scroll_patch.rs`, `elements/list/scroll_patch.rs`, `window/patch_splice.rs`; counters `membershipFrames`, `rowsBuilt`, `rowsRemoved`). gpui moves the rows that stay as before, takes the rows that leave out of the frame (their ranges in every vector), and builds the rows that come in through the builder the list was given, which is `GpuixView::build_virtual_child`: each is laid out as a root of its own, prepainted and painted in a scratch frame at the place the new position gives it, and spliced in at the head or the tail of the rows. A row whose height differs from the one the list measured is `Height` (the rows after it would be somewhere else, as only a layout puts them), and a row that defers a draw or asks for a frame declines as `Effects`; a row that comes in under a still pointer is not a reason, as the hover is not recomputed while the scroll goes on. What holds the frame whole is counted by cause under `Membership` in `held`: `Membership.unmeasured` (a row that shows has no size), `.unmeasuredOverdraw` (one in the overdraw has none: a layout would measure it), `.settles` (the list moves its own position or does not fill), `.disjoint` (none of the rows of the frame shown shows), `.noBuilder`. A row that stays can be moved by no more than the overscan its recording was made with (`Region`, half of the list's height); in slices G3b and G3c a scroll by more than that was a whole frame, and since [G3d](#overdraw-measured-and-rows-built-again-slice-g3d) a row that cannot be moved is built where it is, so only a scroll that leaves none of the rows of the frame shown (`Membership.disjoint`) is whole for it.
@@ -2045,6 +2089,11 @@ come at the frames a per-frame tick gives them, and `getAnimations()` reads the 
   spring and paused-then-played tween equal the frame built whole up to the tick the value stops being a source; a write to a
   scroller's colour or to a width is drawn whole. The tests that screenshot between ticks look at every third tick, since the tick
   after a screenshot is whole.
+- `scroll-patch-hover-transition.test.tsx` (react, plain and under `GPUIX_RETAIN_VERIFY=1`): rows of a `<virtual-list>` with Tailwind's `transition-colors` (v3 and v4 shapes). The hover on a row is a
+  patched frame, each tick of its run is one, and each of four wheel steps in the run is a translate (`reasons.Clock` 0, no whole frame, no apply decline, the row built again each time). One script (hover, ticks, wheel steps, the pointer across rows
+  between steps, a run that ends in the scroll) shows the same picture at every step with patching off and with the translate off, and the `transitionrun`/`transitionend` of each row at each step are the same; every wheel step of it but the two after a crossing
+  is a translate. A row built again twice and with ticks between has its box each time. A transition beside the list still holds the translate. `retain.rs`: `running_rows`, and the key of a row built again between two frames. gpui
+  `window/scroll_patch_tests.rs`: a row the owner names is built again where it is put and the others are moved, in each of several steps, and none when the owner names none.
 - `layout-idle-patches.test.tsx` (react) and the solid file of the same name: a looping opacity animation beside a box with no `layout`,
   `layout`, `layout="position"` or `layout="size"` (200 bars of 80 by 4 pixels, the page where nothing can be skipped) has 150 of 150
   ticks patched and none whole while the box rests, 30 of 30 whole while a 1 s glide runs (the box a half of the way at 30 ticks, and
