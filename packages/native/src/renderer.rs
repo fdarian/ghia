@@ -8437,9 +8437,9 @@ impl GpuixView {
         emit_layout_events(&callback, &tree, self.layout_flips.take_events());
         let transitions_running = self.css_transitions.take_active();
         let other_running = self.css_animations.take_active() || motion_active || motion_values_active;
-        // The overdraw rows that are measured are laid out and not drawn, and their frame callbacks are dropped: what they run is asked
+        // Rows built to be measured (the overdraw of a scroll, the rows a layout measures and drops) are not drawn, and their frame callbacks are dropped: what they run is asked
         // for by the frame that builds them to draw.
-        if (transitions_running || other_running) && !window.is_measuring_overdraw() {
+        if (transitions_running || other_running) && !window.is_measuring_rows() {
             self.retain.add_clock_asked(crate::retain::Asked { transitions: transitions_running, other: other_running });
             self.request_next_frame_after_draw(window, cx, crate::scroll::animating_in(window_id));
         }

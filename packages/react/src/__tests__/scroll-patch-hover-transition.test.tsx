@@ -353,10 +353,15 @@ const OVERDRAW = 80
 /** The first row of the list that animates: row 7 is the one the wheel step below brings into the overdraw and no further. */
 const ANIMATED_FROM = 7
 
-/** A list whose rows from `ANIMATED_FROM` on run a keyframe animation forever. */
+let poke!: () => void
+
+/** A list whose rows from `ANIMATED_FROM` on run a keyframe animation forever, and a box beside it that a commit can change. */
 function Animated() {
+  const [poked, setPoked] = React.useState(0)
+  poke = () => flushSync(() => setPoked((count) => count + 1))
   return (
     <div style={{ display: "flex", flexDirection: "column", width: 400, height: 200 }}>
+      <div style={{ position: "absolute", left: 220, top: 40, width: 10, height: 10, backgroundColor: poked % 2 ? "#ff0000" : "#223344" }} />
       <virtual-list testId="list" itemCount={COUNT} estimatedItemHeight={ROW} overdraw={OVERDRAW} style={{ width: 200, height: VIEWPORT, scrollbarWidth: "none" }}>
         {Array.from({ length: COUNT }, (_, index) => (
           <div
@@ -401,6 +406,39 @@ describeNative("a row of the overdraw that a scroll only measures", { timeout: T
       const after = frames(renderer, () => tick(renderer, 2))
       expect(after.translated).toBe(1)
       expect(after.clock).toBe(0)
+      expect(renderer.getRetainedCounters().mismatches).toBe(0)
+    } finally {
+      root.unmount()
+    }
+  })
+
+  // A frame built whole lays the list out and measures what has no size in the overdraw (`layout_items`) the same way: built, kept
+  // by nobody, never drawn. The animation of such a row is not asked for by the frame either.
+  unverified("does not hold the translate after a frame built whole that measured it", () => {
+    const root = createTestRoot({ width: 400, height: 200 })
+    const renderer = root.renderer
+    renderer.clockPause()
+    root.render(<Animated />)
+    for (let frame = 0; frame < 3; frame++) {
+      renderer.flush()
+      renderer.dispatchNativeEvents()
+    }
+    renderer.setA11yActive(false)
+    renderer.setInlineDraws(false)
+    renderer.drawFrame()
+    renderer.drawFrame()
+    try {
+      tick(renderer, 4)
+      tick(renderer, -4)
+      tick(renderer, 1)
+      // A commit in the draw of the step makes it a frame built whole (`Edited`).
+      poke()
+      const whole = frames(renderer, () => tick(renderer, ROW))
+      expect(whole.translated, "the step is not a translate").toBe(0)
+      expect(whole.painted, "it is a frame built whole").toBeGreaterThanOrEqual(1)
+      const after = frames(renderer, () => tick(renderer, 2))
+      expect(after.translated, "the next step").toBe(1)
+      expect(after.clock, "nothing that runs is drawn").toBe(0)
       expect(renderer.getRetainedCounters().mismatches).toBe(0)
     } finally {
       root.unmount()

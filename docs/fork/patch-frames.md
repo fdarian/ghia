@@ -1689,10 +1689,11 @@ run was in it). Three parts:
   for the next frame after the draw (`Retain::request_next_frame_after_draw`, which is `request_next_frame` deferred with `Window::defer`: a tick when patching, `Window::request_animation_frame_of` the view
   otherwise, and the animation of a scroll still takes the whole frame), not in it: a frame callback or a redraw request made while a row is built is an effect that a recording of the row, and the build of a row by a
   translate (`ScrollApplyDecline::Effects`), cannot repeat. A patch and the translate of the same draw are as before (`translate_follows`): the tick patches what runs, the translate builds the rows that run again.
-  **A row that is only measured asks for nothing.** The overdraw of the list that scrolled is measured before the frame is classified (`measure_scrolled_overdraw`): the rows are built, not drawn, and their frame callbacks dropped
-  with the measurement's other callbacks (`forget_frame_callbacks`). `Window::is_measuring_overdraw` says so, and `build_virtual_child` then notes nothing in the clock state and defers no request, so
-  the animation of a row that is only measured holds neither the translate that measures it (`Clock`) nor the frames after it. Pinned by `scroll-patch-hover-transition.test.tsx` (a row from index 7 that
-  animates forever, a wheel step that brings it into the overdraw, two translates and no `Clock`).
+  **A row that is only measured asks for nothing.** A row that is built to be measured and not drawn has its frame callbacks dropped, so what it asked for was never drawn: the overdraw of the list that scrolled, measured before the frame is
+  classified (`measure_scrolled_overdraw`, `forget_frame_callbacks`), and the rows a list's own layout measures and drops (`layout_items` in a frame built whole: a row without a size at or past the end of the viewport,
+  and the rows `measure_unshown` sizes above and around what shows). `Window::is_measuring_rows` says so (set by `Window::while_measuring_rows` around those builds only; a row that is laid out to be painted is not covered), and
+  `build_virtual_child` then notes nothing in the clock state and defers no request, so the animation of a row that is only measured holds neither the translate that follows nor the frames after it. Pinned by
+  `scroll-patch-hover-transition.test.tsx` (a row from index 7 that animates forever, a wheel step that brings it into the overdraw as a translate or in a frame built whole, and the next step a translate with no `Clock`).
 - **A running patch root in a list is recorded and patched.** `holds_only_a_run_a_patch_follows` is false only in a `div` scroller (`Scroller::div`), and the `RunningInScroller` decline is for patch roots in one.
 
 Found on the way, and pinned by the tests below:
@@ -1704,6 +1705,9 @@ Found on the way, and pinned by the tests below:
   the rows come first, each group in the order of the document. A row that a translate built again is added to the plan after the rows that were not (`forget_left_rows` takes it out of the plan first, and the build puts it at the end), and `preview` ordered the units by the plan: the
   `transitionrun` of the row that was left came after the one of the row that was entered. `Retain::preview` sorts the roots it builds by `emission_order`: the ones outside the rows of a list, then the ones inside a row, each by their place in the
   tree. Pinned by `hover-transition-patch.test.tsx` (a list before a column in the document, one commit that starts a transition in a row of each: the column's `transitionrun` is first, patching on or off).
+  **A known difference.** Rows are sorted in the order of the document, which is the order the DOM fires events in. A frame built whole emits the events of the rows in the order its list builds them, which is the order of the document except in two cases: a list scrolled
+  to its end that does not fill its viewport builds upward from the first row it built (`layout_items` walks `cursor.prev()`), and a focused row that is off screen is built after the visible ones. In those two cases the `transitionrun` and `transitionend` of
+  two rows of the same list that start in one frame come in a different order from a patch than from a frame built whole. Not changed: the order of the document is the one a page sees on the web.
 
 **Measured** (`examples/profile-list-hover.tsx`, `bun profile-list-hover.tsx` with `NODE_ENV=production`: 1000 rows of 40 px with `transition: color, background-color ... 200ms`, a viewport of 400 px, a release addon, five runs of each phase, instructions of the input and the frame of a 16 ms tick, `ri_instructions`):
 
