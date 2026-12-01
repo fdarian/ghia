@@ -270,6 +270,11 @@ pub(crate) fn clipping_ancestors(tree: &RetainedTree, id: u64, first: Option<u64
         let Some(element) = tree.elements.get(&ancestor) else {
             break;
         };
+        // The root's overflow is the viewport's, which is the implicit root of an observer, with its margin: it clips nothing
+        // of the page it holds, as the box of the window would cut the margin off.
+        if crate::viewport::role_of(tree, element) == Some(crate::viewport::Role::Root) {
+            continue;
+        }
         let axes = tree.overflow_of(element);
         let (mut clip_x, mut clip_y) = (axes.x.clips(), axes.y.clips());
         if element.element_type == "virtual-list" {

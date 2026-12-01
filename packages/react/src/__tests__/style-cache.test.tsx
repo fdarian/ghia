@@ -13,7 +13,7 @@ import path from "node:path"
 import React from "react"
 import { afterAll, describe, expect, it } from "vitest"
 import { createTestRoot, hasNativeTestRenderer } from "../testing"
-import { SHOTS_DIR } from "./test-utils.js"
+import { clipDocument, SHOTS_DIR } from "./test-utils.js"
 
 const describeNative = hasNativeTestRenderer ? describe : describe.skip
 
@@ -364,6 +364,8 @@ describeNative("the style cache", { timeout: 120_000 }, () => {
   }
 
   it("applies the style of a virtual-list row root from the cache, and clones no style to say the row does not lift", () => {
+    // The root, the scroller of the document, clones one style at its first frame (it has no box yet, so it is built whole): not a row's.
+    const unclip = clipDocument()
     const root = createTestRoot({ width: 320, height: 260 })
     const renderer = root.renderer
     renderer.setStyleCache("on")
@@ -389,6 +391,7 @@ describeNative("the style cache", { timeout: 120_000 }, () => {
       expect(counters.styleAppliesComputed, "the row root and its text, once each").toBeLessThanOrEqual(4)
     } finally {
       root.unmount()
+      unclip()
     }
   })
 })
