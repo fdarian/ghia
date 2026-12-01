@@ -680,3 +680,53 @@ describe.skipIf(!hasNativeTestRenderer)("a layout commit on a small page is held
     }
   })
 })
+
+/**
+ * The layers of the canvas are html's own operation, which a translate of what the roots recorded would leave where it was. The root
+ * is never translated: it forms the root stacking context, so gpui holds its children as `NotRelocatable.layered`, and every wheel
+ * step over the document is a frame built whole. This pins that with the picture: drawn as a display link draws, read from the frame
+ * shown (`captureShownFrame`), as `captureScreenshot` builds the frame whole and would show it right either way. A change that
+ * lets the root translate has to keep the canvas from going stale (decline while it has layers).
+ */
+describe.skipIf(!hasNativeTestRenderer)("a wheel step over a document with a canvas of layers", () => {
+  const transparentRows = (): Op[] =>
+    [10, 11, 12].flatMap((id): Op[] => [
+      ...box(id, 400, "transparent"),
+      ["createElement", id + 100, "div"],
+      ["appendChild", id, id + 100],
+      ["setStyle", id + 100, { height: 20, width: 50, backgroundColor: "#ffffff" }],
+    ])
+
+  function live(body: Style) {
+    const renderer = mount({}, body, transparentRows(), false)
+    renderer.setInlineDraws(false)
+    renderer.setA11yActive(false)
+    renderer.nativeSimulateMouseMove(200, 200)
+    renderer.drawFrame()
+    renderer.drawFrame()
+    return renderer
+  }
+
+  const wheel = (renderer: TestRenderer) => {
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 100)
+    renderer.drawFrame()
+    renderer.drawFrame()
+  }
+
+  it("shows the gradient where the document is scrolled to, drawn as the frames of a display link are", () => {
+    const renderer = live({ backgroundImage: "linear-gradient(#ff0000, #0000ff)" })
+    const start = colourAt(renderer, 200, 20, true)
+    wheel(renderer)
+    wheel(renderer)
+    expect(offset(renderer)).toBeGreaterThan(0)
+    const shown = [20, 120, 220, 320].map((y) => colourAt(renderer, 200, y, true))
+    const whole = [20, 120, 220, 320].map((y) => colourAt(renderer, 200, y))
+    for (const [at, colour] of shown.entries()) expect(near(colour, whole[at], 2)).toBe(true)
+    // The gradient moved: the top of the window is not what it was at the start.
+    expect(near(shown[0], start, 8)).toBe(false)
+    const counters = renderer.getPatchCounters().scrollPatch
+    expect(counters.patched).toBe(0)
+    expect(counters.held["NotRelocatable.layered"]).toBeGreaterThan(0)
+    renderer.dispose()
+  })
+})
