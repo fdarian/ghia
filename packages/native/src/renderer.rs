@@ -8602,7 +8602,7 @@ pub(crate) struct BuildCtx<'a> {
     /// Persistent `highlight` caches, keyed by the declaring element.
     highlights: &'a mut HashMap<u64, HighlightCacheEntry>,
     paint_reports: &'a SharedPaintReports,
-    containers: &'a crate::layout::container::ContainerStore,
+    pub(crate) containers: &'a crate::layout::container::ContainerStore,
     /// `onHighlight` payloads queued during the build.
     ///
     /// Never emitted inline: a handler that calls `setState` repaints, which
@@ -11455,7 +11455,7 @@ fn build_element_in(
             forced: false,
         });
         if unit.is_none() {
-            let own = known.style.as_deref().map_or(crate::scroll::Axes { x: crate::scroll::Overflow::Visible, y: crate::scroll::Overflow::Visible }, crate::scroll::Axes::of);
+            let own = known.style.as_deref().map_or(crate::viewport::VISIBLE, crate::scroll::Axes::of);
             let axes = crate::viewport::declared_axes(ctx.tree, known, own);
             let scrolls = axes.x.scrolls_for_user() || axes.y.scrolls_for_user();
             // The root that scrolls the document is no root of any kind: an anchor of it would lay out and repaint the whole page
@@ -12346,28 +12346,6 @@ fn contents_frame(
     }
 }
 
-/// The scope of the query container `element` is for what is built below it, if its `style` declares one. `inherited` is
-/// the context of its parent.
-pub(crate) fn query_container(
-    ctx: &BuildCtx,
-    inherited: &Inherited,
-    element: &crate::retained_tree::RetainedElement,
-    style: Option<&StyleDesc>,
-) -> Option<Arc<crate::layout::container::ContainerScope>> {
-    let (declaration, sized) = (
-        style.and_then(crate::layout::container::declared)?,
-        crate::layout::container::can_be_sized(element)?,
-    );
-    let parent_lengths = inherited.lengths;
-    let custom = inherited.custom.clone();
-    let above = inherited.containers.clone();
-    Some(Arc::new(if sized {
-        crate::layout::container::ContainerScope::new(element.id, declaration, ctx.containers.get(element.id), parent_lengths, custom, above)
-    } else {
-        crate::layout::container::ContainerScope::without_size(element.id, declaration, parent_lengths, custom, above)
-    }))
-}
-
 fn build_element_unpumped(
     id: u64,
     ctx: &mut BuildCtx,
@@ -12683,7 +12661,7 @@ fn build_element_unpumped(
 
     // An element with a `containerType` or a `containerName` is a query container for what is built
     // below it. Its children see it, its own style does not (`Inherited::enter_children`).
-    if let Some(scope) = query_container(ctx, &ctx.inherited, element, style) {
+    if let Some(scope) = crate::layout::container::query_container(ctx.containers, &ctx.inherited, element, style) {
         ctx.inherited.self_container = Some(scope);
     }
 

@@ -596,7 +596,7 @@ impl View<'_> {
     }
 }
 
-fn overflow_name(overflow: crate::scroll::Overflow) -> &'static str {
+pub(crate) fn overflow_name(overflow: crate::scroll::Overflow) -> &'static str {
     use crate::scroll::Overflow;
     match overflow {
         Overflow::Visible => "visible",

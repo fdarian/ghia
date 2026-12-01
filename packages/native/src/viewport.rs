@@ -39,7 +39,7 @@ pub(crate) enum Role {
     Body,
 }
 
-const VISIBLE: Axes = Axes { x: Overflow::Visible, y: Overflow::Visible };
+pub(crate) const VISIBLE: Axes = Axes { x: Overflow::Visible, y: Overflow::Visible };
 
 /// What the root decides in its build and the body, built inside it, builds from; and the styles the two are painted
 /// with, which are the declared ones with a rewrite that does not change from build to build.
@@ -137,16 +137,10 @@ fn is_transparent(fill: &Fill) -> bool {
 }
 
 fn set_overflow(style: &mut StyleDesc, axes: Axes) {
-    let name = |overflow: Overflow| match overflow {
-        Overflow::Visible => None,
-        Overflow::Clip => Some("clip"),
-        Overflow::Hidden => Some("hidden"),
-        Overflow::Scroll => Some("scroll"),
-        Overflow::Auto => Some("auto"),
-    };
+    let name = |overflow: Overflow| (overflow != Overflow::Visible).then(|| crate::css::computed_style::overflow_name(overflow).to_owned());
     style.overflow = None;
-    style.overflow_x = name(axes.x).map(str::to_owned);
-    style.overflow_y = name(axes.y).map(str::to_owned);
+    style.overflow_x = name(axes.x);
+    style.overflow_y = name(axes.y);
 }
 
 fn clear_background(style: &mut StyleDesc) {
@@ -215,7 +209,7 @@ fn body_overflow(ctx: &mut BuildCtx, root: &RetainedElement, root_style: Option<
     }
     // The root is the one query container a body can be in, and the build has not made it one for its children yet.
     let mut inside = ctx.inherited.clone();
-    inside.self_container = crate::renderer::query_container(ctx, &ctx.inherited, root, root_style);
+    inside.self_container = crate::layout::container::query_container(ctx.containers, &ctx.inherited, root, root_style);
     let below_root = inside.descend_with_custom(root_style, root.has_inert_prop(), root_custom.clone());
     let outside = std::mem::replace(&mut ctx.inherited, below_root);
     let folded = crate::layout::container::fold(declared, &ctx.inherited.chain());

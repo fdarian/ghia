@@ -212,6 +212,25 @@ pub(crate) fn can_be_sized(element: &RetainedElement) -> Option<bool> {
     }
 }
 
+/// The scope of the query container `element` is for what is built below it, if its `style` declares one. `inherited` is
+/// the context of its parent.
+pub(crate) fn query_container(
+    containers: &ContainerStore,
+    inherited: &crate::renderer::Inherited,
+    element: &RetainedElement,
+    style: Option<&StyleDesc>,
+) -> Option<Arc<ContainerScope>> {
+    let (declaration, sized) = (style.and_then(declared)?, can_be_sized(element)?);
+    let parent_lengths = inherited.lengths;
+    let custom = inherited.custom.clone();
+    let above = inherited.containers.clone();
+    Some(Arc::new(if sized {
+        ContainerScope::new(element.id, declaration, containers.get(element.id), parent_lengths, custom, above)
+    } else {
+        ContainerScope::without_size(element.id, declaration, parent_lengths, custom, above)
+    }))
+}
+
 // ── Rules ─────────────────────────────────────────────────────────────────
 
 /// The `@container` blocks of a style, in written order: a later block wins over an
