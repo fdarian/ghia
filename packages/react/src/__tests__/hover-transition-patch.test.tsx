@@ -335,7 +335,7 @@ describeNative("a hover whose element transitions colours", { timeout: TIMEOUT }
 })
 
 /** What the pages below do with a colour transition that runs in a root a frame built whole records, or does not. */
-type Layout = "column" | "unit" | "list" | "unit-scroller" | "box" | "anchor" | "asleep"
+type Layout = "column" | "unit" | "list" | "scroller" | "unit-scroller" | "box" | "anchor" | "asleep"
 
 let tintRows!: (tinted: boolean) => void
 let editPage!: (edit: number) => void
@@ -365,7 +365,7 @@ function Layouts(props: { layout: Layout }) {
       row
     )
   })
-  if (props.layout === "unit-scroller") {
+  if (props.layout === "unit-scroller" || props.layout === "scroller") {
     return (
       <>
         <div testId="scroller" style={{ width: 200, height: ROW * 3, flexDirection: "column", overflow: "scroll", scrollbarWidth: "none" }}>
@@ -453,7 +453,7 @@ const commit = (renderer) => {
 }
 
 describeNative("a colour transition that runs in a root that a patch builds", { timeout: TIMEOUT }, () => {
-  for (const layout of ["column", "unit"] as const) {
+  for (const layout of ["column", "unit", "list"] as const) {
     for (const [start, started] of [
       [hover, "hover"],
       [commit, "commit"],
@@ -548,10 +548,11 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
     )
   })
 
-  // A run in a root inside a scroller is not recorded by a frame built whole (`Node::holds_only_a_run_a_patch_follows`), so a patch
-  // that would start one is declined (`RunningInScroller`) and the frame is built whole.
-  it("builds the hover that starts a colour transition in the rows of a scroller whole, and shows what patching off shows", async () => {
-    const shown = await played("list", (renderer, snap) => {
+  // A run in a root inside a `div` scroller is not recorded by a frame built whole (`Node::holds_only_a_run_a_patch_follows`), so a patch
+  // that would start one is declined (`RunningInScroller`) and the frame is built whole. The rows of a `<virtual-list>` are the exception:
+  // a frame that moves the rows builds the ones that run again, and records them while they do.
+  it("builds the hover that starts a colour transition in the rows of a div scroller whole, and shows what patching off shows", async () => {
+    const shown = await played("scroller", (renderer, snap) => {
       hover(renderer)
       snap("hovered")
       elapse(renderer, FRAME * 4)
@@ -560,12 +561,15 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       snap("end")
     })
     sameAsOff(shown)
-    expect(shown.on.unpatchable.RunningInScroller, "the hover").toBeGreaterThanOrEqual(1)
+    // The rows of a scroll container are no root a hover is mapped to until a frame has recorded one (`Hover`), and a patch that would
+    // start a run in one is declined (`RunningInScroller`): either way the frame is built whole.
+    const whole = (shown.on.unpatchable.RunningInScroller ?? 0) + (shown.on.unpatchable.Hover ?? 0)
+    expect(whole, "the hover").toBeGreaterThanOrEqual(1)
     expect(shown.off.unpatchable.RunningInScroller).toBeUndefined()
   })
 
-  it("builds the commit that starts a colour transition in the rows of a scroller whole, and shows what patching off shows", async () => {
-    const shown = await played("list", (renderer, snap) => {
+  it("builds the commit that starts a colour transition in the rows of a div scroller whole, and shows what patching off shows", async () => {
+    const shown = await played("scroller", (renderer, snap) => {
       commit(renderer)
       snap("committed")
       elapse(renderer, FRAME * 4)
@@ -574,7 +578,23 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       snap("end")
     })
     sameAsOff(shown)
-    expect(shown.on.unpatchable.RunningInScroller, "the commit").toBeGreaterThanOrEqual(1)
+    const whole = (shown.on.unpatchable.RunningInScroller ?? 0) + (shown.on.unpatchable.Commit ?? 0)
+    expect(whole, "the commit").toBeGreaterThanOrEqual(1)
+  })
+
+  it("patches the hover and the commit that start a colour transition in the rows of a list, and shows what patching off shows", async () => {
+    for (const start of [hover, commit]) {
+      const shown = await played("list", (renderer, snap) => {
+        start(renderer)
+        snap("started")
+        elapse(renderer, FRAME * 4)
+        snap("after-4")
+        elapse(renderer, FRAME * 14)
+        snap("end")
+      })
+      sameAsOff(shown)
+      expect(shown.on.unpatchable.RunningInScroller).toBeUndefined()
+    }
   })
 
   it("shows what patching off shows for a run in the rows of a scroller, with a frame built whole in the middle of it", async () => {
