@@ -103,11 +103,14 @@ async function open(scene: Scene, patch: boolean) {
   renderer.flush()
   renderer.setA11yActive(false)
   renderer.setPatchEnabled(patch)
-  // Frames that record the page, so the cards are known to the frames that follow.
-  move(renderer, ...ON_CARD)
-  elapse(renderer, FRAME * 4)
-  move(renderer, ...OFF)
-  elapse(renderer, FRAME * 4)
+  // Frames that record the page, so the cards are known to the frames that follow: the first hover of a root that no frame has hovered
+  // is built whole.
+  for (let index = 0; index < COUNT; index++) {
+    move(renderer, 20, CARD * index + 20)
+    elapse(renderer, FRAME * 4)
+    move(renderer, ...OFF)
+    elapse(renderer, FRAME * 4)
+  }
   renderer.dispatchNativeEvents()
   return root
 }
