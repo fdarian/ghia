@@ -343,7 +343,7 @@ let editPage!: (edit: number) => void
 /**
  * `column`: the rows of `Page`. `unit`: each row is the child of an element with a bound motion value, which is a unit of its own
  * (`Dynamic::MotionValues`, here on a colour, which only paints), so the hover is in a unit and not in a patch root. `list`: the rows are those of a `<virtual-list>`, a scroller.
- * `unit-scroller`: the rows of `unit` in a scroll container. `box`: the rows are in a box of a definite size with a caption above them whose text `editPage`
+ * `scroller`: the rows in a `div` scroll container, absolute. `unit-scroller`: the rows of `unit` in a scroll container. `box`: the rows are in a box of a definite size with a caption above them whose text `editPage`
  * changes, so the edit is a relayout of a box root. `anchor`: the same in a scroll container, whose caption is no box root, so the scroll container is
  * the anchor of the edit. `asleep`: the `box` clipped to a window of three rows, and `tintRows(true)` recolours the last row, which is out of sight.
  * `tintRows(true)` is a commit that changes the colour of row 1 (`Dirty::PaintPatchable`), and `editPage` one that edits the page, which
@@ -368,7 +368,7 @@ function Layouts(props: { layout: Layout }) {
   if (props.layout === "unit-scroller" || props.layout === "scroller") {
     return (
       <>
-        <div testId="scroller" style={{ width: 200, height: ROW * 3, flexDirection: "column", overflow: "scroll", scrollbarWidth: "none" }}>
+        <div testId="scroller" style={{ ...(props.layout === "scroller" ? { position: "absolute", left: 0, top: 0 } : {}), width: 200, height: ROW * 3, flexDirection: "column", overflow: "scroll", scrollbarWidth: "none" }}>
           {rows}
         </div>
         <div testId="edit" style={{ height: 0 }}>
@@ -417,6 +417,37 @@ function Layouts(props: { layout: Layout }) {
   )
 }
 
+let tintBoth!: (tinted: boolean) => void
+
+/**
+ * A list whose row 1, and a row of the column after it in the document, both transition their colour when `tintBoth(true)` recolours
+ * them. The list is absolute: a scroller in the flow of the page leaves the roots beside it unrecorded.
+ */
+function ListThenColumn(props: { seen: string[] }) {
+  const [tinted, setTinted] = React.useState(false)
+  tintBoth = setTinted
+  return (
+    <>
+      <virtual-list
+        testId="list"
+        itemCount={COUNT}
+        estimatedItemHeight={ROW}
+        overdraw={0}
+        style={{ position: "absolute", left: 210, top: 0, width: 80, height: ROW * 3, scrollbarWidth: "none" }}
+      >
+        {Array.from({ length: COUNT }, (_, index) => (
+          <Row key={index} index={index} variant="background" seen={props.seen} tint={tinted && index === 1} />
+        ))}
+      </virtual-list>
+      <div testId="column" style={{ width: 200, height: ROW * 3, flexDirection: "column", overflow: "hidden" }}>
+        {[10, 11, 12].map((index) => (
+          <Row key={index} index={index} variant="background" seen={props.seen} tint={tinted && index === 11} />
+        ))}
+      </div>
+    </>
+  )
+}
+
 type Snap = (name: string) => void
 
 /** `play` on a page with patching on and with it off: the pictures it took. */
@@ -427,9 +458,11 @@ async function played(layout: Layout, play: (renderer, snap: Snap) => void) {
     const renderer = root.renderer
     try {
       const pictures: string[] = []
+      const before = counters(renderer).patchedFrames
       play(renderer, (name) => pictures.push(picture(renderer, `${layout}-${patch}-${name}`)))
       results.push({
         pictures,
+        patched: counters(renderer).patchedFrames - before,
         mismatches: renderer.getRetainedCounters().mismatches,
         unpatchable: JSON.parse(renderer.getPatchCounters().unpatchable) as Record<string, number>,
       })
@@ -549,7 +582,8 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
   })
 
   // A run in a root inside a `div` scroller is not recorded by a frame built whole (`Node::holds_only_a_run_a_patch_follows`), so a patch
-  // that would start one is declined (`RunningInScroller`) and the frame is built whole. The rows of a `<virtual-list>` are the exception:
+  // that would start one is declined (`RunningInScroller`) and the frame is built whole. The scroller is absolute: a scroller in the flow of
+  // the page leaves the rows unrecorded as roots, so the hover would be `Hover` and the commit `Commit` and the decline never reached. The rows of a `<virtual-list>` are the exception:
   // a frame that moves the rows builds the ones that run again, and records them while they do.
   it("builds the hover that starts a colour transition in the rows of a div scroller whole, and shows what patching off shows", async () => {
     const shown = await played("scroller", (renderer, snap) => {
@@ -561,10 +595,7 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       snap("end")
     })
     sameAsOff(shown)
-    // The rows of a scroll container are no root a hover is mapped to until a frame has recorded one (`Hover`), and a patch that would
-    // start a run in one is declined (`RunningInScroller`): either way the frame is built whole.
-    const whole = (shown.on.unpatchable.RunningInScroller ?? 0) + (shown.on.unpatchable.Hover ?? 0)
-    expect(whole, "the hover").toBeGreaterThanOrEqual(1)
+    expect(shown.on.unpatchable.RunningInScroller, "the hover").toBeGreaterThanOrEqual(1)
     expect(shown.off.unpatchable.RunningInScroller).toBeUndefined()
   })
 
@@ -578,8 +609,7 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       snap("end")
     })
     sameAsOff(shown)
-    const whole = (shown.on.unpatchable.RunningInScroller ?? 0) + (shown.on.unpatchable.Commit ?? 0)
-    expect(whole, "the commit").toBeGreaterThanOrEqual(1)
+    expect(shown.on.unpatchable.RunningInScroller, "the commit").toBeGreaterThanOrEqual(1)
   })
 
   it("patches the hover and the commit that start a colour transition in the rows of a list, and shows what patching off shows", async () => {
@@ -594,7 +624,37 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       })
       sameAsOff(shown)
       expect(shown.on.unpatchable.RunningInScroller).toBeUndefined()
+      // The hover or the commit and the ticks of the run are patched frames (4 + 14 ticks, and the one that starts it).
+      if (!verifying) expect(shown.on.patched, "patched frames").toBeGreaterThanOrEqual(10)
+      expect(shown.off.patched).toBe(0)
     }
+  })
+
+  // A frame built whole emits the events of what runs in the roots of the page in `render`, and those of each row in `build_virtual_child` as
+  // the list lays out, so the transitions of the column that comes after the list start before those of its row; a patch emits them in that order.
+  it("emits the transitionrun of the roots outside a list before those of its rows, as a frame built whole does", async () => {
+    const runs = []
+    for (const patch of [true, false]) {
+      const seen: string[] = []
+      const root = await openPage(<ListThenColumn seen={seen} />, patch, seen)
+      const renderer = root.renderer
+      try {
+        const before = counters(renderer).patchedFrames
+        flushSync(() => tintBoth(true))
+        renderer.drawFrame()
+        elapse(renderer, FRAME * 4)
+        renderer.dispatchNativeEvents()
+        runs.push({ seen: seen.filter((event) => event.startsWith("run")), patched: counters(renderer).patchedFrames - before })
+        expect(renderer.getRetainedCounters().mismatches).toBe(0)
+      } finally {
+        root.unmount()
+      }
+    }
+    const [on, off] = runs
+    expect(off.seen, "the row of the column, then the row of the list").toEqual(["run 11 background-color", "run 1 background-color"])
+    expect(on.seen).toEqual(off.seen)
+    expect(off.patched).toBe(0)
+    if (!verifying) expect(on.patched, "the commit is a patched frame").toBeGreaterThanOrEqual(1)
   })
 
   it("shows what patching off shows for a run in the rows of a scroller, with a frame built whole in the middle of it", async () => {

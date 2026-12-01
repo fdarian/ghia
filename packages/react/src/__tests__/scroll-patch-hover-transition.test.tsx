@@ -10,7 +10,7 @@
 import fs from "fs"
 import React from "react"
 import { describe, expect, it } from "vitest"
-import { flushSync } from "../index"
+import { defineKeyframes, flushSync } from "../index"
 import { createTestRoot, hasNativeTestRenderer } from "../testing"
 import { SHOTS_DIR } from "./test-utils.js"
 
@@ -185,7 +185,7 @@ function counters(renderer) {
     clock: patches.scrollPatch.reasons.Clock,
     mispredicted: patches.scrollPatch.mispredicted,
     applyDeclines: sum(JSON.stringify(patches.scrollPatch.applyDeclines)),
-    built: renderer.getBuildCounters().elementsBuilt,
+    rebuilt: patches.scrollPatch.rowsRebuilt,
   }
 }
 
@@ -270,7 +270,8 @@ describeNative("a row of a list with a colour transition under the hover", { tim
         expect(wheels.mispredicted).toBe(0)
         expect(wheels.refused).toBe(0)
         expect(wheels.patchedFrames, "the ticks of the run are patches too").toBeGreaterThanOrEqual(4)
-        expect(wheels.built, "the row that runs is built again in each").toBeGreaterThanOrEqual(4)
+        // A translate that moved the recording of the row that runs would count none: the rows that stay and fit are moved.
+        expect(wheels.rebuilt, "the row that runs is built again in each").toBeGreaterThanOrEqual(4)
         expect(renderer.getRetainedCounters().mismatches).toBe(0)
       } finally {
         unmount()
@@ -299,7 +300,7 @@ describeNative("a row of a list with a colour transition under the hover", { tim
       expect(on.events).toEqual(translateOff.events)
     })
 
-    unverified(`translates every wheel step of the whole script but the three with the pointer moved, with ${variant}`, () => {
+    unverified(`translates every wheel step of the whole script but the two with the pointer moved, with ${variant}`, () => {
       const on = script(variant, "on")
       // 4 + 3 + 16 wheel steps; the pointer moved in the draw of the first wheel step after each of two crossings (`Hover`).
       expect(on.counters.translated).toBeGreaterThanOrEqual(21)
@@ -342,6 +343,67 @@ describeNative("a row of a list with a colour transition under the hover", { tim
       expect(held.clock, "a transition outside the rows").toBeGreaterThanOrEqual(1)
     } finally {
       unmount()
+    }
+  })
+})
+
+defineKeyframes("overdraw-pulse", { from: { backgroundColor: "#223344" }, to: { backgroundColor: "#664422" } })
+
+const OVERDRAW = 80
+/** The first row of the list that animates: row 7 is the one the wheel step below brings into the overdraw and no further. */
+const ANIMATED_FROM = 7
+
+/** A list whose rows from `ANIMATED_FROM` on run a keyframe animation forever. */
+function Animated() {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", width: 400, height: 200 }}>
+      <virtual-list testId="list" itemCount={COUNT} estimatedItemHeight={ROW} overdraw={OVERDRAW} style={{ width: 200, height: VIEWPORT, scrollbarWidth: "none" }}>
+        {Array.from({ length: COUNT }, (_, index) => (
+          <div
+            key={index}
+            testId={`row-${index}`}
+            style={{ width: 150, height: ROW, flexShrink: 0, backgroundColor: "#223344", ...(index >= ANIMATED_FROM ? { animation: "overdraw-pulse 1s linear infinite" } : {}) }}
+          >
+            {`row-${index}`}
+          </div>
+        ))}
+      </virtual-list>
+    </div>
+  )
+}
+
+describeNative("a row of the overdraw that a scroll only measures", { timeout: TIMEOUT }, () => {
+  // The overdraw of a list is measured before a frame that moves the rows is classified (`measure_scrolled_overdraw`): the rows are built
+  // and not drawn, and their frame callbacks are dropped. What the animation of such a row asked for would hold the translate (`Clock`)
+  // for a frame that does not show it.
+  unverified("does not hold the translate that measures it, nor the one after it", () => {
+    const root = createTestRoot({ width: 400, height: 200 })
+    const renderer = root.renderer
+    renderer.clockPause()
+    root.render(<Animated />)
+    for (let frame = 0; frame < 3; frame++) {
+      renderer.flush()
+      renderer.dispatchNativeEvents()
+    }
+    renderer.setA11yActive(false)
+    renderer.setInlineDraws(false)
+    renderer.drawFrame()
+    renderer.drawFrame()
+    try {
+      // A wheel and its way back record the rows.
+      tick(renderer, 4)
+      tick(renderer, -4)
+      tick(renderer, 1)
+      const measuring = frames(renderer, () => tick(renderer, ROW))
+      expect(measuring.translated, "the step that brings the animated row into the overdraw").toBe(1)
+      expect(measuring.clock).toBe(0)
+      expect(measuring.painted, "no frame is built whole").toBe(0)
+      const after = frames(renderer, () => tick(renderer, 2))
+      expect(after.translated).toBe(1)
+      expect(after.clock).toBe(0)
+      expect(renderer.getRetainedCounters().mismatches).toBe(0)
+    } finally {
+      root.unmount()
     }
   })
 })

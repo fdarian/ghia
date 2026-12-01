@@ -8437,19 +8437,11 @@ impl GpuixView {
         emit_layout_events(&callback, &tree, self.layout_flips.take_events());
         let transitions_running = self.css_transitions.take_active();
         let other_running = self.css_animations.take_active() || motion_active || motion_values_active;
-        if transitions_running || other_running {
+        // The overdraw rows that are measured are laid out and not drawn, and their frame callbacks are dropped: what they run is asked
+        // for by the frame that builds them to draw.
+        if (transitions_running || other_running) && !window.is_measuring_overdraw() {
             self.retain.add_clock_asked(crate::retain::Asked { transitions: transitions_running, other: other_running });
-            // After the draw and not in it: a request made while the row is built is an effect that a recording of the row, and the
-            // build of a row in a frame that moves the rows, could not repeat (`gpui::NonReusable::FrameCallback`).
-            let ticks = self.patches_ticks();
-            let view = cx.entity_id();
-            window.defer(cx, move |window, _| {
-                if ticks {
-                    window.on_next_frame(|window, _| window.request_tick());
-                } else {
-                    window.on_next_frame(move |_, cx| cx.notify(view));
-                }
-            });
+            self.request_next_frame_after_draw(window, cx, crate::scroll::animating_in(window_id));
         }
         let Some(focus_handle) = row_focus_handle else {
             return child;

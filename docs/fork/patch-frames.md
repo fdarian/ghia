@@ -1680,14 +1680,19 @@ run was in it). Three parts:
   place. `Retain::running_rows` names the rows that hold what runs when all of it is a transition that only paints (the bits of
   `Retain::dynamic` are `Transition` and `Spliced` and nothing else, outside the dormant set) and every element it runs on is in a row that is a patch root (`plan.patch_root_ids`);
   `Window::set_scroll_patch_running` hands them to gpui, which puts the rows of the list that scrolled among them in `Prediction::rebuilds`, the rows it already builds
-  again for a `Region` or `Clip` miss (`build_rows_in`), so a running row is built again even where its recording could be placed. A list with no builder, or a frame that moves the content of a `div`, is held by any of them (`Clock`):
-  the roots of a `div` are not built again by a translate, and a `div` scroller keeps the `RunningInScroller` decline.
+  again for a `Region` or `Clip` miss (`build_rows_in`), so a running row is built again even where its recording could be placed. A list with no builder is held (`Clock`) only when a running row is among its own runs (`!builds && places.any(runs_here)`), and a frame that moves the content of a `div`
+  is held when any row runs (`runs_in_rows`): the roots of a `div` are not built again by a translate, and a `div` scroller keeps the `RunningInScroller` decline.
 - **The clock gate does not hold it.** `ClockAsked` says whether the last frame asked for another for a transition (`transitions`) and for anything else (`other`: a keyframe animation,
   motion, a motion value that wants frames, a scroll animation). `ScrollGate::answer` is `Clock` when `other`, or when a transition runs and `running_rows` is `None` or empty: a transition in a root that
   is not a row (the box beside the list), a run of anything that is more than a colour, or patching off (the rows then ask for whole frames, which a translate could not repeat). The rows a patch does not build
   ask for the next tick themselves: a row built (`build_virtual_child`) notes what it asked for (`Retain::add_clock_asked`, the rows are built after the page's own build said what it asked for) and asks
-  for a tick after the draw (`Window::defer`), not in it: a frame callback or a redraw request made while a row is built is an effect that a recording of the row, and the build of a row by a
+  for the next frame after the draw (`Retain::request_next_frame_after_draw`, which is `request_next_frame` deferred with `Window::defer`: a tick when patching, `Window::request_animation_frame_of` the view
+  otherwise, and the animation of a scroll still takes the whole frame), not in it: a frame callback or a redraw request made while a row is built is an effect that a recording of the row, and the build of a row by a
   translate (`ScrollApplyDecline::Effects`), cannot repeat. A patch and the translate of the same draw are as before (`translate_follows`): the tick patches what runs, the translate builds the rows that run again.
+  **A row that is only measured asks for nothing.** The overdraw of the list that scrolled is measured before the frame is classified (`measure_scrolled_overdraw`): the rows are built, not drawn, and their frame callbacks dropped
+  with the measurement's other callbacks (`forget_frame_callbacks`). `Window::is_measuring_overdraw` says so, and `build_virtual_child` then notes nothing in the clock state and defers no request, so
+  the animation of a row that is only measured holds neither the translate that measures it (`Clock`) nor the frames after it. Pinned by `scroll-patch-hover-transition.test.tsx` (a row from index 7 that
+  animates forever, a wheel step that brings it into the overdraw, two translates and no `Clock`).
 - **A running patch root in a list is recorded and patched.** `holds_only_a_run_a_patch_follows` is false only in a `div` scroller (`Scroller::div`), and the `RunningInScroller` decline is for patch roots in one.
 
 Found on the way, and pinned by the tests below:
@@ -1695,8 +1700,10 @@ Found on the way, and pinned by the tests below:
 - **A row built again twice between two frames was replayed.** The page's record of a row that a translate builds again is dropped (`Tapes::row_built`, `Retain::forget_left_rows`), so the row has none, and the epoch that keys
   the build of an element with no record was the serial of the frame, which no frame moves between two translates: the second build had the key of the first and gpui replayed its recording (the box of the
   row was left out of the registry, `getBoundingClientRect` found none). The key of a row built in a session of its own now carries how many such builds were made (`Retain::row_builds`).
-- **The events of a patch are in document order.** A row that a translate built again is added to the plan after the rows that were not, and `preview` ordered the units by the plan: the `transitionrun` of the row that was left came after the one of the row that was entered. `Retain::preview` sorts
-  the roots it builds by their place in the tree (`document_path`), and `UnitList::push` of a root the plan has replaces it where it is.
+- **The events of a patch are in the order a frame built whole emits them.** A frame built whole emits the events of what runs in the page's own roots in `render` and those of each row in `build_virtual_child` as the list lays out, so the roots outside
+  the rows come first, each group in the order of the document. A row that a translate built again is added to the plan after the rows that were not (`forget_left_rows` takes it out of the plan first, and the build puts it at the end), and `preview` ordered the units by the plan: the
+  `transitionrun` of the row that was left came after the one of the row that was entered. `Retain::preview` sorts the roots it builds by `emission_order`: the ones outside the rows of a list, then the ones inside a row, each by their place in the
+  tree. Pinned by `hover-transition-patch.test.tsx` (a list before a column in the document, one commit that starts a transition in a row of each: the column's `transitionrun` is first, patching on or off).
 
 **Measured** (`examples/profile-list-hover.tsx`, `bun profile-list-hover.tsx` with `NODE_ENV=production`: 1000 rows of 40 px with `transition: color, background-color ... 200ms`, a viewport of 400 px, a release addon, five runs of each phase, instructions of the input and the frame of a 16 ms tick, `ri_instructions`):
 

@@ -246,11 +246,32 @@ impl GpuixView {
     /// Asks for the next frame of an animation that runs. A tick is drawn by patching the frame
     /// before when it can be, and whole when it cannot (a scroll animation never is patched).
     pub(crate) fn request_next_frame(&self, window: &mut gpui::Window, scroll_animating: bool) {
-        if self.patches_ticks() && !scroll_animating {
-            window.on_next_frame(|window, _| window.request_tick());
+        if self.ticks_next_frame(scroll_animating) {
+            Self::ask_tick(window);
         } else {
             window.request_animation_frame();
         }
+    }
+
+    /// [`Self::request_next_frame`] after the draw that is under way, for a row built while the list lays out: a frame callback or a
+    /// redraw request made while a row is built is an effect that a recording of the row, and the build of a row by a frame that
+    /// moves the rows (`gpui::NonReusable::FrameCallback`), cannot repeat.
+    pub(crate) fn request_next_frame_after_draw(&self, window: &mut gpui::Window, cx: &mut gpui::App, scroll_animating: bool) {
+        if self.ticks_next_frame(scroll_animating) {
+            window.defer(cx, |window, _| Self::ask_tick(window));
+        } else {
+            // The view `Window::request_animation_frame` would ask for in the draw, which the deferred call has no rendered view to find.
+            let view = window.current_view();
+            window.defer(cx, move |window, _| window.request_animation_frame_of(view));
+        }
+    }
+
+    fn ticks_next_frame(&self, scroll_animating: bool) -> bool {
+        self.patches_ticks() && !scroll_animating
+    }
+
+    fn ask_tick(window: &mut gpui::Window) {
+        window.on_next_frame(|window, _| window.request_tick());
     }
 
     /// Steps what a frame steps before it builds, at `now`, and builds the units the tick changes.
