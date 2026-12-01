@@ -56,6 +56,15 @@ const PAINT_KEYS: [&str; 19] = [
     "borderLeftColor",
 ];
 
+/// The properties of a transition that say when and how it runs and never on what (`transition-property` and the shorthand
+/// do): a `var()` in one cannot lift or lay out anything, and Tailwind's `transition` holds two (`var(--tw-duration, ...)` and
+/// a timing function).
+const TIMING_KEYS: [&str; 4] = ["transitionDuration", "transitionTimingFunction", "transitionDelay", "transitionBehavior"];
+
+/// The keys whose `var()` declaration leaves what an element lifts as it is declared: [`PAINT_KEYS`] and [`TIMING_KEYS`].
+static NON_LIFTING_KEYS: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| PAINT_KEYS.iter().chain(TIMING_KEYS.iter()).copied().collect());
+
 /// Whether the `hover` refinement of `style` only changes how the element paints. The element
 /// has to be in `tree` for the custom properties of its `var()` colours to be read.
 pub(crate) fn hover_paints_only(tree: &RetainedTree, id: u64, style: &StyleDesc) -> bool {
@@ -136,7 +145,7 @@ pub(crate) fn can_run_a_lift(style: &StyleDesc) -> bool {
 
 /// Whether the style the build lays out for an element may be other than the one it declares by anything but a
 /// hover that paints only: an animation, Motion (`motion`, `motionValues`, `layout`), a `var()` in a property
-/// that is not in `PAINT_KEYS` (one in a state block too: `holds_var_declarations_beyond`, since what it resolves to is not
+/// that is not in `NON_LIFTING_KEYS` (one in a state block too: `holds_var_declarations_beyond`, since what it resolves to is not
 /// read before the build and could lift the element; a colour is checked against the custom properties when the hover
 /// happens, `vars_paint_only`), an `@container` block, a state variant other than `hover` and `hasHover`, or a `hover` or `hasHover` that is
 /// more than paint (`hover` is its `paint_hover_of`: an opacity that crosses 1, a transform, a size). It is taken from the
@@ -145,7 +154,8 @@ pub(crate) fn can_run_a_lift(style: &StyleDesc) -> bool {
 /// transform or a context that it does not declare, or take one away.
 ///
 /// A transition list is not here: a list that names an opacity or a transform lifts nothing until a run of one is current,
-/// which no declared style says (`can_run_a_lift`, and `Retain::can_be_patch_root` for the run that is).
+/// which no declared style says (`can_run_a_lift`, and `Retain::can_be_patch_root` for the run that is). Nor is a `var()` in the
+/// duration, the timing function, the delay or the behavior (`TIMING_KEYS`), which Tailwind's `transition` holds.
 fn restyles_beyond_hover(element: &RetainedElement, style: Option<&StyleDesc>, hover: Option<bool>) -> bool {
     let props = element.custom_props();
     if ["motion", "motionValues", "layout"].into_iter().any(|key| props.contains_key(key)) {
@@ -154,7 +164,7 @@ fn restyles_beyond_hover(element: &RetainedElement, style: Option<&StyleDesc>, h
     style.is_some_and(|style| {
         let declares_hover = style.hover.is_some() || style.has_hover.is_some();
         style.container_rules.is_some()
-            || style.holds_var_declarations_beyond(&PAINT_KEYS)
+            || style.holds_var_declarations_beyond(&NON_LIFTING_KEYS)
             || (declares_hover && hover == Some(false))
             || crate::motion::declares_animation(style)
             || crate::css::var_substitution::state_blocks(style)
@@ -809,6 +819,17 @@ mod tests {
         assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"all 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
         assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"opacity 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
         assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s, transform 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
+        // A `var()` in how a transition runs (Tailwind's duration and timing function) lifts nothing; one in what it runs on is a list not known.
+        let held = |json: &str| {
+            let (tree, id) = tree_of(crate::css::var_substitution::parse(json.as_bytes()).expect("a style"));
+            let element = &tree.elements[&id];
+            let hover = element.style.as_deref().map(paint_hover_of);
+            let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
+            may_lift_in_any_state(element, hover, &colors, &lengths)
+        };
+        assert!(!held(r##"{"transitionProperty":"opacity","transitionDuration":"var(--tw-duration, 150ms)","transitionTimingFunction":"var(--ease)"}"##));
+        assert!(held(r##"{"transitionProperty":"var(--p)","transitionDuration":"150ms"}"##));
+        assert!(held(r##"{"width":"var(--w)","transitionDuration":"var(--d)"}"##));
         // The lists of a state count, as they do for what a hover starts.
         assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee","transition":"all 1s"}}"##).1, true);
     }

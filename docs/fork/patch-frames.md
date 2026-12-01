@@ -741,7 +741,9 @@ change of an unset `color`, `css_transition.rs` `a_parents_new_colour_is_not_a_c
 `color` there, which is a colour), so no element below is asked.
 
 **A list lifts nothing; a run does.** A transition list that names an opacity, a transform or a filter (Tailwind's bare `transition`, `all`) does not make an
-element one that may lift: `restyles_beyond_hover` does not ask of the list, so a row whose hover paints is a patch root with such a child in it, as nearly
+element one that may lift: `restyles_beyond_hover` does not ask of the list (nor of a `var()` in the duration, the timing function, the delay or the behavior, which
+Tailwind's `transition` holds and which say how a run goes and not on what: `TIMING_KEYS`; one in `transition` or `transition-property` is a list not known and is still a
+reason), so a row whose hover paints is a patch root with such a child in it, as nearly
 every row of a Tailwind UI has (the `hover-row-transition-child` scenario of the perf gate). What lifts is a *run* of an opacity, a transform or a filter that
 is current, which a commit starts (a `hover` that is declared and changes an opacity or a transform is no paint hover and refuses the root as ever). The
 scan keeps whether a list in the subtree could run one (`PatchRootScan::can_run_a_lift`, `hover_paint::can_run_a_lift`, once per revision), and
@@ -755,6 +757,12 @@ next tick is built whole too, and the child is a unit from the tick after (`hove
 for each tick, 11 of the 12; the row's hover in the run is whole). When the run ends, the frame that ends it is built whole (the lift flips), and the next hover of the row
 is a patch again once the frame that records the root has been built. What a commit leaves declared (an opacity below 1, a transform) lifts for good, and the root is
 refused as it was. `motion::transitions_only_colours` is the question of the list alone, which only the scan's flag asks.
+
+What it costs a row that carries the list itself: a row with `transition-all` or Tailwind's `transition` lifted nothing that mattered, but it was refused for the
+elements above it, so each row was the root a hover patched. It is no longer refused, and the outermost root is the one above the rows when that holds at most 64
+elements, as for a row with no list at all: a hover patches the 12 rows and the section (25 elements) where it patched a row and its swatch (`hover-transition-default` and
+`hover-transition-all`: 144 elements built for the 20 crossings and 72 patched units, which were the crossings and the ticks of the runs on the rows, to 500 elements built
+and 20 units, one for a patch of the section that draws the ticks of every run in it, the numbers of `hover-idiom-baseline`).
 
 **Tailwind's `transition-colors`** (v4: `color, background-color, border-color, outline-color, text-decoration-color, fill, stroke,
 --tw-gradient-from, --tw-gradient-via, --tw-gradient-to`, with `transition-duration: var(--tw-duration, var(--default-transition-duration))`

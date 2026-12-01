@@ -48,8 +48,14 @@ const TAILWIND = [
   "filter",
   "backdrop-filter",
 ]
-  .map((property) => `${property} ${DURATION}ms linear`)
   .join(", ")
+
+/** As v4 writes it: the duration and the timing function are `var()` (set on the column below), which lift nothing. */
+const TRANSITION = {
+  transitionProperty: TAILWIND,
+  transitionTimingFunction: "var(--tw-ease, var(--default-transition-timing-function))",
+  transitionDuration: "var(--tw-duration, var(--default-transition-duration))",
+}
 
 type Run = "none" | "opacity" | "transform"
 
@@ -64,7 +70,7 @@ function childStyle(run: Run, index: number, started: Run) {
     width: 16,
     height: 16,
     backgroundColor: "#2563eb",
-    transition: TAILWIND,
+    ...TRANSITION,
     opacity: run === "opacity" && on ? 0.3 : 1,
     transform: run === "transform" && on ? "translateX(-30px) scale(1.5)" : "none",
   }
@@ -74,7 +80,17 @@ function Page(props: { run: Run }) {
   const [started, setStarted] = React.useState<Run>("none")
   start = (next) => flushSync(() => setStarted(next))
   return (
-    <div testId="column" style={{ width: 200, height: ROW * COUNT, flexDirection: "column", overflow: "hidden" }}>
+    <div
+      testId="column"
+      style={{
+        width: 200,
+        height: ROW * COUNT,
+        flexDirection: "column",
+        overflow: "hidden",
+        "--default-transition-duration": `${DURATION}ms`,
+        "--default-transition-timing-function": "linear",
+      }}
+    >
       {Array.from({ length: COUNT }, (_, index) => (
         <div
           key={index}
