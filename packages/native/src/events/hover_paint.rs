@@ -94,14 +94,16 @@ fn vars_paint_only(tree: &RetainedTree, id: u64, style: &StyleDesc, states: Poin
         return false;
     }
     // A `var()` in how a transition runs says nothing to the rules below, which read the same value in both states: that is
-    // not a reason for a copy of the style per crossing (`holds_unknown_list` reads the held declarations as they are).
-    let resolved = |folded: StyleDesc| {
-        if crate::css::var_substitution::resolves_only(&folded, &TIMING_KEYS) {
-            return folded;
-        }
-        crate::css::var_substitution::resolve(&folded, &custom).map_or(folded, |resolved| *resolved)
+    // not a reason for a copy of the style per crossing (`holds_unknown_list` reads the held declarations as they are). The
+    // two are compared with each other, so both are read as held or both resolved: an unresolved probe against a resolved
+    // style differs in text that is no change.
+    let only_timing = |folded: &StyleDesc| crate::css::var_substitution::resolves_only(folded, &TIMING_KEYS);
+    let (off, on) = if only_timing(&off) && only_timing(&on) {
+        (off, on)
+    } else {
+        let resolved = |folded: StyleDesc| crate::css::var_substitution::resolve(&folded, &custom).map_or(folded, |resolved| *resolved);
+        (resolved(off), resolved(on))
     };
-    let (off, on) = (resolved(off), resolved(on));
     transitions_stay_colours(&off, &on) && differs_by_paint_only(&off, &on, false)
 }
 
@@ -722,6 +724,18 @@ mod tests {
             r##"{{{theme},"backgroundColor":"var(--blue)","transitionProperty":"background-color","transitionDuration":"var(--d)","hover":{{"backgroundColor":"var(--red)"}}}}"##
         ));
         assert!(colour > timing, "{colour} against {timing}");
+    }
+
+    #[test]
+    fn a_var_colour_in_one_state_only_is_paint_with_timing_vars_in_the_other() {
+        let theme = r##""--d":"150ms","--e":"ease","--blue":"#3b82f6""##;
+        let timing = r##""transitionProperty":"background-color, color","transitionDuration":"var(--d)","transitionTimingFunction":"var(--e)""##;
+        // Tailwind v4 `transition-colors hover:bg-…`: nothing painted at rest, a `var()` colour on hover.
+        assert!(held_hover_paints(&format!(r##"{{{theme},{timing},"hover":{{"backgroundColor":"var(--blue)"}}}}"##)));
+        // The other way round: a `var()` colour at rest, a literal on hover.
+        assert!(held_hover_paints(&format!(r##"{{{theme},{timing},"backgroundColor":"var(--blue)","hover":{{"backgroundColor":"#eee"}}}}"##)));
+        // A hover that is more than paint stays refused.
+        assert!(!held_hover_paints(&format!(r##"{{{theme},{timing},"hover":{{"backgroundColor":"var(--blue)","padding":4}}}}"##)));
     }
 
     #[test]

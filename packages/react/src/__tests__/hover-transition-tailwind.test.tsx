@@ -55,7 +55,10 @@ const SHEET = `
  * Tailwind v4's compiled output for `bg-slate-800 text-white hover:bg-orange-800 hover:text-red-500 transition-colors`, as it
  * writes it: the theme on `:root, :host` in a layer, the colours as `var()`, the hover inside a media query, the duration and
  * the timing function as `var()`. The last four rules are `hover:[--x:#664422]`, `bg-[var(--x)]` and `[--x:#223344]`, a
- * custom property that the hover sets, and `hover:text-clear`, a colour that resolves to transparent.
+ * custom property that the hover sets, and `hover:text-clear`, a colour that resolves to transparent. `tw4-ghost` is the ghost
+ * button, `transition-colors hover:bg-gray-100` over no background: only the hover holds a colour `var()`, and the rest
+ * of the list's `var()`s are the duration and the timing function. `tw4-var-to-literal` is the other way round: the
+ * colour `var()` is the rest state and the hover's colour is a literal.
  */
 const TAILWIND_V4 = String.raw`
   @layer theme, base, components, utilities;
@@ -66,6 +69,7 @@ const TAILWIND_V4 = String.raw`
       --color-slate-800: #223344;
       --color-white: #ffffff;
       --color-clear: transparent;
+      --color-gray-100: #664422;
       --default-transition-duration: ${DURATION}ms;
       --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
     }
@@ -79,6 +83,8 @@ const TAILWIND_V4 = String.raw`
       transition-duration: var(--tw-duration, var(--default-transition-duration));
     }
     .hover\:bg-orange-800 { &:hover { @media (hover: hover) { background-color: var(--color-orange-800); } } }
+    .hover\:bg-gray-100 { &:hover { @media (hover: hover) { background-color: var(--color-gray-100); } } }
+    .hover\:bg-literal { &:hover { @media (hover: hover) { background-color: #664422; } } }
     .hover\:text-red-500 { &:hover { @media (hover: hover) { color: var(--color-red-500); } } }
     .hover\:text-clear { &:hover { @media (hover: hover) { color: var(--color-clear); } } }
     .hover\:\[--x\:\#664422\] { &:hover { @media (hover: hover) { --x: #664422; } } }
@@ -87,7 +93,7 @@ const TAILWIND_V4 = String.raw`
   }
 `
 
-type Variant = "v4" | "v3" | "sheet" | "tw4" | "tw4-sets-var" | "tw4-clear" | "tw4-ancestor" | "icon" | "icon-own" | "icon-fill" | "gradient" | "all" | "v4-bare"
+type Variant = "v4" | "v3" | "sheet" | "tw4" | "tw4-ghost" | "tw4-var-to-literal" | "tw4-sets-var" | "tw4-clear" | "tw4-ancestor" | "icon" | "icon-own" | "icon-fill" | "gradient" | "all" | "v4-bare"
 
 const REST = "#223344"
 const TINT = "#443322"
@@ -114,8 +120,10 @@ function Icon(props: { variant: Variant; filled: boolean }) {
 }
 
 function Row(props: { index: number; variant: Variant; seen: string[]; tint: boolean }) {
-  if (props.variant === "tw4" || props.variant === "tw4-sets-var" || props.variant === "tw4-clear" || props.variant === "tw4-ancestor") {
+  if (props.variant === "tw4" || props.variant === "tw4-ghost" || props.variant === "tw4-var-to-literal" || props.variant === "tw4-sets-var" || props.variant === "tw4-clear" || props.variant === "tw4-ancestor") {
     const classes = {
+      "tw4-ghost": "text-white hover:bg-gray-100 transition-colors",
+      "tw4-var-to-literal": "bg-slate-800 text-white hover:bg-literal transition-colors",
       tw4: "bg-slate-800 text-white hover:bg-orange-800 hover:text-red-500 transition-colors",
       "tw4-ancestor": "bg-slate-800 text-white hover:bg-orange-800 hover:text-red-500 transition-colors",
       "tw4-clear": "bg-slate-800 text-white hover:bg-orange-800 hover:text-clear transition-colors",
@@ -291,7 +299,7 @@ async function pictureAt(variant: Variant, patch: boolean, instant: (typeof INST
   }
 }
 
-const PATCHED: Variant[] = ["v4", "v3", "sheet", "tw4", "icon", "icon-own", "icon-fill", "all", "v4-bare"]
+const PATCHED: Variant[] = ["v4", "v3", "sheet", "tw4", "tw4-ghost", "tw4-var-to-literal", "icon", "icon-own", "icon-fill", "all", "v4-bare"]
 
 describeNative("a hover whose element has Tailwind's transition-colors", { timeout: TIMEOUT }, () => {
   for (const variant of PATCHED) {
