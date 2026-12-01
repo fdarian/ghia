@@ -31,11 +31,10 @@ export class EntryScroll {
     return new EntryScroll(this.mode)
   }
 
-  /** Keeps where the viewport of the global window is, for a replacement of this entry or before it is left. */
+  /** Keeps where the viewport of the global window is, from one read of its offset, for a replacement of this entry or before it is left. */
   save(): void {
     if (pending !== undefined && pending.entry === this) return
-    const viewport = globalWindow()
-    this.position = { left: viewport.scrollX, top: viewport.scrollY }
+    this.position = globalWindow().scrollOffset
   }
 
   /** The document is leaving this entry for another: a restoration still waiting for its frame is dropped. */

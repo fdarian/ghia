@@ -7,7 +7,7 @@ import type { EventPayload } from "../../index.js"
 import { dispatchAtDocument } from "../events/window-target.js"
 import type { GpuixWindow, WindowViewport } from "../events/window-targets.js"
 import type { ActiveRoot } from "../renderer-state.js"
-import type { ScrollableElement, ScrollToOptions } from "../scroll.js"
+import { SCROLL_OFFSET, type ScrollableElement, type ScrollToOptions } from "../scroll.js"
 
 /** The scrolling element of the window's document, which is `<html>`. */
 function scroller(window: GpuixWindow): ScrollableElement {
@@ -36,6 +36,7 @@ export const viewport: WindowViewport = {
   },
   scrollX: (window) => scroller(window).scrollLeft,
   scrollY: (window) => scroller(window).scrollTop,
+  scrollOffset: (window) => scroller(window)[SCROLL_OFFSET](),
 }
 
 /**

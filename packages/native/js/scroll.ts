@@ -113,6 +113,19 @@ export function readScrollMetrics(renderer: NativeRenderer, id: number): ScrollM
   return { scrollLeft, scrollTop, scrollWidth, scrollHeight, clientWidth, clientHeight }
 }
 
+/**
+ * Where the element is scrolled to, `scrollLeft` and `scrollTop` in one read of native's scroll handle: it queues
+ * nothing and lays nothing out, so what it answers is the offset the last frame left. `scrollTop` and the other
+ * metrics are `readScrollMetrics`, which are never stale.
+ */
+export function readScrollOffset(renderer: NativeRenderer, id: number): { left: number; top: number } {
+  if (!renderer.getScrollOffset) {
+    throw new Error("This renderer cannot read a scroll offset")
+  }
+  const offset = renderer.getScrollOffset(id)
+  return offset === null ? { left: 0, top: 0 } : { left: offset[0], top: offset[1] }
+}
+
 function scrollToOptions(
   xOrOptions: number | ScrollToOptions | undefined,
   y: number | undefined
@@ -154,8 +167,12 @@ function scrollTo(
   renderer.scrollTo(id, left, top, options.behavior)
 }
 
+/** The method that reads both axes of an element's scroll offset at once: see `readScrollOffset`. */
+export const SCROLL_OFFSET: unique symbol = Symbol.for("@ghia/native/scroll-offset")
+
 /** The members a host element exposes next to `scrollIntoView`. */
 export interface ScrollableElement {
+  [SCROLL_OFFSET](): { left: number; top: number }
   scrollTop: number
   scrollLeft: number
   readonly scrollWidth: number
@@ -196,6 +213,14 @@ export function defineScrollMembers<This extends object>(
     },
   })
   Object.defineProperties(target, {
+    [SCROLL_OFFSET]: {
+      configurable: true,
+      writable: true,
+      value(this: This) {
+        const bound = resolve(this)
+        return readScrollOffset(bound.renderer, bound.id)
+      },
+    },
     scrollTop: {
       ...metric("scrollTop"),
       set(this: This, top: number) {

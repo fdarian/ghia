@@ -78,6 +78,28 @@ describe.skipIf(!hasNativeTestRenderer)("history.scrollRestoration", () => {
     }
   })
 
+  it("saves a position with one read of the offset: no scroll metrics are read, and a write not yet drawn is kept", async () => {
+    const page = open()
+    try {
+      const metricsOf: number[] = []
+      const real = page.renderer.getScrollMetrics.bind(page.renderer)
+      page.renderer.getScrollMetrics = (id: number) => {
+        metricsOf.push(id)
+        return real(id)
+      }
+      window.scrollTo(0, 200)
+      history.pushState(null, "", "/b")
+      history.replaceState(null, "", "/b2")
+      expect(metricsOf).toEqual([])
+
+      scrollTo(page, 0)
+      await go(page, -1)
+      expect(offset(page)).toBe(200)
+    } finally {
+      page.detach()
+    }
+  })
+
   it("restores after popstate was heard, and not before", async () => {
     const page = open()
     const seen: number[] = []
