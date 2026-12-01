@@ -451,19 +451,12 @@ export class GpuixWindow extends Window {
     return this.mounted()
   }
 
-  /** @internal Whether any element of the window's root has a capture-phase `scroll` listener. Set by the renderer state while a root is attached. */
-  elementScrollCapture: () => boolean = () => false
-
   /**
-   * @internal Whether a capture-phase `scroll` listener exists anywhere in the window: on the window, its
-   * document or an element. It hears the scroll of every element, so native reports every scroller's.
+   * @internal Whether the window or its document has a capture-phase `scroll` listener. It hears the scroll of
+   * every element, so native reports every scroller's. An element's own listener is told to native as any other.
    */
   get listensForScrollCapture(): boolean {
-    return (
-      this.events.hasCaptureListeners("scroll") ||
-      this.document.hasCaptureListeners("scroll") ||
-      this.elementScrollCapture()
-    )
+    return this.events.hasCaptureListeners("scroll") || this.document.hasCaptureListeners("scroll")
   }
 }
 

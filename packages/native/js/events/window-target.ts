@@ -26,6 +26,7 @@ import { createSelection, holdsNodeSelection, type Selection } from "../dom/sele
 import { bumpTreeVersion } from "../dom/tree-version.js"
 import { createTreeWalker, type NodeFilterLike, type TreeWalker } from "../dom/tree-walker.js"
 import {
+  captureHandlerKey,
   createDomEvent,
   EVENT_PHASE_AT_TARGET,
   EVENT_PHASE_BUBBLING,
@@ -58,9 +59,6 @@ const typeSubscribers = new Set<() => void>()
 const notifyTypeSubscribers = () => {
   for (const subscriber of [...typeSubscribers]) subscriber()
 }
-
-/** @internal Tells whatever follows the types a window listens for (`syncWindowEventListeners`) to look again. */
-export const notifyWindowEventTypes = notifyTypeSubscribers
 
 /**
  * What a root tells the rest of the runtime about its elements: `document` asks
@@ -849,8 +847,6 @@ export function trackFocusedElement(owner: object, eventType: "focusin" | "focus
   else if (entry.focused === element) entry.focused = null
 }
 
-const SCROLL_CAPTURE = "scrollCapture"
-
 /**
  * Keeps `renderer` told which event types its window or its document listens for,
  * so native produces them even when no element on the event's path does (the
@@ -861,8 +857,8 @@ export function syncWindowEventListeners(renderer: NativeRenderer): () => void {
   const owner = windowOf(renderer)
   const send = () => {
     const types = new Set([...owner.events.listenedTypes(), ...owner.document.listenedTypes()])
-    // A capture listener hears the `scroll` of every element, which native reports for it alone: see `Reporting`.
-    if (owner.listensForScrollCapture) types.add(SCROLL_CAPTURE)
+    // A capture listener of the window or the document hears the `scroll` of every element, which native reports for it alone: see `Reporting`.
+    if (owner.listensForScrollCapture) types.add(captureHandlerKey("scroll"))
     renderer.setWindowEventListeners?.([...types])
   }
   send()

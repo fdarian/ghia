@@ -1511,7 +1511,8 @@ impl RetainedTree {
     }
 
     /// `setWindowEventListeners`: the scrollers whose reporting it changes are built again, as
-    /// they are for a listener of their own (`set_event_listener`). True if it changed.
+    /// they are for a listener of their own (`set_event_listener`): for the paint that registers
+    /// or drops their reporter, since a report moves no box. True if it changed.
     pub(crate) fn set_scroll_reporting(&mut self, reporting: crate::frame_steps::Reporting) -> bool {
         let before = self.scroll_reporting;
         if before == reporting {
@@ -1525,9 +1526,23 @@ impl RetainedTree {
             .map(|element| element.id)
             .collect();
         for id in affected {
-            self.mark_render_changed(id);
+            self.mark_paint_changed(id, false);
         }
         true
+    }
+
+    /// `id` and the scrollers below it, which report `scroll` while `id` or an ancestor has a capture listener of it.
+    fn mark_scrollers_under(&mut self, id: u64) {
+        let mut pending = vec![id];
+        while let Some(next) = pending.pop() {
+            let Some(element) = self.elements.get(&next) else {
+                continue;
+            };
+            pending.extend(element.children.iter().copied());
+            if next == id || crate::scroll::may_scroll(self, element) {
+                self.mark_paint_changed(next, false);
+            }
+        }
     }
 
     pub fn set_keyboard_focus_dim(&mut self, enabled: bool) {
@@ -2402,6 +2417,8 @@ impl RetainedTree {
 
     pub fn set_event_listener(&mut self, id: u64, event_type: String, has_handler: bool) {
         let geometry = crate::observers::reports_geometry(&event_type);
+        let scroll_listener = event_type == "scroll";
+        let scroll_capture_listener = event_type == "scrollCapture";
         if let Some(element) = self.elements.get_mut(&id) {
             let changed = if has_handler {
                 element.extras_mut().events.insert(event_type)
@@ -2426,7 +2443,14 @@ impl RetainedTree {
                         self.geometry_ids.remove(&id);
                     }
                 }
-                self.mark_render_changed(id);
+                // A `scroll` listener changes which scrollers paint a reporter, which is no box.
+                if scroll_listener {
+                    self.mark_paint_changed(id, false);
+                } else if scroll_capture_listener {
+                    self.mark_scrollers_under(id);
+                } else {
+                    self.mark_render_changed(id);
+                }
             }
         }
     }

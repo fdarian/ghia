@@ -71,18 +71,39 @@ describe("ElementListeners", () => {
     const listeners = make(CHILD)
     const a = () => {}
     const b = () => {}
-    listeners.addEventListener("scroll", a)
-    listeners.addEventListener("scroll", b)
-    listeners.addEventListener("scroll", b, true)
-    expect(native).toEqual([[CHILD, "scroll", true]])
-    listeners.removeEventListener("scroll", a)
-    listeners.removeEventListener("scroll", b)
-    expect(native).toEqual([[CHILD, "scroll", true]])
-    listeners.removeEventListener("scroll", b, { capture: true })
+    listeners.addEventListener("wheel", a)
+    listeners.addEventListener("wheel", b)
+    listeners.addEventListener("wheel", b, true)
+    expect(native).toEqual([[CHILD, "wheel", true]])
+    listeners.removeEventListener("wheel", a)
+    listeners.removeEventListener("wheel", b)
+    expect(native).toEqual([[CHILD, "wheel", true]])
+    listeners.removeEventListener("wheel", b, { capture: true })
     expect(native).toEqual([
-      [CHILD, "scroll", true],
-      [CHILD, "scroll", false],
+      [CHILD, "wheel", true],
+      [CHILD, "wheel", false],
     ])
+  })
+
+  it("tells native a capture listener of a type that does not bubble apart from a bubble one", () => {
+    const { make, native } = setup()
+    const listeners = make(CHILD)
+    const listener = () => {}
+    for (const type of ["scroll", "mouseenter"]) {
+      native.length = 0
+      listeners.addEventListener(type, listener)
+      listeners.addEventListener(type, listener, true)
+      expect(native, type).toEqual([
+        [CHILD, type, true],
+        [CHILD, `${type}Capture`, true],
+      ])
+      listeners.removeEventListener(type, listener, true)
+      listeners.removeEventListener(type, listener)
+      expect(native.slice(2), type).toEqual([
+        [CHILD, `${type}Capture`, false],
+        [CHILD, type, false],
+      ])
+    }
   })
 
   it("accepts a type native never emits, and never calls it", () => {

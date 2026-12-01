@@ -425,4 +425,69 @@ describe.skipIf(!hasNativeTestRenderer)("a scroll event names the tree as it is 
       page.detach()
     }
   })
+
+  it("a scroller below an element that listens reports, and stops when the listener goes", () => {
+    const page = open()
+    const heard: Heard[] = []
+    const capture = hear(heard)
+    const holder = page.create(30, BODY)
+    page.move(SCROLLER, 30)
+    holder.addEventListener("scroll", capture as never, true)
+    try {
+      frames(page)
+      page.scroller.scrollTop = 40
+      frames(page)
+      expect(heard).toHaveLength(1)
+      holder.removeEventListener("scroll", capture as never, true)
+      frames(page)
+      page.scroller.scrollTop = 80
+      frames(page)
+      expect(page.reported).toEqual([SCROLLER])
+      noMismatches(page)
+    } finally {
+      holder.removeEventListener("scroll", capture as never, true)
+      page.detach()
+    }
+  })
+
+  it("a bubble listener of an ancestor makes no scroller below it report, since the scroll does not bubble to it", () => {
+    const page = open()
+    const heard: Heard[] = []
+    const bubble = hear(heard)
+    page.body.addEventListener("scroll", bubble as never)
+    try {
+      frames(page)
+      page.scroller.scrollTop = 40
+      frames(page)
+      page.scroller.scrollTop = 80
+      frames(page)
+      expect(page.reported).toEqual([])
+      expect(heard).toEqual([])
+      noMismatches(page)
+    } finally {
+      page.body.removeEventListener("scroll", bubble as never)
+      page.detach()
+    }
+  })
+
+  it("an element's capture listener makes only the scrollers it or its descendants are, report", () => {
+    const page = open()
+    const heard: Heard[] = []
+    const capture = hear(heard)
+    const other = page.create(SECOND, BODY, { height: 100, flexShrink: 0, overflow: "auto" })
+    page.create(SECOND_CONTENT, SECOND, { height: 300, flexShrink: 0 })
+    page.scroller.addEventListener("scroll", capture as never, true)
+    try {
+      frames(page)
+      page.scroller.scrollTop = 40
+      other.scrollTop = 40
+      frames(page)
+      expect(page.reported).toEqual([SCROLLER])
+      expect(heard).toHaveLength(1)
+      noMismatches(page)
+    } finally {
+      page.scroller.removeEventListener("scroll", capture as never, true)
+      page.detach()
+    }
+  })
 })

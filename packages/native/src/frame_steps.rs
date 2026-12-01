@@ -75,17 +75,18 @@ fn same(a: Offset, b: Offset) -> bool {
 
 /// The type JS lists in `setWindowEventListeners` while `window` or `document` listens for `scroll` in either phase.
 const WINDOW_SCROLL: &str = "scroll";
-/// The type JS lists while a capture-phase `scroll` listener exists anywhere in the window: on
-/// `window`, `document` or an element. An element's `scroll` does not bubble, so only a capture
-/// listener above it hears it, and none of them is on the scroller native would otherwise watch.
+/// The type JS lists while `window` or `document` has a capture-phase `scroll` listener. An
+/// element's `scroll` does not bubble, so only a capture listener above it hears it, and one on
+/// `window` or `document` is on no scroller native would otherwise watch.
 const WINDOW_SCROLL_CAPTURE: &str = "scrollCapture";
 
-/// Which scrollers report `scroll`, besides those with a listener of their own.
+/// Which scrollers report `scroll`, besides those that have a `scroll` listener or a descendant
+/// of one (the listener of an ancestor is what hears the capture phase of its scrollers).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reporting {
     /// `window` or `document` listens: the viewport scroller reports, and JS sends its event to `document`.
     viewport: bool,
-    /// A capture listener exists: every scroller reports, since any of them may be heard by it.
+    /// `window` or `document` has a capture listener: every scroller reports, since any of them may be heard by it.
     every: bool,
 }
 
@@ -99,10 +100,15 @@ impl Reporting {
         }
     }
 
-    /// Whether `element`, if it scrolls, has its offset reported.
+    /// Whether `element`, if it scrolls, has its offset reported: it or an ancestor listens (in
+    /// either phase, JS tells native about the type once), or the window does for every scroller.
     pub(crate) fn wants(self, tree: &RetainedTree, element: &RetainedElement) -> bool {
-        element.events().contains("scroll")
-            || self.every
+        // A box of `::before` or `::after` scrolls, but is no node: nothing could hear its event.
+        if crate::layout::generated::is_generated(element.id) {
+            return false;
+        }
+        self.every
+            || crate::events::path::path_listens(tree, element.id, "scroll")
             || (self.viewport && crate::viewport::role_of(tree, element) == Some(crate::viewport::Role::Root))
     }
 
@@ -529,5 +535,69 @@ mod tests {
             Reporting { viewport: true, every: true },
             "a capture listener hears every scroller, the viewport's included"
         );
+    }
+
+    #[test]
+    fn a_scroller_reports_for_its_own_scroll_listener_and_for_a_capture_listener_of_an_ancestor_and_no_other() {
+        let mut tree = RetainedTree::new();
+        for id in 1..=4 {
+            tree.create_element(id, "div".to_string());
+        }
+        tree.append_child(1, 2);
+        tree.append_child(2, 3);
+        tree.append_child(1, 4);
+        let wants = |tree: &RetainedTree, id: u64| Reporting::default().wants(tree, &tree.elements[&id]);
+        assert!(!wants(&tree, 3));
+
+        tree.set_event_listener(2, "scrollCapture".to_string(), true);
+        assert!(wants(&tree, 2), "its own");
+        assert!(wants(&tree, 3), "a capture listener of an ancestor is how it hears the scroller");
+        assert!(!wants(&tree, 4), "a scroller beside it");
+        assert!(!wants(&tree, 1), "an ancestor of the listener");
+
+        tree.set_event_listener(2, "scrollCapture".to_string(), false);
+        assert!(!wants(&tree, 3));
+        tree.set_event_listener(2, "scroll".to_string(), true);
+        assert!(wants(&tree, 2), "its own, in the bubble phase");
+        assert!(!wants(&tree, 3), "a bubble listener of an ancestor hears no scroller below it");
+        tree.set_event_listener(2, "click".to_string(), true);
+        assert!(!wants(&tree, 3), "another type is not heard");
+    }
+
+    #[test]
+    fn a_window_capture_listener_makes_every_scroller_report() {
+        let mut tree = RetainedTree::new();
+        tree.create_element(1, "div".to_string());
+        let every = Reporting { viewport: true, every: true };
+        assert!(every.wants(&tree, &tree.elements[&1]));
+        let bubble = Reporting { viewport: true, every: false };
+        assert!(!bubble.wants(&tree, &tree.elements[&1]), "a bubble listener on window hears no element");
+    }
+
+    #[test]
+    fn a_scroll_listener_flip_is_a_paint_change_and_a_window_flip_too() {
+        use crate::retained_tree::Dirty;
+        let mut tree = RetainedTree::new();
+        for id in 1..=3 {
+            tree.create_element(id, "div".to_string());
+        }
+        tree.append_child(1, 2);
+        tree.append_child(2, 3);
+        let scrolls = serde_json::json!({"overflow": "auto"});
+        tree.set_style_desc(3, serde_json::from_value(scrolls).expect("a style"));
+        tree.take_dirty();
+
+        tree.set_event_listener(2, "scrollCapture".to_string(), true);
+        assert_eq!(tree.take_dirty(), Dirty::Paint, "a reporter paints and moves no box");
+        let scroller_revision = tree.elements[&3].subtree_revision;
+        assert_eq!(scroller_revision, tree.elements[&2].subtree_revision, "the scroller below is built again for it");
+
+        tree.set_event_listener(2, "click".to_string(), true);
+        assert_eq!(tree.take_dirty(), Dirty::Layout, "another listener is as before");
+
+        tree.set_event_listener(2, "scrollCapture".to_string(), false);
+        tree.take_dirty();
+        tree.set_scroll_reporting(Reporting { viewport: true, every: true });
+        assert_eq!(tree.take_dirty(), Dirty::Paint);
     }
 }

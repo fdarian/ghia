@@ -4550,9 +4550,9 @@ impl GpuixRenderer {
         let reporting = crate::frame_steps::Reporting::of_window_types(&types);
         self.pointer_requests.set_window_events(types);
         let changed = self.tree.lock().unwrap().set_scroll_reporting(reporting);
-        // Before the window opens, its first build reads the tree as it is.
+        // Before the window opens, its first build reads the tree as it is. A reporter moves no box.
         if changed && *self.initialized.lock().unwrap() {
-            self.request_invalidate()?;
+            self.request_invalidate_for(Dirty::Paint)?;
         }
         Ok(())
     }
