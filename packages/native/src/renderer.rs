@@ -8402,6 +8402,7 @@ impl GpuixView {
             .overdraw;
         let scroller = crate::retain::Scroller::of_list(
             window.window_handle().window_id(),
+            self.virtual_lists.get(&list_id).expect("a row is built for a list that is mounted").state.scroll_key(),
             list_viewport,
             gpui::px(overdraw),
             viewport,
@@ -10027,6 +10028,7 @@ impl GpuixView {
         let pointer_state = self.pointer.clone();
         let pointer = pointer_state.borrow();
         let mut highlight_events = Vec::new();
+        self.retain.note_late_build(env.start.scroller);
         self.retain.begin_deferred(env.relocatable, env.forced);
         let env_doc = env.start.doc_path();
         // The parent that spliced the element out of its wrappers is not there to say what they hand down.
@@ -10506,7 +10508,6 @@ impl GpuixView {
             pass: window.draw_pass(),
             tally: crate::retain::gate::Tally::of(&window.retained_counters()),
             relocations: window.retained_counters().relocations,
-            translates: window.scroll_patch_counters().patched,
             reference: false,
             layout_only: false,
         };
@@ -11130,7 +11131,6 @@ impl gpui::Render for GpuixView {
             pass: window.draw_pass(),
             tally: crate::retain::gate::Tally::of(&window.retained_counters()),
             relocations: window.retained_counters().relocations,
-            translates: window.scroll_patch_counters().patched,
             reference: window.is_retention_reference(),
             layout_only: window.is_layout_pass(),
         });
