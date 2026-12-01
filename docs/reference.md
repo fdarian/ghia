@@ -3140,6 +3140,14 @@ Scrolling keys are a default action, like Tab: they run after every `onKeyDown` 
 
 A focused `<input>` or `<textarea>` keeps its keys, and Space on a focused element with `onClick` activates it instead of scrolling. A handler that wants an arrow key for itself, like a listbox moving a highlight, must call `preventDefault()`, as in the DOM.
 
+### Document scrolling
+
+The document scrolls through `<html>`, as in a browser, so a page needs no scroller of its own. `<html>` and `<body>` are as big as the window, so an app that sizes its top element to them (`height: 100%`, `h-screen`) never scrolls, and content taller than the window overflows `<body>` and scrolls the viewport, with a bar, the wheel, the keys and `scrollIntoView`. `position: fixed` boxes stay where they are. `document.scrollingElement` is `<html>`. The box of `<html>` is the window and does not move with the scroll (see [deviations](fork/deviations.md#events-and-input)). The `window` members (`scrollTo`, `scrollX`, `scrollY`) and the document's `scroll` event are not wired yet.
+
+`overflow` of `<html>` and `<body>` is propagated as CSS says: the viewport takes the overflow of `<html>`, or the one of `<body>` when `<html>`'s is `visible`, with `visible` becoming `auto` and `clip` becoming `hidden`, and the element it came from is then `visible`. So `body { overflow: hidden }` stops the user scrolling the page (no wheel, no keys, no bar) and `scrollTo` still moves it, and `html { overflow: hidden }` does the same and leaves the body's own overflow to the body. `getComputedStyle` answers with what was declared.
+
+The `background` of `<html>` is the canvas behind the whole window. When it paints nothing, the canvas is `<body>`'s background (colour, gradient and image, with its `:hover`) and `<body>` paints none; when it paints something, the two paint their own.
+
 ### Reading and moving a scroller
 
 A host ref has the DOM's scroll members. Reads come from the last layout.

@@ -212,11 +212,10 @@ impl RetainedTree {
         colors: &ColorContext,
         lengths: &LengthContext,
     ) -> Resolved {
-        let resolved = self
-            .resolved
-            .borrow()
-            .get(element.id)
-            .unwrap_or_else(|| Resolved::declared(element, colors, lengths));
+        let resolved = self.resolved.borrow().get(element.id).unwrap_or_else(|| {
+            let declared = Resolved::declared(element, colors, lengths);
+            Resolved { overflow: crate::viewport::declared_axes(self, element, declared.overflow), ..declared }
+        });
         Resolved { transformed: resolved.transformed && !crate::text::inline::is_part_of_paragraph(self, element), ..resolved }
     }
 
@@ -269,7 +268,8 @@ impl RetainedTree {
             None => {
                 let declared = element.style.as_deref();
                 let contained = declared.and_then(crate::layout::content_visibility::contained);
-                contained.as_ref().or(declared).map_or(Resolved::UNSTYLED.overflow, Axes::of)
+                let own = contained.as_ref().or(declared).map_or(Resolved::UNSTYLED.overflow, Axes::of);
+                crate::viewport::declared_axes(self, element, own)
             }
         }
     }

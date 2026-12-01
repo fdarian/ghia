@@ -911,7 +911,8 @@ impl HoverChange {
             let mut restyles = false;
             if style.hover.is_some() {
                 restyles = true;
-                paints_only &= hover_paint::hover_paints_only(tree, *id, style);
+                // `<html>` paints the background of `<body>`: a patch of the one would leave the other as it was.
+                paints_only &= !crate::viewport::takes_part(tree, *id) && hover_paint::hover_paints_only(tree, *id, style);
             }
 
             // A group's followers restyle with it, and a group is a frame built whole.
@@ -928,7 +929,7 @@ impl HoverChange {
                 continue;
             };
             if style.has_hover.is_some() {
-                paints_only &= hover_paint::has_hover_paints_only(tree, id, style);
+                paints_only &= !crate::viewport::takes_part(tree, id) && hover_paint::has_hover_paints_only(tree, id, style);
                 restyled.push(id);
             }
         }

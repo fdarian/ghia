@@ -2294,7 +2294,8 @@ impl RetainedTree {
         }
         let focusability_changed =
             visibility_changed || was_contents != crate::layout::contents::is_display_contents(element);
-        let strict = old_for_patch.is_some_and(|old| {
+        // A patch repaints the element it names, and the canvas is painted by the other of `<html>` and `<body>`.
+        let strict = old_for_patch.filter(|_| !crate::viewport::takes_part(self, id)).is_some_and(|old| {
             let new = self.elements.get(&id).and_then(|element| element.style.clone());
             new.is_some_and(|new| {
                 let paints = self.styles.restyles.of_two(&old, &new, crate::events::hover_paint::restyle_paints_of);
@@ -2322,6 +2323,16 @@ impl RetainedTree {
         }
         if change.list_style {
             self.list_style_changed(id);
+        }
+        if change.changed {
+            // `<body>` is built from what `<html>` declares, and a retained build of it would not see this change.
+            if let Some(body) = crate::viewport::body_that_reads(self, id) {
+                if change.layout {
+                    self.mark_render_changed(body);
+                } else {
+                    self.mark_paint_changed(body, false);
+                }
+            }
         }
         if change.text_reprocessed {
             // `white-space` is inherited and decides what text is left of a

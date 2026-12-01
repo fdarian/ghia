@@ -11448,7 +11448,7 @@ fn build_element_in(
         });
         if unit.is_none() {
             let scrolls = known.style.as_deref().is_some_and(|style| {
-                let axes = crate::scroll::Axes::of(style);
+                let axes = crate::viewport::declared_axes(ctx.tree, known, crate::scroll::Axes::of(style));
                 axes.x.scrolls_for_user() || axes.y.scrolls_for_user()
             });
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
@@ -12532,6 +12532,8 @@ fn build_element_unpumped(
     let style = offset_style.as_ref().or(style);
     let contained_style = style.and_then(crate::layout::content_visibility::contained);
     let style = contained_style.as_ref().or(style);
+    let viewport_style = crate::viewport::used_style(ctx, element, style, &own_custom);
+    let style = viewport_style.as_deref().or(style);
 
     if style.is_some_and(StyleDesc::lays_out_unstably) {
         ctx.retain.exclude(crate::retain::Exclusion::UnstableLayout);

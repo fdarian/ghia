@@ -1,0 +1,326 @@
+/**
+ * `<html>` scrolls the document, and `<body>` hands it its overflow and background (CSS Overflow 3, CSS Backgrounds 3), as
+ * Chrome does. Every test runs under the retention verifier: the root reads the body's style, and the body reads the root's.
+ */
+import { mkdtempSync, readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { inflateSync } from "node:zlib"
+import { describe, expect, it } from "vitest"
+import { TestRenderer, encodeWireBatchForTest, hasNativeTestRenderer } from "../testing.js"
+
+type Op = unknown[]
+type Style = Record<string, unknown>
+
+const HTML = 1
+const BODY = 3
+const FIXED = 20
+
+const box = (id: number, height: number, color: string, style: Style = {}): Op[] => [
+  ["createElement", id, "div"],
+  ["appendChild", BODY, id],
+  ["setStyle", id, { height, flexShrink: 0, backgroundColor: color, ...style }],
+]
+
+// Three boxes of 400 px: the third starts at 800.
+const tall = (): Op[] => [...box(10, 400, "#cc3333"), ...box(11, 400, "#33cc33"), ...box(12, 400, "#3333cc")]
+
+function mount(html: Style, body: Style, content: Op[], verify = true) {
+  const renderer = new TestRenderer({ width: 400, height: 400 })
+  renderer.clockPause()
+  renderer.setRetainPlanning(true)
+  renderer.setRetainEnabled(true)
+  renderer.setRetainVerify(verify)
+  renderer.setScrollbarStyle("overlay")
+  renderer.applyBatch(
+    encodeWireBatchForTest([
+      ["createElement", HTML, "html"],
+      ["setRoot", HTML],
+      ["setStyle", HTML, html],
+      ["createElement", 2, "head"],
+      ["appendChild", HTML, 2],
+      ["createElement", BODY, "body"],
+      ["appendChild", HTML, BODY],
+      ["setStyle", BODY, body],
+      ...content,
+    ])
+  )
+  for (let frame = 0; frame < 3; frame++) renderer.flush()
+  return renderer
+}
+
+const apply = (renderer: TestRenderer, ops: Op[]) => {
+  renderer.applyBatch(encodeWireBatchForTest(ops))
+  renderer.flush()
+  renderer.flush()
+}
+
+const metrics = (renderer: TestRenderer, id = HTML) => {
+  const read = renderer.getScrollMetrics(id)
+  if (!read) throw new Error(`${id} has no scroll metrics`)
+  return { scrollTop: read[1], scrollHeight: read[3], clientHeight: read[5] }
+}
+
+const offset = (renderer: TestRenderer, id = HTML) => renderer.getScrollOffset(id)?.[1] ?? 0
+const top = (renderer: TestRenderer, id: number) => renderer.getElementBounds(id)?.y
+
+const computed = (renderer: TestRenderer, id: number, property: string) => {
+  const pairs = renderer.getComputedStyle(id, null)
+  if (!pairs) throw new Error(`${id} is not in the document`)
+  for (let at = 0; at < pairs.length; at += 2) if (pairs[at] === property) return pairs[at + 1]
+  throw new Error(`no ${property}`)
+}
+
+/** The colour, as hex, of the window pixel (x, y) in a screenshot. Reads 8-bit RGB or RGBA PNGs without interlacing. */
+function colourAt(renderer: TestRenderer, x: number, y: number): string {
+  const path = join(mkdtempSync(join(tmpdir(), "viewport-shot-")), "shot.png")
+  renderer.captureScreenshot(path)
+  const png = readFileSync(path)
+  const width = png.readUInt32BE(16)
+  const channels = png[25] === 6 ? 4 : 3
+  const idat: Buffer[] = []
+  for (let at = 8; at < png.length; ) {
+    const length = png.readUInt32BE(at)
+    if (png.toString("latin1", at + 4, at + 8) === "IDAT") idat.push(png.subarray(at + 8, at + 8 + length))
+    at += 12 + length
+  }
+  const raw = inflateSync(Buffer.concat(idat))
+  const stride = width * channels
+  const rows: Buffer[] = []
+  for (let row = 0; row * (stride + 1) < raw.length; row++) {
+    const line = Buffer.from(raw.subarray(row * (stride + 1) + 1, (row + 1) * (stride + 1)))
+    const filter = raw[row * (stride + 1)]
+    const above = rows[row - 1] ?? Buffer.alloc(stride)
+    for (let i = 0; i < stride; i++) {
+      const left = i >= channels ? line[i - channels] : 0
+      const up = above[i]
+      const upLeft = i >= channels ? above[i - channels] : 0
+      const estimate = left + up - upLeft
+      const distances = [Math.abs(estimate - left), Math.abs(estimate - up), Math.abs(estimate - upLeft)]
+      const paeth = [left, up, upLeft][distances.indexOf(Math.min(...distances))]
+      line[i] = (line[i] + [0, left, up, (left + up) >> 1, paeth][filter]) & 255
+    }
+    rows.push(line)
+  }
+  const scale = width / 400
+  return rows[Math.round(y * scale)].subarray(Math.round(x * scale) * channels).subarray(0, 3).toString("hex")
+}
+
+const noMismatches = (renderer: TestRenderer) => expect(renderer.getRetainedCounters().mismatches).toBe(0)
+
+describe.skipIf(!hasNativeTestRenderer)("the document scrolls through <html>", () => {
+  it("scrolls html when the body's content is taller than the window, and moves what is in the body", () => {
+    const renderer = mount({}, {}, tall())
+    expect(metrics(renderer)).toEqual({ scrollTop: 0, scrollHeight: 1200, clientHeight: 400 })
+    expect(top(renderer, 12)).toBe(800)
+    renderer.scrollTo(HTML, undefined, 300)
+    renderer.flush()
+    expect(offset(renderer)).toBe(300)
+    expect(top(renderer, 12)).toBe(500)
+    expect(top(renderer, 10)).toBe(-300)
+    // The root's own box is the window, and does not move with what it scrolls.
+    expect(renderer.getElementBounds(HTML)?.y).toBe(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("has no range and nothing to scroll when the content fits", () => {
+    const renderer = mount({}, {}, [...box(10, 100, "#cc3333"), ...box(11, 100, "#33cc33")])
+    expect(metrics(renderer)).toEqual({ scrollTop: 0, scrollHeight: 400, clientHeight: 400 })
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 80)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    renderer.scrollTo(HTML, undefined, 50)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("scrolls on the wheel over the window", () => {
+    const renderer = mount({}, {}, tall())
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBeGreaterThan(0)
+    expect(top(renderer, 10)).toBeLessThan(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("scrolls on scrollIntoView of a deep child", () => {
+    const renderer = mount({}, {}, [...tall(), ...box(13, 400, "#cccc33")])
+    renderer.scrollIntoView(12, "start")
+    renderer.flush()
+    expect(offset(renderer)).toBe(800)
+    expect(top(renderer, 12)).toBe(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("leaves a fixed box where it is while the document scrolls", () => {
+    const fixed: Op[] = [
+      ["createElement", FIXED, "div"],
+      ["appendChild", BODY, FIXED],
+      ["setStyle", FIXED, { position: "fixed", top: 10, left: 10, width: 20, height: 20, backgroundColor: "#000000" }],
+    ]
+    const renderer = mount({}, {}, [...tall(), ...fixed])
+    expect(top(renderer, FIXED)).toBe(10)
+    renderer.scrollTo(HTML, undefined, 250)
+    renderer.flush()
+    expect(offset(renderer)).toBe(250)
+    expect(top(renderer, FIXED)).toBe(10)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+})
+
+describe.skipIf(!hasNativeTestRenderer)("overflow propagates from the body to the viewport", () => {
+  it("makes body { overflow: hidden } a viewport only code scrolls, and the body clips nothing", () => {
+    const renderer = mount({}, { overflow: "hidden" }, tall())
+    // The body's value went to the viewport, so the body is `visible` and the content reaches the viewport's range.
+    expect(metrics(renderer).scrollHeight).toBe(1200)
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    renderer.scrollTo(HTML, undefined, 300)
+    renderer.flush()
+    expect(offset(renderer)).toBe(300)
+    expect(top(renderer, 12)).toBe(500)
+    // The computed values are what was written.
+    expect(computed(renderer, BODY, "overflow")).toBe("hidden")
+    expect(computed(renderer, HTML, "overflow")).toBe("visible")
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("lets html { overflow: hidden } win over the body, which then scrolls on its own", () => {
+    const renderer = mount({ overflow: "hidden" }, { overflow: "auto" }, tall())
+    // The body keeps its own `auto` and is the scroller of its content: the viewport has no range.
+    expect(metrics(renderer, HTML).scrollHeight).toBe(400)
+    expect(metrics(renderer, BODY).scrollHeight).toBe(1200)
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer, HTML)).toBe(0)
+    expect(offset(renderer, BODY)).toBeGreaterThan(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("takes html { overflow: hidden } as a viewport only code scrolls", () => {
+    const renderer = mount({ overflow: "hidden" }, {}, tall())
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    renderer.scrollTo(HTML, undefined, 100)
+    renderer.flush()
+    expect(offset(renderer)).toBe(100)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("follows a change of the root's overflow, which the body was built under", () => {
+    const renderer = mount({}, { overflow: "auto" }, tall())
+    // The body gave `auto` to the viewport: it does not scroll its own content and the viewport does.
+    expect(metrics(renderer, HTML).scrollHeight).toBe(1200)
+    expect(metrics(renderer, BODY).scrollHeight).toBe(400)
+    apply(renderer, [["setStyle", HTML, { overflow: "hidden" }]])
+    // Now the body keeps its `auto`, and clips and scrolls its content.
+    expect(metrics(renderer, HTML).scrollHeight).toBe(400)
+    expect(metrics(renderer, BODY).scrollHeight).toBe(1200)
+    apply(renderer, [["setStyle", HTML, {}]])
+    expect(metrics(renderer, HTML).scrollHeight).toBe(1200)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("follows a change of the body's overflow", () => {
+    const renderer = mount({}, {}, tall())
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBeGreaterThan(0)
+    renderer.scrollTo(HTML, undefined, 0)
+    renderer.flush()
+    apply(renderer, [["setStyle", BODY, { overflow: "hidden" }]])
+    renderer.nativeSimulateScrollWheel(200, 200, 0, 90)
+    renderer.flush()
+    expect(offset(renderer)).toBe(0)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+})
+
+describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canvas", () => {
+  const half = "rgb(255 0 0 / 0.5)"
+  const at = [200, 200] as const
+
+  it("paints it once, as the root would have painted it", () => {
+    const body = mount({}, { backgroundColor: half }, [])
+    const root = mount({ backgroundColor: half }, {}, [])
+    const both = mount({ backgroundColor: "#0000ff" }, { backgroundColor: half }, [])
+    const fromBody = colourAt(body, ...at)
+    expect(fromBody).toBe(colourAt(root, ...at))
+    // An html with a background of its own keeps it, and the body paints its own over it.
+    expect(colourAt(both, ...at)).not.toBe(fromBody)
+    noMismatches(body)
+    for (const renderer of [body, root, both]) renderer.dispose()
+  })
+
+  it("leaves the computed backgrounds as written", () => {
+    const renderer = mount({}, { backgroundColor: "#ff0000" }, [])
+    expect(computed(renderer, BODY, "background-color")).toBe("rgb(255, 0, 0)")
+    expect(computed(renderer, HTML, "background-color")).toBe("rgba(0, 0, 0, 0)")
+    renderer.dispose()
+  })
+
+  it("paints a gradient of the body over the whole window", () => {
+    const renderer = mount({}, { backgroundImage: "linear-gradient(#ff0000, #0000ff)", height: 100 }, [])
+    // The body is 100 px high, and the canvas is the window: the gradient is sized by the root, as in Chrome.
+    const upper = colourAt(renderer, 200, 20)
+    const lower = colourAt(renderer, 200, 380)
+    expect(upper).not.toBe(lower)
+    renderer.dispose()
+  })
+
+  it("follows a change of the body's background, and of the root's own", () => {
+    const renderer = mount({}, { backgroundColor: "#ff0000" }, [])
+    const red = colourAt(renderer, ...at)
+    apply(renderer, [["setStyle", BODY, { backgroundColor: "#00ff00" }]])
+    const green = colourAt(renderer, ...at)
+    expect(green).not.toBe(red)
+    // The root has a background now, so it keeps it and the body paints its own over it.
+    apply(renderer, [["setStyle", HTML, { backgroundColor: "#0000ff" }]])
+    expect(colourAt(renderer, ...at)).toBe(green)
+    // With none of its own, the body shows the root's.
+    apply(renderer, [["setStyle", BODY, {}]])
+    const blue = colourAt(renderer, ...at)
+    expect(blue).not.toBe(green)
+    apply(renderer, [["setStyle", BODY, { backgroundColor: "#00ff00" }], ["setStyle", HTML, {}]])
+    expect(colourAt(renderer, ...at)).toBe(green)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("follows the hover of the body", () => {
+    const renderer = mount({}, { backgroundColor: "#ff0000", hover: { backgroundColor: "#0000ff" } }, [])
+    const rest = colourAt(renderer, ...at)
+    renderer.nativeSimulateMouseMove(...at)
+    renderer.flush()
+    const hovered = colourAt(renderer, ...at)
+    expect(hovered).not.toBe(rest)
+    renderer.nativeSimulateMouseMove(-10, -10)
+    renderer.flush()
+    expect(colourAt(renderer, ...at)).toBe(rest)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
+  it("keeps painting a root's own background when a hover of the body is the only change", () => {
+    const renderer = mount({ backgroundColor: "#00ff00" }, { backgroundColor: "#ff0000", hover: { backgroundColor: "#0000ff" } }, [])
+    const rest = colourAt(renderer, ...at)
+    renderer.nativeSimulateMouseMove(...at)
+    renderer.flush()
+    expect(colourAt(renderer, ...at)).not.toBe(rest)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+})
