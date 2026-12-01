@@ -46,14 +46,16 @@ export class EntryScroll {
   /**
    * The document arrived at this entry. In `auto` mode the viewport goes to the saved position in the next frame, which is
    * after `popstate` was heard and the mutations its handlers made are applied, and a position beyond the range is clamped
-   * there, as a `scrollTo` is.
+   * there, as a `scrollTo` is. The mode is read again in that frame: a handler of `popstate` that sets `manual` takes the
+   * restoration back.
    */
   restore(): void {
-    if (this.mode !== "auto" || this.position === undefined) return
+    if (this.position === undefined) return
     const position = this.position
     const viewport = globalWindow()
     const handle = viewport.requestAnimationFrame(() => {
       pending = undefined
+      if (this.mode !== "auto") return
       viewport.scrollTo({ left: position.left, top: position.top, behavior: "instant" })
     })
     pending = { handle, entry: this }

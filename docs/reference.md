@@ -5773,7 +5773,7 @@ browser (`@solidjs/router`, TanStack Router, React Router) runs unchanged on the
   starts with the mode of the one before it. Each entry also keeps the scroll position of the document (`<html>`'s `scrollLeft` and
   `scrollTop`, see [Document scrolling](#document-scrolling)) it was left at, saved when `pushState`, a traversal or a fragment
   navigation leaves it and when `replaceState` replaces it. A traversal to an `auto` entry scrolls the document there in the next frame, after
-  `popstate` and the mutations its handlers made; a `manual` entry is not scrolled. The history is the first
+  `popstate` and the mutations its handlers made; a `manual` entry is not scrolled, and the mode is read in that frame, so a `popstate` handler that sets `manual` takes the restoration back and one that sets `auto` gives it. The history is the first
   window's, so it is that window's document that is saved and restored.
 - **`back()`, `forward()` and `go(n)` traverse in a later task**, not synchronously, and `n` counts from the entry that is
   current when the task runs. Past either end they do nothing. A traversal fires `popstate` with the entry's `state`,

@@ -177,6 +177,33 @@ describe.skipIf(!hasNativeTestRenderer)("history.scrollRestoration", () => {
     }
   })
 
+  it("restores nothing when a handler of popstate sets manual, and restores when one sets auto", async () => {
+    const page = open()
+    try {
+      scrollTo(page, 200)
+      history.pushState(null, "", "/b")
+      scrollTo(page, 0)
+      window.onpopstate = () => {
+        history.scrollRestoration = "manual"
+      }
+      await go(page, -1)
+      expect(offset(page)).toBe(0)
+
+      // The entry traversed to is in manual mode now, and a handler sets it back before the frame that restores it.
+      scrollTo(page, 40)
+      history.pushState(null, "", "/c")
+      scrollTo(page, 0)
+      window.onpopstate = () => {
+        history.scrollRestoration = "auto"
+      }
+      await go(page, -1)
+      expect(offset(page)).toBe(40)
+      noMismatches(page)
+    } finally {
+      page.detach()
+    }
+  })
+
   it("keeps the position of an entry replaceState replaces", async () => {
     const page = open()
     try {
