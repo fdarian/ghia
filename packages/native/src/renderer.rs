@@ -14184,11 +14184,13 @@ fn paragraph_content(
         // Text draws inside the boxes of its lines, and so does an atomic inline: they are the
         // boxes of the line. What a box around part of the text paints, an inline element in
         // the line, is not bounded by them, and neither is where the cursors and regions put
-        // their hitboxes. A focusable inline box is an anchor of no size and paints nothing of its own:
-        // its ring is one of the decorations.
+        // their hitboxes. A focusable inline box stays out: its anchor paints nothing, but its tab stop
+        // is recorded in a lifted cell when the paragraph is built and in the frame's own when it is
+        // culled, and a replay across the two differs under the retention verifier.
         let plain = inline_decorations.is_empty()
             && inline_cursors.is_empty()
             && inline_regions.is_empty()
+            && inline_focus.is_empty()
             && !insets.takes_space_along_the_line();
         let subtree = if plain {
             let mut subtree = crate::layout::cull::Subtree::of_text(
