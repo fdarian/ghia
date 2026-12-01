@@ -143,6 +143,12 @@ pub(crate) fn can_run_a_lift(style: &StyleDesc) -> bool {
     !crate::motion::transitions_only_colours(style)
 }
 
+/// Whether Motion (`motion`, `motionValues`, `layout`) can restyle the element in any way.
+pub(crate) fn runs_motion(element: &RetainedElement) -> bool {
+    let props = element.custom_props();
+    ["motion", "motionValues", "layout"].into_iter().any(|key| props.contains_key(key))
+}
+
 /// Whether the style the build lays out for an element may be other than the one it declares by anything but a
 /// hover that paints only: an animation, Motion (`motion`, `motionValues`, `layout`), a `var()` in a property
 /// that is not in `NON_LIFTING_KEYS` (one in a state block too: `holds_var_declarations_beyond`, since what it resolves to is not
@@ -157,8 +163,7 @@ pub(crate) fn can_run_a_lift(style: &StyleDesc) -> bool {
 /// which no declared style says (`can_run_a_lift`, and `Retain::can_be_patch_root` for the run that is). Nor is a `var()` in the
 /// duration, the timing function, the delay or the behavior (`TIMING_KEYS`), which Tailwind's `transition` holds.
 fn restyles_beyond_hover(element: &RetainedElement, style: Option<&StyleDesc>, hover: Option<bool>) -> bool {
-    let props = element.custom_props();
-    if ["motion", "motionValues", "layout"].into_iter().any(|key| props.contains_key(key)) {
+    if runs_motion(element) {
         return true;
     }
     style.is_some_and(|style| {

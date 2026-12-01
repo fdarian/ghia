@@ -77,6 +77,76 @@ pub(crate) fn creates_context(resolved: &Resolved, item: bool) -> bool {
     resolved.effect_group || resolved.transformed || resolved.content_visibility.contains()
 }
 
+/// Whether a `relative` or `absolute` element with `z-index: auto` (`resolved`) may be made the sink of what it holds that is
+/// lifted, as an element of `z-index: 0` is, without anything being painted or hit in another order.
+///
+/// CSS 2.1 Appendix E paints such an element in the step 8 of its context "as if it created a stacking context", except that
+/// its positioned descendants with a `z-index` of `auto` or 0, and its descendant contexts, take part in the list of the
+/// context around it, in tree order: which puts them right after the element, where they would be were it a context at 0. A
+/// descendant with another `z-index` goes to the step 2 or 9 of the context around, so only while none can have one
+/// ([`may_leave_z_zero`], [`may_form_context_alone`]) is the element one.
+///
+/// This is not [`creates_context`]: that is what an element is in CSS, and the walks that order the retained tree read it. What
+/// this decides is which context the lifted elements of a build are handed to, which nothing else reads; the flag is
+/// [`Div::stacking_context`] for the one and `Node::forms_context` for the other.
+pub(crate) fn is_context_candidate(resolved: &Resolved, item: bool) -> bool {
+    matches!(resolved.position, Position::Relative | Position::Absolute)
+        && resolved.z_index.is_none()
+        && !resolved.contents
+        && !creates_context(resolved, item)
+}
+
+/// Whether `element` alone, apart from what it holds, may be made a context under the rule of [`is_context_candidate`]: it is a
+/// candidate by its declared style, and no block that can be laid over that style gives it a `z-index`, a `visibility`, or
+/// a run of either, which would give it a `z-index` of its own where it does not declare one or end the lift of what it holds
+/// (a hidden element is a lift barrier, `Window::with_lift_barrier`: nothing in it is lifted). The elements above it are the
+/// build's to say (`Inherited::visibility_set`): they are not part of a scan of the subtree.
+pub(crate) fn may_form_context_alone(
+    tree: &RetainedTree,
+    element: &RetainedElement,
+    colors: &ColorContext,
+    lengths: &LengthContext,
+) -> bool {
+    let Some(style) = element.style.as_deref() else {
+        return false;
+    };
+    let declared = Resolved::of_style(style, colors, lengths);
+    is_context_candidate(&declared, false)
+        && !is_forced_context(tree, element)
+        && !is_virtual_row(tree, element)
+        && !style.any_block(&|block| {
+            block.z_index.is_some()
+                || block.visibility.is_some()
+                || crate::css::var_substitution::holds_key(block, &["zIndex", "visibility", "position"])
+                || crate::motion::declares_animation(block)
+        })
+        && !crate::events::hover_paint::runs_motion(element)
+}
+
+/// Whether `element`, if it is lifted into the context it is in (or something below it that is not in a context of its own is),
+/// may sit at a `z-index` other than 0 in any state it is built in: it declares one in the style or in any block that can be laid
+/// over it (a state, a focus variant, an `@container` rule), declares one through a `var()`, is animated or moved by Motion
+/// (which can give it one: the keyframes are not known to a scan), or can have a run of a transition give it one. A run starts
+/// from a `z-index` that the style no longer declares, so a list that can match it counts when the element can be lifted at all
+/// (it is positioned in some state, or is an item) or declares any. `z-index: 0` is not one.
+pub(crate) fn may_leave_z_zero(tree: &RetainedTree, element: &RetainedElement) -> bool {
+    if crate::events::hover_paint::runs_motion(element) {
+        return true;
+    }
+    let Some(style) = element.style.as_deref() else {
+        return false;
+    };
+    let declares = |block: &StyleDesc| block.z_index.is_some() || crate::css::var_substitution::holds_key(block, &["zIndex"]);
+    style.any_block(&|block| {
+        block.z_index.is_some_and(|z| round_z(z) != 0)
+            || crate::css::var_substitution::holds_key(block, &["zIndex"])
+            || crate::motion::declares_animation(block)
+    }) || (crate::motion::can_transition_z_index(style)
+        && (style.any_block(&declares)
+            || style.any_block(&|block| block.position.is_some() || crate::css::var_substitution::holds_key(block, &["position"]))
+            || is_item(tree, element)))
+}
+
 /// The condition of zed's `Style::group_effect`: opacity below 1 or an animation of it that is
 /// current (`animating_opacity`: the element is a group at any opacity it samples, as Chrome's
 /// `will-change: opacity` layer, so its lift does not change with the value), a non-empty `filter` or
@@ -805,5 +875,68 @@ mod tests {
         assert!(forced(3));
         assert!(!forced(4));
         assert!(forced(5));
+    }
+
+    fn lone(json: &str) -> (RetainedTree, u64) {
+        let mut tree = RetainedTree::new();
+        for id in 1..=3 {
+            tree.create_element(id, "div".into());
+        }
+        tree.set_root(1);
+        tree.append_child(1, 2);
+        tree.append_child(2, 3);
+        tree.set_style_arc(2, Arc::new(serde_json::from_str(json).expect("a style")));
+        (tree, 2)
+    }
+
+    #[test]
+    fn only_a_relative_or_absolute_element_with_a_z_index_of_auto_is_a_candidate() {
+        let candidate = |position, z| is_context_candidate(&resolved(&style(position, z)), false);
+        assert!(candidate(Some("relative"), None));
+        assert!(candidate(Some("absolute"), None));
+        assert!(!candidate(None, None));
+        assert!(!candidate(Some("static"), None));
+        // Contexts already.
+        assert!(!candidate(Some("relative"), Some(0.0)));
+        assert!(!candidate(Some("fixed"), None));
+        assert!(!candidate(Some("sticky"), None));
+        let faded = StyleDesc { position: Some("relative".into()), opacity: Some(0.5), ..Default::default() };
+        assert!(!is_context_candidate(&resolved(&faded), false));
+    }
+
+    #[test]
+    fn an_element_may_leave_z_zero_by_any_block_a_run_or_a_var() {
+        let leaves = |json: &str| {
+            let (tree, id) = lone(json);
+            may_leave_z_zero(&tree, &tree.elements[&id])
+        };
+        assert!(!leaves(r#"{"position":"absolute"}"#));
+        assert!(!leaves(r#"{"position":"absolute","zIndex":0}"#));
+        assert!(!leaves(r#"{"position":"absolute","zIndex":0.4}"#));
+        assert!(!leaves(r#"{"position":"absolute","transition":"color 1s"}"#));
+        assert!(!leaves(r#"{"transition":"all 1s"}"#), "not positioned, and declares no z-index");
+        assert!(leaves(r#"{"position":"absolute","zIndex":1}"#));
+        assert!(leaves(r#"{"position":"absolute","zIndex":-1}"#));
+        assert!(leaves(r#"{"hover":{"zIndex":2}}"#));
+        assert!(leaves(r#"{"position":"absolute","transition":"all 1s"}"#));
+        assert!(leaves(r#"{"hover":{"position":"absolute"},"transition":"all 1s"}"#));
+        assert!(leaves(r#"{"zIndex":0,"transition":"all 1s"}"#));
+        assert!(leaves(r#"{"position":"absolute","animation":"rise 1s"}"#));
+    }
+
+    #[test]
+    fn a_context_candidate_alone_declares_no_z_index_visibility_or_run() {
+        let alone = |json: &str| {
+            let (tree, id) = lone(json);
+            may_form_context_alone(&tree, &tree.elements[&id], &ColorContext::root(Scheme::Light), &LengthContext::for_tests())
+        };
+        assert!(alone(r#"{"position":"relative"}"#));
+        assert!(alone(r#"{"position":"absolute","transition":"all 1s"}"#));
+        assert!(!alone(r#"{"position":"relative","zIndex":0}"#));
+        assert!(!alone(r#"{"position":"relative","active":{"zIndex":0}}"#));
+        assert!(!alone(r#"{"position":"relative","visibility":"visible"}"#));
+        assert!(!alone(r#"{"position":"relative","focus":{"visibility":"hidden"}}"#));
+        assert!(!alone(r#"{"position":"relative","animation":"rise 1s"}"#));
+        assert!(!alone(r#"{}"#));
     }
 }

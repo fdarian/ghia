@@ -8864,6 +8864,10 @@ pub(crate) struct Inherited {
     pub underline_offset: crate::css::text_underline_offset::TextUnderlineOffset,
     /// Computed `visibility` is hidden, which an unset one of a transition or motion starts from.
     pub visibility_hidden: bool,
+    /// An element above, or the one built, sets `visibility` (hidden or not): a hidden element is a lift barrier for everything
+    /// it holds, `visible` ones too, so what is below one is not lifted into a context above it. Where this is set no element is
+    /// made a context for what it lifts (`Retain::forms_pseudo_context`): paint would differ from the build before it.
+    pub visibility_set: bool,
     /// The multiplier of the computed `line-height` when it is unitless, which an unset one of a
     /// transition or motion starts from.
     pub line_height: Option<f64>,
@@ -8990,6 +8994,7 @@ impl Inherited {
             font_weight: crate::motion::INITIAL_FONT_WEIGHT,
             underline_offset: Default::default(),
             visibility_hidden: false,
+            visibility_set: false,
             line_height: None,
             underline_reach: 0.0,
             above_root: true,
@@ -9084,6 +9089,7 @@ impl Inherited {
             Some("visible") => self.visibility_hidden = false,
             _ => {}
         }
+        self.visibility_set |= style.visibility.is_some();
         match &style.line_height {
             Some(crate::css::line_height::LineHeight::Multiplier(multiplier)) => self.line_height = Some(*multiplier),
             Some(_) => self.line_height = None,
@@ -11409,7 +11415,8 @@ fn build_element_in(
                     | crate::layout::table::Part::ColumnGroup
             )
         );
-        let patch_root = ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths);
+        let patch_root =
+            ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set);
         let box_root = ctx.retain.makes_box_roots() && crate::layout::box_root::is_candidate(ctx.tree, known);
         let skip = ctx.retain.enter(crate::retain::Entry {
             id,
@@ -12612,10 +12619,25 @@ fn build_element_unpumped(
         style.is_some_and(|style| style.animating_opacity)
             || transform_runs(element, ctx.css_animations, ctx.css_transitions, ctx.motion_states, ctx.motion_values, ctx.now),
     );
+    // A `position` with `z-index: auto` that holds what it lifts as a context at 0 would (`Retain::forms_pseudo_context`). The
+    // guard is what is cheap and decides most elements, and all of it is the scan's to say again: it works out the same for a
+    // patch of the root and for the frame built whole.
+    let pseudo_context = !stacking_root
+        && !lift_absorbed
+        && crate::layout::stacking::is_context_candidate(&resolved, stacking_item)
+        && style.is_some_and(|style| style.visibility.is_none())
+        && ctx.retain.forms_pseudo_context(
+            tree,
+            id,
+            &ctx.inherited.colors,
+            &ctx.inherited.lengths,
+            ctx.inherited.visibility_set,
+        );
     ctx.retain.stacking(|| {
         (
             if lift_absorbed { None } else { crate::layout::stacking::lift_z(&resolved, stacking_item) },
             stacking_root
+                || pseudo_context
                 || focus_folded
                     .as_deref()
                     .is_some_and(|style| crate::layout::stacking::creates_context(&resolved, style.flex_or_grid_item)),
@@ -12708,7 +12730,7 @@ fn build_element_unpumped(
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 );
-                build_host_container(element, style, stacking_root, lift_absorbed, places_absolute, ctx, window, cx)
+                build_host_container(element, style, stacking_root || pseudo_context, lift_absorbed, places_absolute, ctx, window, cx)
             }
         }
         "virtual-list" => {
@@ -13192,7 +13214,7 @@ fn container_key(element: &crate::retained_tree::RetainedElement, ctx: &BuildCtx
 pub(crate) fn build_host_container(
     element: &crate::retained_tree::RetainedElement,
     style: Option<&StyleDesc>,
-    stacking_root: bool,
+    forced_context: bool,
     lift_absorbed: bool,
     places_absolute: bool,
     ctx: &mut BuildCtx,
@@ -13466,7 +13488,7 @@ pub(crate) fn build_host_container(
     });
     if crate::layout::stacking::forms_context(
         focus_folded.as_deref(),
-        stacking_root,
+        forced_context,
         &ctx.inherited.colors,
         &ctx.inherited.lengths,
     ) {

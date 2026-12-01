@@ -1466,6 +1466,17 @@ impl StyleDesc {
             || self.container_rules.as_ref().is_some_and(|rules| rules.any_style(|block| block.holds_var_declaration_where(wanted)))
     }
 
+    /// Whether `test` holds for the style or for any block that can be laid over it: a state (and what a
+    /// state holds), or an `@container` rule. For a property that no block may set, the answer is the same in
+    /// every state the element is built in.
+    pub(crate) fn any_block(&self, test: &dyn Fn(&StyleDesc) -> bool) -> bool {
+        test(self)
+            || crate::css::var_substitution::state_blocks(self)
+                .into_iter()
+                .any(|(_, state)| state.is_some_and(|state| state.any_block(test)))
+            || self.container_rules.as_ref().is_some_and(|rules| rules.any_style(|block| block.any_block(test)))
+    }
+
     /// Whether the style depends on the size of a query container: it has `@container` blocks
     /// or names a container unit.
     pub(crate) fn reads_containers(&self) -> bool {

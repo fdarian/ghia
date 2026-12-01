@@ -108,6 +108,7 @@ fn inherited_fingerprint(inherited: &Inherited) -> u64 {
         inherited.inert,
         inherited.pointer_events_none,
         inherited.visibility_hidden,
+        inherited.visibility_set,
         inherited.frameless,
         inherited.above_root,
         inherited.table.collapse,
@@ -867,8 +868,17 @@ struct PatchRootScan {
     /// lifting.
     lifts: bool,
     /// Something below is handed to a stacking context around the element, which the element does not form
-    /// (`Node::hands_lifts_out`): it is no patch root.
+    /// (`Node::hands_lifts_out`) and is not made one for (`pseudo_context`): it is no patch root.
     lifts_out: bool,
+    /// The element holds what is lifted below it as a stacking context at `z-index: 0` would, though it is a
+    /// `position` with `z-index: auto` that forms none: nothing in it can have another `z-index`
+    /// (`layout::stacking::is_context_candidate`). The build makes it the sink of what it lifts for as long as
+    /// nothing above it hides it (`Inherited::visibility_set`), which is the only thing that is not in the
+    /// subtree.
+    pseudo_context: bool,
+    /// Something below the element, in the context the element is in, may have a `z-index` other than 0, or the
+    /// element itself may (`layout::stacking::may_leave_z_zero`).
+    z_escapes: bool,
     /// Something below the element (not the element) is worth a root of its own (`Retain::worth`): a patch
     /// root records nothing inside it, so it would take that root from the frames.
     root_below: bool,
@@ -2566,7 +2576,9 @@ impl Retain {
     /// keyword gives or declares or follows a group, and one of:
     /// - it declares a hover that only paints, or holds an element that does, and lifts nothing out of it (`may_lift`)
     ///   unless it is a row of a list, which consumes what is lifted in it: a root that lifts is recorded as one that
-    ///   hands elements to the stacking context around, and the roots in it are recorded for it as they were;
+    ///   hands elements to the stacking context around, and the roots in it are recorded for it as they were. A `position`
+    ///   with `z-index: auto` whose subtree cannot have another `z-index` than 0 is made the context of what it lifts
+    ///   (`forms_pseudo_context`), and lifts nothing out of it, unless `hides_above` (`Inherited::visibility_set`);
     /// - it is a row of a virtual list, whatever its style: what a row holds is built whole already, as a patch root's is;
     /// - it holds no element that is worth a root of its own, lifts nothing, and nothing runs or sleeps in the window:
     ///   a patch root records nothing inside it, which for such an element changes nothing that was recorded (a unit
@@ -2578,6 +2590,7 @@ impl Retain {
         id: u64,
         colors: &crate::color::ColorContext,
         lengths: &crate::css::length::LengthContext,
+        hides_above: bool,
     ) -> bool {
         if !self.open || !self.planning || !self.makes_patch_roots {
             return false;
@@ -2592,10 +2605,28 @@ impl Retain {
         if crate::layout::stacking::is_virtual_row(tree, element) {
             return true;
         }
-        if scan.lifts_out || (scan.can_run_a_lift && self.runs_a_lift_in(tree, id)) {
+        let lifts_out = scan.lifts_out || (scan.pseudo_context && hides_above);
+        if lifts_out || (scan.can_run_a_lift && self.runs_a_lift_in(tree, id)) {
             return false;
         }
         scan.hovers || (self.quiet && !scan.root_below && (self.worth(scan.size, false) || costly(tree, element)))
+    }
+
+    /// Whether the element `id` is made the context of what is lifted in it, though its style forms none: a `position` with
+    /// `z-index: auto` in a subtree that a hover repaints, none of which can have a `z-index` other than 0
+    /// (`layout::stacking::is_context_candidate`; paint and hit order are those of a context at 0 by CSS 2.1 Appendix E). The
+    /// build flags the element for gpui and for its record with this, and the scan of a patch root takes it as a context in
+    /// the same way, so they cannot differ. Not decided by the state of the window: the same tree gives the same answer in
+    /// every pass.
+    pub(crate) fn forms_pseudo_context(
+        &mut self,
+        tree: &crate::retained_tree::RetainedTree,
+        id: u64,
+        colors: &crate::color::ColorContext,
+        lengths: &crate::css::length::LengthContext,
+        hides_above: bool,
+    ) -> bool {
+        !hides_above && self.scan_patch_root(tree, id, colors, lengths).pseudo_context
     }
 
     /// The elements that a run of an opacity, a transform or a filter lifts now, and no declared style does: what runs (`dynamic`)
@@ -2668,6 +2699,7 @@ impl Retain {
             .as_deref()
             .is_some_and(|style| crate::events::hover_paint::has_intrinsic_size(style) || crate::events::hover_paint::uses_groups(style));
         let mut root_below = false;
+        let mut z_escapes_below = false;
         let mut can_run_a_lift = element.style.as_deref().is_some_and(crate::events::hover_paint::can_run_a_lift);
         let mut size = 1;
         for child in crate::layout::generated::layout_children(tree, element).iter() {
@@ -2675,6 +2707,7 @@ impl Retain {
             hovers |= below.hovers;
             can_run_a_lift |= below.can_run_a_lift;
             lifted_below |= below.lifts;
+            z_escapes_below |= below.z_escapes;
             unfit |= below.unfit;
             root_below |= below.rooted;
             size += below.size;
@@ -2684,16 +2717,31 @@ impl Retain {
         }
         // Something that lifts is in the context of the element if it forms one: certain only if it does in every
         // state it is built in, so an element that might form one is judged as one that does not.
-        let forms_context =
-            lifted_below && crate::events::hover_paint::forms_context_in_every_state(element, hover_paints, colors, lengths);
-        let lifts_out = lifted_below && !forms_context;
+        let context_in_every_state = crate::events::hover_paint::forms_context_in_every_state(element, hover_paints, colors, lengths);
+        let forms_context = lifted_below && context_in_every_state;
+        // A `position` with `z-index: auto` is painted as a context at 0 when nothing it holds can have another `z-index`: what
+        // is below it is in its context and not in the one around it, and is no more lifted out of it. Only for a subtree that
+        // a hover repaints, where it makes a patch root: every `relative` box that holds an `absolute` one would otherwise change
+        // how it is recorded. Unfit subtrees hold a group, which a lifted element does not see past its context.
+        let pseudo_context = hovers
+            && lifted_below
+            && !context_in_every_state
+            && !z_escapes_below
+            && !unfit
+            && size <= PATCH_ROOT_MAX_ELEMENTS
+            && crate::layout::stacking::may_form_context_alone(tree, element, colors, lengths);
+        let lifts_out = lifted_below && !forms_context && !pseudo_context;
         let lifts = lifts_itself || lifts_out;
+        // An element that is a context in every state keeps the `z-index` of what is below it; its own is the context's around it.
+        let z_escapes = crate::layout::stacking::may_leave_z_zero(tree, element) || (z_escapes_below && !context_in_every_state);
         let scanned = if size > PATCH_ROOT_MAX_ELEMENTS {
             PatchRootScan {
                 hovers: false,
                 size: PATCH_ROOT_MAX_ELEMENTS + 1,
                 lifts,
                 lifts_out,
+                pseudo_context: false,
+                z_escapes: true,
                 root_below: true,
                 rooted: true,
                 unfit,
@@ -2701,7 +2749,7 @@ impl Retain {
             }
         } else {
             let rooted = root_below || self.worth(size, false) || costly(tree, element);
-            PatchRootScan { hovers, size, lifts, lifts_out, root_below, rooted, unfit, can_run_a_lift }
+            PatchRootScan { hovers, size, lifts, lifts_out, pseudo_context, z_escapes, root_below, rooted, unfit, can_run_a_lift }
         };
         self.patch_root_scans.insert(id, (element.subtree_revision, scanned));
         scanned
@@ -8037,6 +8085,158 @@ mod tests {
         assert!(!scan.lifts_out && !scan.lifts);
     }
 
+    /// The card `2` of `1 > 2 > (3, 4), 5`: a `relative` box that a hover repaints.
+    const POSITIONED_CARD: &str = r##"{"position":"relative","hover":{"backgroundColor":"#eee"}}"##;
+
+    fn vars_of(json: &str) -> crate::style::StyleDesc {
+        crate::css::var_substitution::parse(json.as_bytes()).expect("a style")
+    }
+
+    #[test]
+    fn a_relative_card_holds_what_is_lifted_in_it_while_nothing_in_it_can_have_a_z_index() {
+        let plain = || style_of("{}");
+        let card = || style_of(POSITIONED_CARD);
+        let held = |child: crate::style::StyleDesc| {
+            let scan = scan_of([(2, card()), (3, child), (4, plain())]);
+            assert!(scan.lifts, "the card lifts itself");
+            (scan.pseudo_context, scan.lifts_out)
+        };
+        // The badge is at `auto` or 0 in every state: it paints as it would in the card were it a context at 0.
+        for badge in [
+            r#"{"position":"absolute"}"#,
+            r#"{"position":"absolute","zIndex":0}"#,
+            r#"{"position":"absolute","zIndex":"auto"}"#,
+            r#"{"position":"relative","transition":"color 1s"}"#,
+            r#"{"position":"absolute","transition":"opacity 1s, transform 1s"}"#,
+            r#"{"position":"absolute","opacity":0.5}"#,
+            r#"{"position":"absolute","transform":"scale(1.1)"}"#,
+            r##"{"position":"absolute","hover":{"backgroundColor":"#eee"}}"##,
+        ] {
+            assert_eq!(held(style_of(badge)), (true, false), "{badge}");
+        }
+        // Another z-index is placed in the context around the card, below or above it.
+        for badge in [
+            r#"{"position":"absolute","zIndex":1}"#,
+            r#"{"position":"absolute","zIndex":-1}"#,
+            r#"{"position":"absolute","zIndex":0.6}"#,
+            // In a state, a variant or a container rule.
+            r##"{"position":"absolute","hover":{"zIndex":5}}"##,
+            r##"{"position":"absolute","focus":{"zIndex":5}}"##,
+            r##"{"position":"absolute","focusWithin":{"zIndex":5}}"##,
+            r##"{"position":"absolute","hover":{"backgroundColor":"#eee","hover":{"zIndex":5}}}"##,
+            r##"{"position":"absolute","groupHover":{"zIndex":5}}"##,
+            // Which a run gives it: an animation (its keyframes are not known), or a transition from one it left.
+            r#"{"position":"absolute","animation":"rise 1s"}"#,
+            r#"{"position":"absolute","active":{"animation":"rise 1s"}}"#,
+            r#"{"position":"absolute","transition":"all 1s"}"#,
+            r#"{"position":"absolute","transition":"z-index 1s"}"#,
+            r#"{"position":"absolute","zIndex":0,"transition":"all 1s"}"#,
+            r#"{"position":"absolute","transitionDuration":"1s"}"#,
+        ] {
+            assert_eq!(held(style_of(badge)), (false, true), "{badge}");
+        }
+        // A `var()` that may be a z-index, in the base style or in a state, and a transition list that is not known yet.
+        for badge in [
+            r#"{"position":"absolute","zIndex":"var(--z)"}"#,
+            r##"{"position":"absolute","hover":{"zIndex":"var(--z)"}}"##,
+            r#"{"position":"absolute","transition":"var(--list)"}"#,
+        ] {
+            assert_eq!(held(vars_of(badge)), (false, true), "{badge}");
+        }
+        // Motion can move any property of it.
+        let mut page = Units::new();
+        page.tree.set_style_arc(2, Arc::new(card()));
+        page.tree.set_style_arc(3, Arc::new(style_of(r#"{"position":"absolute"}"#)));
+        page.tree.set_style_arc(4, Arc::new(plain()));
+        let (colors, lengths) = (page.inherited.colors.clone(), page.inherited.lengths.clone());
+        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths).pseudo_context);
+        page.tree.set_custom_prop(3, "motion".to_string(), serde_json::json!({"animate": {"x": 1}}));
+        let scan = page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths);
+        assert!(!scan.pseudo_context && scan.lifts_out, "motion on the badge");
+    }
+
+    #[test]
+    fn a_relative_card_is_no_context_where_its_own_style_can_give_it_a_z_index_or_hide_what_it_holds() {
+        let plain = || style_of("{}");
+        let badge = || style_of(r#"{"position":"absolute"}"#);
+        let hover = r##""hover":{"backgroundColor":"#eee"}"##;
+        let held = |card: &str| scan_of([(2, style_of(card)), (3, badge()), (4, plain())]).pseudo_context;
+        for card in [r#"{"position":"relative","#, r#"{"position":"absolute","#] {
+            assert!(held(&format!("{card}{hover}}}")), "{card}");
+        }
+        for card in [
+            // Not positioned, or a context already.
+            format!("{{{hover}}}"),
+            format!(r#"{{"position":"static",{hover}}}"#),
+            format!(r#"{{"position":"fixed",{hover}}}"#),
+            format!(r#"{{"position":"relative","zIndex":2,{hover}}}"#),
+            format!(r#"{{"position":"relative","zIndex":0,{hover}}}"#),
+            format!(r#"{{"position":"relative","opacity":0.5,{hover}}}"#),
+            // A z-index or a visibility that a state, a run or a var() gives it.
+            format!(r#"{{"position":"relative","focus":{{"zIndex":2}},{hover}}}"#),
+            format!(r#"{{"position":"relative","active":{{"visibility":"hidden"}},{hover}}}"#),
+            format!(r#"{{"position":"relative","visibility":"visible",{hover}}}"#),
+            format!(r#"{{"position":"relative","animation":"rise 1s",{hover}}}"#),
+        ] {
+            assert!(!held(&card), "{card}");
+        }
+        let scan = scan_of([(2, vars_of(r##"{"position":"relative","zIndex":"var(--z)","hover":{"backgroundColor":"#eee"}}"##)), (3, badge()), (4, plain())]);
+        assert!(!scan.pseudo_context);
+        // A subtree of no hover is no patch root that this would make: the element is recorded as before.
+        let scan = scan_of([(2, style_of(r#"{"position":"relative"}"#)), (3, badge()), (4, plain())]);
+        assert!(!scan.pseudo_context && scan.lifts_out);
+        // Nothing lifted in it, nothing to hold.
+        let scan = scan_of([(2, style_of(POSITIONED_CARD)), (3, plain()), (4, plain())]);
+        assert!(!scan.pseudo_context && !scan.lifts_out);
+    }
+
+    #[test]
+    fn a_z_index_that_is_in_a_context_below_the_card_is_not_one_in_the_card() {
+        let plain = || style_of("{}");
+        let badge = |z: i32| style_of(&format!(r#"{{"position":"absolute","zIndex":{z}}}"#));
+        let held = |inner: &str, z: i32| {
+            // `1 > 2 > (3 > 6, 4), 5`: the card is 2, holding 3, which holds the badge 6.
+            let mut page = Units::new();
+            page.tree.create_element(6, "div".into());
+            page.tree.append_child(3, 6);
+            for (id, style) in [(2, style_of(POSITIONED_CARD)), (3, style_of(inner)), (4, plain()), (6, badge(z))] {
+                page.tree.set_style_arc(id, Arc::new(style));
+            }
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).pseudo_context
+        };
+        // The badge sorts in the context that 3 forms, in every state it is built in.
+        assert!(held(r#"{"opacity":0.5}"#, 5));
+        assert!(held(r#"{"position":"relative","zIndex":0}"#, 5));
+        assert!(held(r#"{"transform":"scale(1.1)"}"#, -3));
+        assert!(held(r##"{"opacity":0.5,"hover":{"backgroundColor":"#eee"}}"##, 5));
+        // The badge is in the card's context when 3 forms none, or only in some states.
+        assert!(!held(r#"{}"#, 5));
+        assert!(!held(r#"{"position":"relative"}"#, 5));
+        assert!(!held(r#"{"opacity":0.5,"active":{"opacity":1}}"#, 5));
+        assert!(!held(r#"{"opacity":0.5,"animation":"fade 1s"}"#, 5));
+        // 3 is a context at 0, but is lifted into the card at its own z-index, which it may not have.
+        assert!(!held(r#"{"position":"relative","zIndex":5}"#, 0));
+        assert!(!held(r#"{"opacity":0.5,"position":"relative","zIndex":5}"#, 0));
+        assert!(held(r#"{"opacity":0.5,"position":"relative","zIndex":0}"#, 5));
+        // The badge at 0 is held either way.
+        assert!(held(r#"{}"#, 0));
+    }
+
+    #[test]
+    fn an_element_that_hides_what_is_above_it_hands_its_lifts_to_the_context_around_it() {
+        let mut page = Units::new();
+        page.tree.set_style_arc(2, Arc::new(style_of(POSITIONED_CARD)));
+        page.tree.set_style_arc(3, Arc::new(style_of(r#"{"position":"absolute"}"#)));
+        let (colors, lengths) = (page.inherited.colors.clone(), page.inherited.lengths.clone());
+        assert!(page.retain.forms_pseudo_context(&page.tree, 2, &colors, &lengths, false));
+        // A lift barrier above it holds `visible` elements too, so what is lifted in the card is not lifted anywhere.
+        assert!(!page.retain.forms_pseudo_context(&page.tree, 2, &colors, &lengths, true));
+        page.frame(&[], false, |page| {
+            assert!(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false));
+            assert!(!page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, true));
+        });
+    }
+
     #[test]
     fn a_root_is_no_patch_root_while_a_run_that_lifts_is_current_in_it() {
         #[derive(Clone, Copy)]
@@ -8055,7 +8255,7 @@ mod tests {
             // Built whole, as the frame of a run's start or end is.
             [1, 2, 3].into_iter().for_each(|id| page.edit(id));
             page.frame(&[], false, |page| {
-                answers.push(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths));
+                answers.push(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false));
                 page.element(1, None, |page| {
                     assert!(!page.enter(2));
                     assert!(!page.enter(3));

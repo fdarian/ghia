@@ -599,6 +599,18 @@ pub(crate) fn transitions_only_colours(style: &StyleDesc) -> bool {
             .all(|(_, state)| state.is_none_or(declares_colour_transitions_only))
 }
 
+/// Whether a transition of `style`, or of a state style it holds, can run on `z-index`: its list names it or says `all`, or is
+/// not known yet or does not parse, which matches every property. A run is a `z-index` between the value it left and the one it
+/// goes to, which the style does not declare at the instant the run starts.
+pub(crate) fn can_transition_z_index(style: &StyleDesc) -> bool {
+    style.any_block(&|block| {
+        if holds_unknown_list(block) {
+            return true;
+        }
+        TransitionList::parse(block).map_or(true, |list| list.matching(PropKey::Style(AnimProp::ZIndex)).is_some())
+    })
+}
+
 /// Whether a change of the properties `changed` starts only transitions of colours under `style` and the state styles
 /// it holds: a transition starts for a property whose computed value changed and which the list matches
 /// (CSS Transitions, 3), so a list that names more than colours says nothing of a change that is only of colours. A list that
