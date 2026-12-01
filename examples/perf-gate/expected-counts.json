@@ -1474,7 +1474,7 @@
         "frameWork.replayedPrimitives": 7197
       },
       "scroll": {
-        "frameWork.paintedPrimitives": 3924,
+        "frameWork.paintedPrimitives": 3705,
         "frameWork.replayedPrimitives": 2701
       },
       "hover": {
@@ -1487,6 +1487,10 @@
       },
       "cold-mount": {
         "frameWork.paintedPrimitives": 1478,
+        "frameWork.replayedPrimitives": 0
+      },
+      "hover-transition": {
+        "frameWork.paintedPrimitives": 5918,
         "frameWork.replayedPrimitives": 0
       }
     },
