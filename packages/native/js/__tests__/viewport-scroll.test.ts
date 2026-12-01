@@ -32,6 +32,7 @@ function mount(html: Style, body: Style, content: Op[], verify = true) {
   renderer.setRetainEnabled(true)
   renderer.setRetainVerify(verify)
   renderer.setScrollbarStyle("overlay")
+  renderer.setPatchEnabled(true)
   renderer.applyBatch(
     encodeWireBatchForTest([
       ["createElement", HTML, "html"],
