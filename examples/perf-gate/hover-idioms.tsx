@@ -1,0 +1,114 @@
+import { For } from 'solid-js'
+
+// The perf gate's second fixture: the idioms an app author writes for a hover, one section each, in a column that does not
+// scroll. Every row is a fixed-size box and a coloured swatch, with no text, so the paint counts do not depend on what CoreText
+// returns. The styles are a stylesheet, as Tailwind emits them (class rules, `:hover` inside `@media (hover: hover)`, the
+// default transition list and its duration read from custom properties); editing it moves the counts in expected-counts.json.
+
+export const SECTION_NAMES = [
+  'baseline',
+  'positioned-child',
+  'positioned-child-static-row',
+  'transition-default',
+  'transition-all',
+  'listener',
+  'table-row',
+] as const
+export type SectionName = (typeof SECTION_NAMES)[number]
+
+export const ROWS_PER_SECTION = 12
+export const ROW_HEIGHT = 24
+export const SECTION_TOP = 20
+export const SECTION_LEFT = 10
+export const SECTION_PITCH = 180
+const SECTION_WIDTH = 176
+
+/** Tailwind v4's `transition` utility: the literal list, and the timing function and duration from variables. */
+const TAILWIND_TRANSITION_PROPERTY =
+  'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to, opacity, box-shadow, transform, translate, scale, rotate, filter, -webkit-backdrop-filter, backdrop-filter, display, content-visibility, overlay, pointer-events'
+
+const SHEET = `
+  :root { --default-transition-duration: 150ms; --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1) }
+  .section { position: absolute; top: ${SECTION_TOP}px; width: ${SECTION_WIDTH}px }
+  .row { height: ${ROW_HEIGHT}px; background-color: #FFFFFF }
+  .swatch { margin-left: 100px; width: 16px; height: 16px; border-radius: 8px; background-color: #2563EB }
+  .relative { position: relative }
+  .transition { transition-property: ${TAILWIND_TRANSITION_PROPERTY}; transition-timing-function: var(--tw-ease, var(--default-transition-timing-function)); transition-duration: var(--tw-duration, var(--default-transition-duration)) }
+  .transition-all { transition-property: all; transition-duration: 150ms; transition-timing-function: linear }
+  table { border-collapse: collapse }
+  td { box-sizing: border-box; width: 40px; height: ${ROW_HEIGHT}px; padding: 0; border: 1px solid #E4E4E7 }
+  .hover-bg { background-color: #FFFFFF }
+  @media (hover: hover) {
+    .hover-bg:hover { background-color: #E4E4E7 }
+  }
+`
+
+function swatchClass(section: SectionName): string {
+  return section === 'positioned-child' || section === 'positioned-child-static-row' ? 'swatch relative' : 'swatch'
+}
+
+function rowClass(section: SectionName): string {
+  switch (section) {
+    case 'positioned-child':
+      return 'row hover-bg relative'
+    case 'transition-default':
+      return 'row hover-bg transition'
+    case 'transition-all':
+      return 'row hover-bg transition-all'
+    default:
+      return 'row hover-bg'
+  }
+}
+
+function Rows(props: { section: SectionName }) {
+  const rows = Array.from({ length: ROWS_PER_SECTION }, (_, index) => index)
+  return (
+    <For each={rows}>
+      {() => (
+        <div class={rowClass(props.section)} onMouseEnter={props.section === 'listener' ? () => {} : undefined}>
+          <div class={swatchClass(props.section)} />
+        </div>
+      )}
+    </For>
+  )
+}
+
+function Table() {
+  const rows = Array.from({ length: ROWS_PER_SECTION }, (_, index) => index)
+  return (
+    <table>
+      <tbody>
+        <For each={rows}>
+          {() => (
+            <tr class="hover-bg">
+              <td />
+              <td />
+              <td />
+              <td />
+            </tr>
+          )}
+        </For>
+      </tbody>
+    </table>
+  )
+}
+
+/** The window's x of the left edge of a section's column. */
+export function sectionLeft(section: SectionName): number {
+  return SECTION_LEFT + SECTION_NAMES.indexOf(section) * SECTION_PITCH
+}
+
+export function HoverIdioms() {
+  return (
+    <div style={{ position: 'relative', width: '100%', height: '100%', backgroundColor: '#FFFFFF' }}>
+      <style>{SHEET}</style>
+      <For each={SECTION_NAMES}>
+        {(section) => (
+          <div class="section" style={{ left: `${sectionLeft(section)}px` }}>
+            {section === 'table-row' ? <Table /> : <Rows section={section} />}
+          </div>
+        )}
+      </For>
+    </div>
+  )
+}
