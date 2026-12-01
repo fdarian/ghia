@@ -678,7 +678,7 @@ What each item is, largest first:
    of it gpui's arenas.
 4. **ColorSync tables** (5 to 7 MB), from CoreAnimation colour-matching AppKit's layer contents on commit, and AppKit,
    Metal and CoreText (5 to 8 MB together): the same in any AppKit app.
-5. **Metal driver memory**, 4 to 8 MB of owned unmapped graphics: per device and pipeline, not per frame. The path intermediate and the pipelines of paths, shadows, underlines, surfaces and the effect passes (all but resample) are no longer made at window creation ([paint-and-transforms.md](paint-and-transforms.md#cost)).
+5. **Metal driver memory**, 4 to 8 MB of owned unmapped graphics: per device and pipeline, not per frame. The path intermediate and the pipelines of paths, shadows, underlines, surfaces and the effect passes (all but resample) are no longer made at window creation, but by the first frame that needs them or by a prewarm thread that starts with the device state ([paint-and-transforms.md](paint-and-transforms.md#cost)).
 6. **The polychrome atlas** starts at 1024 x 1024 (4 MiB) and the glyph atlas at 1 MiB. A smaller first texture would
    split sprites across textures and break batching, for 3 MB.
 7. **Malloc fragmentation**, (dirty + swapped) - allocated in the default zone: about 34 MB on music (the decoded images
