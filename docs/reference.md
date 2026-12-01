@@ -11340,7 +11340,9 @@ Counters you read off the renderer:
 - `getFrameWorkCounters()`: elements prepainted and painted by themselves (those in
   a culled subtree apart), and the scene primitives that painting inserted against
   the ones a replay put in again, and `boundsInserts`, the draw orders worked out with the
-  scene's bounds tree (a patched tick works out those of what it paints again), and
+  scene's bounds tree (a patched tick works out those of what it paints again), `bulkRuns` and
+  `bulkPrimitives`, the runs of sprites and underlines a translated replay put into the scene in one pass and the primitives
+  of those runs that showed, and
   `rasterizedGlyphs`, the glyphs rasterized because the atlas missed them (a glyph of a
   patched animation that a clip hides is not rasterized until it shows).
   `dormantTicks` counts the frame callbacks that carried the animations of culled content on without drawing.
