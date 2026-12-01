@@ -559,13 +559,6 @@ describe.skipIf(!hasNativeTestRenderer)("a restyle of the body or the root is ne
   const inBody = [200, 75] as const
   const belowBody = [200, 300] as const
 
-  /**
-   * A page that fits is recorded from its root down, as any page is, and a box in it is no unit of its own: a hover or a commit
-   * on it is a frame built whole. A page that scrolls leaves the root unrecorded (it is excluded as a scroller) and the box a
-   * unit, which is what the controls need: content that makes the document taller than the window, below the box.
-   */
-  const TALLER: Op[] = box(11, 600, "transparent")
-
   function live(html: Style, body: Style, content: Op[] = box(10, 50, "#999999")) {
     const renderer = mount(html, { height: 100, ...body }, content, false)
     renderer.setInlineDraws(false)
@@ -586,7 +579,7 @@ describe.skipIf(!hasNativeTestRenderer)("a restyle of the body or the root is ne
   }
 
   it("tries a hover that only paints on a box of the body, which the root does not paint (control)", () => {
-    const renderer = live({}, { backgroundColor: "#ff0000" }, [...box(10, 50, "#999999", { hover: { backgroundColor: "#0000ff" } }), ...TALLER])
+    const renderer = live({}, { backgroundColor: "#ff0000" }, box(10, 50, "#999999", { hover: { backgroundColor: "#0000ff" } }))
     const before = tried(renderer)
     renderer.nativeSimulateMouseMove(...inBox)
     renderer.drawFrame()
@@ -647,7 +640,7 @@ describe.skipIf(!hasNativeTestRenderer)("a restyle of the body or the root is ne
   })
 
   it("tries a commit that only changes the background of a box of the body (control)", () => {
-    const renderer = live({}, { backgroundColor: "#ff0000" }, [...box(10, 50, "#999999"), ...TALLER])
+    const renderer = live({}, { backgroundColor: "#ff0000" })
     const before = tried(renderer)
     commit(renderer, [["setStyle", 10, { height: 50, flexShrink: 0, backgroundColor: "#00ff00" }]])
     expect(shown(renderer, inBox)).toBe(GREEN)
