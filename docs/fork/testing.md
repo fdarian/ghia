@@ -450,6 +450,19 @@ Each scenario opens a window of its own and warms up before the span. The counts
 - **Skipping roots that were not replayed** was 7 ms of the cull-on frame and 170 ms of the cull-off one: a pan moves every clip, so the frame skipped about 400 roots, replayed 100 and built 300 late. This is [the retention gate](retention.md#the-retention-gate). Cull-on p50 / p95: 21.4 / 22.9 ms with `GPUIX_RETAIN_GATE_OFF=1`, 16.0 / 17.5 with the gate, 13.8 / 15.0 with `GPUIX_RETAIN_OFF=1`; cull-off 398 / 420 ms, 242 / 250, 226 / 239.
 - **A built frame costs more than it did.** With retention off the frame is 13.8 to 14.4 ms against about 10 at `555fa30a` (cull-off 226 against 144). A bisect found two steps, `1590f31c` (+1.6 ms: the style an element was painted with is read back for hit testing, with a `Resolved` record per element) and `4aad7d17` (+2.0 ms: `animate_style` returned `StyleDesc` by value), and `522e0531` (boxing it) took 3.5 ms of the two back. The rest is a slow rise, +0.1 ms per 10 commits, with no step above 0.8 ms: a profile of the frame today shows a flat 3.7 µs for each of the 1240 elements built, split 34% build, 23% layout, 18% prepaint, 20% paint, and the largest single items are `build_element_unpumped`'s 228 KB stack frame (12 `Option<StyleDesc>` locals, 1.6% in stack probes), `Resolved::of_style` computed four times for each element, `record_bounds` (two hash lookups and a 528 B copy for each element), and gpui's `taffy::Style::eq` in `reuse_node` (136 of 201 samples). None is a regression of its own; each pays for something that was added.
 
+### Startup with a cold shader cache
+
+On a first launch after an install or a macOS update the system's Metal shader cache for the app is empty, and every render pipeline state is compiled when the window asks for it; a benchmark that only ever runs warm hides that cost ([why the window builds its pipelines as it does](syncing-upstream.md#a-window-builds-the-pipelines-of-its-first-frame-together-and-the-rest-when-first-used-zed-gpui_applesrcmetal_rendererrs-build_eager_pipelines-deferredpipelines-start_prewarm-prepare_path_intermediate-metal_rendererdevice_staters-ensure_path_intermediate-zed-e14fa4f62d-f6309763f0-88eddbdf33)). The cache is per bundle id, so the app has to be a `.app` with one of its own (a bare binary shares the cache of every process without one), and cold is made by deleting that directory and nothing else, right before the launch:
+
+```bash
+C=$(getconf DARWIN_USER_CACHE_DIR)
+rm -rf "$C/<bundle id>"/com.apple.{metal,gpuarchiver,metalfe}
+```
+
+Never delete `$C/com.apple.metal`: it belongs to every process without a bundle id. The Metal compiler service stays running, so this is a cold cache with a warm compiler; idling for a minute first changes nothing. Alternate cold and warm launches of each variant over 12 rounds, 1.5 s apart, and report medians with the range, as the machine's load moves a single run by tens of milliseconds. Per launch, check that the directory was absent before a cold launch and present before a warm one, and that the shared directory's `functions.list` did not change.
+
+The tooling is in `~/.claude/notes/plans/ghia-cold-shader-cache-2026-12-01/`: `src/launcher.swift` (opens a bundle through LaunchServices, records the process start and the time its window is on screen, and quits it after a hold), `src/trace-pipe.m` (a dylib inserted with `DYLD_INSERT_LIBRARIES` that times every pipeline creation and marks the first drawables), `drive.sh` (the rounds for the two ghia-bench Mailbox bundles), and `ab/` (`drive-ab.sh`, `analyze-ab.py` and a tracer that also records the thread of each creation: the same rounds for several builds of one example, each in a bundle of its own).
+
 ## Driving a live window
 
 The API (`launch`, `connectTest`, `click`, `screenshot`, the clock) is in [docs/reference.md](../reference.md#let-an-agent-drive-the-app). What an agent running one has to do:

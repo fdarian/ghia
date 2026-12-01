@@ -678,7 +678,7 @@ What each item is, largest first:
    of it gpui's arenas.
 4. **ColorSync tables** (5 to 7 MB), from CoreAnimation colour-matching AppKit's layer contents on commit, and AppKit,
    Metal and CoreText (5 to 8 MB together): the same in any AppKit app.
-5. **Metal driver memory**, 4 to 8 MB of owned unmapped graphics: per device and pipeline, not per frame.
+5. **Metal driver memory**, 4 to 8 MB of owned unmapped graphics: per device and pipeline, not per frame. The path intermediate and the pipelines of paths, shadows, underlines, surfaces and the effect passes (all but resample) are no longer made at window creation, but by the first frame that needs them or by a prewarm thread that starts with the device state ([paint-and-transforms.md](paint-and-transforms.md#cost)).
 6. **The polychrome atlas** starts at 1024 x 1024 (4 MiB) and the glyph atlas at 1 MiB. A smaller first texture would
    split sprites across textures and break batching, for 3 MB.
 7. **Malloc fragmentation**, (dirty + swapped) - allocated in the default zone: about 34 MB on music (the decoded images
@@ -719,6 +719,7 @@ drew.
   vertices, atlas and path intermediate (zed `gpui_apple/src/metal_renderer/device_state.rs`). Owned unmapped graphics
   memory goes from 8.3 to 5.0 MB on the demo and 8.2 to 3.8 on the music clone at rest, 16.7 to 7.7 after the scroll.
   The one queue is also what makes the atlas's wait for the last submission cover every layer before it writes a tile.
+  The path intermediate is made by the first frame of any layer that draws a path, and every layer then resizes it.
 - **An overlay layer keeps two drawables**, the window's layer three. After the scroll the music clone held 15
   drawables (64.5 MB IOSurface at 1x) and holds 11 (47.3 MB); at rest the demo holds 8 or 9 (18.8 to 21.1 MB) instead of
   12 (28.1). Over the 120 s scroll, slots with no present (a gap over 1.5 x 13.3 ms) were 50 on main and 27 and 11 with
