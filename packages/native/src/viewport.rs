@@ -15,8 +15,8 @@
 //!
 //! `<html>` reads `<body>`'s style to build, and `<body>` reads `<html>`'s: a change of either
 //! rebuilds the other (`RetainedTree::settle_style_change`, `assign_style`), and a pointer state of
-//! either is never a patch's (`dispatcher::restyle`), because a patch repaints one element and the
-//! canvas is painted by the other.
+//! either is never a patch's (`dispatcher::restyle`), and a `<body>` that supplies the canvas is never a unit
+//! (`Retain::paints_for_parent`), because a patch repaints one element and the canvas is painted by the other.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -181,7 +181,7 @@ fn with_overflow(element: &RetainedElement, style: Option<&StyleDesc>, axes: Axe
 ///
 /// Both elements decide from what the root declares, so that they agree on who paints the canvas.
 pub(crate) fn used_style(
-    ctx: &BuildCtx,
+    ctx: &mut BuildCtx,
     element: &RetainedElement,
     style: Option<&StyleDesc>,
     own_custom: &CustomProperties,
@@ -214,6 +214,7 @@ pub(crate) fn used_style(
             if !canvas_is_the_body {
                 return new_axes.map(|axes| with_overflow(element, style, axes));
             }
+            ctx.retain.paints_for_parent();
             // The fill of the style the body is built with, which the animations, transitions and states of the
             // body have resolved, is what the root paints in the same frame (`paint_canvas`).
             let fill = style.filter(|style| has_background(style)).map(|style| style.resolved_fill(&ctx.inherited.colors, &ctx.inherited.lengths));

@@ -508,6 +508,9 @@ pub(crate) enum Refusal {
     LayoutAnimation,
     /// It holds more elements than a unit may.
     TooLarge,
+    /// It paints something that an element outside it paints (the canvas, see `viewport`): a patch of it alone leaves that
+    /// as it was.
+    PaintsForParent,
 }
 
 impl Refusal {
@@ -520,6 +523,7 @@ impl Refusal {
             Self::Scrolls => "Scrolls".to_owned(),
             Self::LayoutAnimation => "LayoutAnimation".to_owned(),
             Self::TooLarge => "TooLarge".to_owned(),
+            Self::PaintsForParent => "PaintsForParent".to_owned(),
         }
     }
 }
@@ -737,6 +741,8 @@ struct Node {
     paints_only: bool,
     /// The element is a table with collapsed borders, which paints the borders of its parts.
     collapsed_table: bool,
+    /// What the element is built with paints in another element, see [`Refusal::PaintsForParent`].
+    paints_for_parent: bool,
     /// Whether gpui was handed the element to record when it was left, and the overscan it was
     /// recorded with (`Recording::overscan`).
     wrapped: Option<Option<gpui::Pixels>>,
@@ -2501,7 +2507,7 @@ impl Retain {
         for index in (0..size).rev() {
             let node = &self.nodes[first + index];
             let excluded = node.exclusion.is_some_and(|reason| index == 0 || !parts_of_unit || reason != Exclusion::CollapsedTable);
-            if excluded || node.skipped.is_some() || node.vol.scroll != 0 {
+            if excluded || node.skipped.is_some() || node.vol.scroll != 0 || node.paints_for_parent {
                 return None;
             }
             let lifts_below = !node.forms_context && lifts[index];
@@ -3320,6 +3326,7 @@ impl Retain {
             skipped: None,
             paints_only: false,
             collapsed_table: false,
+            paints_for_parent: false,
             wrapped: None,
             forced_host: false,
             watches_relevance: false,
@@ -3819,6 +3826,13 @@ impl Retain {
         }
     }
 
+    /// The element being built is painted in part by an element outside it, so it is no unit: a patch repaints the unit alone.
+    pub(crate) fn paints_for_parent(&mut self) {
+        if let Some(node) = self.top() {
+            node.paints_for_parent = true;
+        }
+    }
+
     /// Whether the element is a containing block (anything but `position: static`) and whether it
     /// is absolutely positioned. The nodes of an absolute box are rewritten by gpui's layout
     /// against its containing block after they are requested, so a subtree can be kept only if
@@ -4019,6 +4033,9 @@ impl Retain {
         if !motion.paints_only {
             return Some(Refusal::LayoutAnimation);
         }
+        if node.paints_for_parent {
+            return Some(Refusal::PaintsForParent);
+        }
         if !unit_eligible {
             // The parts of a collapsed table are excluded for the table to paint over: what is.
             let below = if node.collapsed_table {
@@ -4189,6 +4206,7 @@ impl Retain {
             }
             let (epoch, token, holes) = (own.epoch, own.token, own.holes);
             let (unit_eligible, motion) = self.unit_facts(at, unit_clear, escaped_below);
+            let unit_eligible = unit_eligible && !node.paints_for_parent;
             let refusal = if node.exclusion == Some(Exclusion::CollapsedTable) {
                 self.table_refusal(at)
             } else if motion.dynamic & Dynamic::OWN != 0 {

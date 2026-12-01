@@ -72,10 +72,15 @@ const computed = (renderer: TestRenderer, id: number, property: string) => {
   throw new Error(`no ${property}`)
 }
 
-/** The colour, as hex, of the window pixel (x, y) in a screenshot. Reads 8-bit RGB or RGBA PNGs without interlacing. */
-function colourAt(renderer: TestRenderer, x: number, y: number): string {
+/**
+ * The colour, as hex, of the window pixel (x, y) in a screenshot. Reads 8-bit RGB or RGBA PNGs without interlacing.
+ * `captureScreenshot` refreshes the window and builds the frame whole, which hides what a frame that patched or replayed left
+ * out; `shown` reads the frame that was drawn last as it is (`captureShownFrame`).
+ */
+function colourAt(renderer: TestRenderer, x: number, y: number, shown = false): string {
   const path = join(mkdtempSync(join(tmpdir(), "viewport-shot-")), "shot.png")
-  renderer.captureScreenshot(path)
+  if (shown) renderer.captureShownFrame(path)
+  else renderer.captureScreenshot(path)
   const png = readFileSync(path)
   const width = png.readUInt32BE(16)
   const channels = png[25] === 6 ? 4 : 3
@@ -352,6 +357,29 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     expect(body.end).toBe(root.end)
     noMismatches(body.renderer)
     for (const { renderer } of [body, root]) renderer.dispose()
+  })
+
+  // Not under the verifier: after a patch it draws the frame again whole and shows that one, which hides what the patch left.
+  it("paints the fade of the body's background on the canvas in a tick, which is not a patch of the body", () => {
+    const transition = "background-color 400ms linear"
+    const renderer = mount({}, { backgroundColor: "#ff0000", transition, height: 100 }, [], false)
+    apply(renderer, [["setStyle", BODY, { backgroundColor: "#0000ff", transition, height: 100 }]])
+    renderer.setInlineDraws(false)
+    renderer.drawFrame()
+    const patched = renderer.getPatchCounters().patchedFrames
+    renderer.clockAdvance(200)
+    renderer.drawFrame()
+    // The root paints the canvas and the body paints none: a patch of the body would leave the canvas as it was.
+    expect(renderer.getPatchCounters().patchedFrames).toBe(patched)
+    // Below the body, where only the canvas paints.
+    const middle = colourAt(renderer, 200, 300, true)
+    expect(middle).not.toBe("ff0000")
+    expect(middle).not.toBe("0000ff")
+    expect(colourAt(renderer, 200, 300)).toBe(middle)
+    renderer.clockAdvance(300)
+    renderer.drawFrame()
+    expect(colourAt(renderer, 200, 300, true)).toBe("0000ff")
+    renderer.dispose()
   })
 
   it("follows the hover of the body", () => {
