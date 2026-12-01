@@ -8,7 +8,7 @@
  */
 
 import fs from "fs"
-import React from "react"
+import React, { useEffect, useState } from "react"
 import { describe, expect, it } from "vitest"
 import { createTestRoot, hasNativeTestRenderer } from "../testing"
 import { SHOTS_DIR } from "./test-utils.js"
@@ -28,29 +28,70 @@ type Kind = "list" | "column"
 /** A paint-only hover, one that changes the padding, one that has a `pointerenter` listener, and a paint-only one that gives a row with no background its first. */
 type Hover = "paint" | "padding" | "listener" | "bare"
 
-function Row({ index, hover, onEnter }: { index: number; hover: Hover; onEnter: () => void }) {
+/**
+ * What a script does about the pointer entering a row, over a paint-only hover: nothing (`none`), an `onMouseEnter` that
+ * does nothing, one that writes a style that only paints, one that makes the row taller, and a `mouseover` listener on
+ * the document that does nothing.
+ */
+type Script = "none" | "empty" | "paint" | "layout" | "document"
+
+const HOT_ROW_HEIGHT = ROW + 10
+
+function Row({
+  index,
+  hover,
+  onEnter,
+  script,
+  hot,
+  onMouseEnter,
+}: {
+  index: number
+  hover: Hover
+  onEnter: () => void
+  script: Script
+  hot: boolean
+  onMouseEnter: () => void
+}) {
   const refinement =
     hover === "padding" ? { backgroundColor: "#664422", paddingLeft: 8 } : { backgroundColor: "#664422" }
   return (
     <div
       testId={`row-${index}`}
       onPointerEnter={hover === "listener" ? onEnter : undefined}
+      onMouseEnter={script === "empty" || script === "paint" || script === "layout" ? onMouseEnter : undefined}
       style={{
         width: 150,
-        height: ROW,
+        height: hot && script === "layout" ? HOT_ROW_HEIGHT : ROW,
         flexShrink: 0,
         backgroundColor: hover === "bare" ? undefined : index % 2 === 0 ? "#223344" : "#334455",
         borderBottom: "1px solid #112233",
         hover: refinement,
       }}
     >
-      <div style={{ color: "#ffffff" }}>{`row-${index}`}</div>
+      <div style={{ color: hot && script === "paint" ? "#ffcc00" : "#ffffff" }}>{`row-${index}`}</div>
     </div>
   )
 }
 
-function Page({ kind, hover, onEnter }: { kind: Kind; hover: Hover; onEnter: () => void }) {
-  const rows = Array.from({ length: COUNT }, (_, index) => <Row key={index} index={index} hover={hover} onEnter={onEnter} />)
+function Page({ kind, hover, onEnter, script }: { kind: Kind; hover: Hover; onEnter: () => void; script: Script }) {
+  const [hot, setHot] = useState(-1)
+  useEffect(() => {
+    if (script !== "document") return
+    const listener = () => {}
+    document.addEventListener("mouseover", listener)
+    return () => document.removeEventListener("mouseover", listener)
+  }, [script])
+  const rows = Array.from({ length: COUNT }, (_, index) => (
+    <Row
+      key={index}
+      index={index}
+      hover={hover}
+      onEnter={onEnter}
+      script={script}
+      hot={hot === index}
+      onMouseEnter={script === "empty" ? () => {} : () => setHot(index)}
+    />
+  ))
   if (kind === "column") {
     return (
       <div testId="column" style={{ width: 200, height: 100, flexDirection: "column", overflow: "hidden" }}>
@@ -71,9 +112,9 @@ function Page({ kind, hover, onEnter }: { kind: Kind; hover: Hover; onEnter: () 
   )
 }
 
-function open(kind: Kind, hover: Hover, entered: string[] = []) {
+function open(kind: Kind, hover: Hover, entered: string[] = [], script: Script = "none") {
   const root = createTestRoot({ width: 300, height: 200 })
-  root.render(<Page kind={kind} hover={hover} onEnter={() => entered.push("enter")} />)
+  root.render(<Page kind={kind} hover={hover} onEnter={() => entered.push("enter")} script={script} />)
   root.renderer.dispatchNativeEvents()
   root.renderer.flush()
   root.renderer.setA11yActive(false)
@@ -129,14 +170,14 @@ const WAY = [20, 55, 95, 55, 20, 95, 20]
  * makes the screen reader of the test window flip, which a patch frame cannot follow, so the frames in between
  * are not read.
  */
-function crossing(kind: Kind, hover: Hover, patch: boolean) {
+function crossing(kind: Kind, hover: Hover, patch: boolean, script: Script = "none") {
   const entered: string[] = []
   const frames = []
   const patchedLast: boolean[] = []
   let patches
   let mismatches = 0
   for (let steps = 1; steps <= WAY.length; steps++) {
-    const { renderer, unmount } = open(kind, hover, entered)
+    const { renderer, unmount } = open(kind, hover, entered, script)
     try {
       renderer.setPatchEnabled(patch)
       // The first frames record the rows; the way goes over them once to have them recorded with a hover style.
@@ -158,8 +199,8 @@ function crossing(kind: Kind, hover: Hover, patch: boolean) {
 }
 
 /** What patching did over `ys`, the pointer moving across the rows after the way once. */
-function patched(kind: Kind, ys: number[], patch = true, hover: Hover = "paint") {
-  const { renderer, unmount } = open(kind, hover)
+function patched(kind: Kind, ys: number[], patch = true, hover: Hover = "paint", script: Script = "none") {
+  const { renderer, unmount } = open(kind, hover, [], script)
   try {
     renderer.setPatchEnabled(patch)
     for (const y of WAY) move(renderer, 20, y)
@@ -211,7 +252,9 @@ describeNative("a hover that only paints", { timeout: TIMEOUT }, () => {
       expect(on.frames).toEqual(off.frames)
       expect(on.entered.length).toBeGreaterThan(0)
       expect(on.entered).toEqual(off.entered)
-      expect(ticks(on.patches), "a hover that a script hears is a frame").toBe(0)
+      expect(ticks(on.patches), "a hover that a script hears is a tick like any other").toBeGreaterThan(0)
+      expect(ticks(off.patches)).toBe(0)
+      if (!verifying) expect(on.patchedLast.slice(1).every(Boolean), String(on.patchedLast)).toBe(true)
     })
   }
 
@@ -272,6 +315,57 @@ describeNative("a hover that only paints", { timeout: TIMEOUT }, () => {
       const on = crossing(kind, "paint", true)
       expect(on.frames).toEqual(crossing(kind, "paint", false).frames)
       if (!verifying) expect(on.patchedLast.slice(1).every(Boolean), String(on.patchedLast)).toBe(true)
+    })
+  }
+})
+
+describeNative("a hover that a script hears", { timeout: TIMEOUT }, () => {
+  const crossings = [55, 95, 55, 20, 95, 20]
+
+  for (const kind of ["list", "column"] as const) {
+    for (const script of ["empty", "document"] as const) {
+      unverified(`is a patched frame for each crossing when the handler does nothing (${script}), in a ${kind}`, () => {
+        const on = patched(kind, crossings, true, "paint", script)
+        expect(on.patchedFrames).toBe(crossings.length)
+        expect(on.declines + on.unpatchable).toBe(0)
+        expect(on.painted, "no frame is built whole").toBe(0)
+      })
+
+      it(`draws what patching off draws when the handler does nothing (${script}), in a ${kind}`, () => {
+        const on = crossing(kind, "paint", true, script)
+        expect(on.frames).toEqual(crossing(kind, "paint", false, script).frames)
+        expect(on.mismatches).toBe(0)
+        expect(on.frames[0].picture).not.toEqual(on.frames[1].picture)
+      })
+    }
+
+    unverified(`patches the commit of a handler that only paints, in a ${kind}`, () => {
+      const on = patched(kind, crossings, true, "paint", "paint")
+      expect(on.patchedFrames).toBeGreaterThanOrEqual(crossings.length)
+      expect(on.painted, "no frame is built whole").toBe(0)
+    })
+
+    it(`draws what patching off draws when the handler only paints, in a ${kind}`, () => {
+      const on = crossing(kind, "paint", true, "paint")
+      expect(on.frames).toEqual(crossing(kind, "paint", false, "paint").frames)
+      expect(on.mismatches).toBe(0)
+      // The last step enters a row the handler wrote to: its text is not what an empty handler leaves.
+      expect(on.frames.at(-1).picture).not.toEqual(crossing(kind, "paint", true, "empty").frames.at(-1).picture)
+    })
+
+    it(`draws what patching off draws when the handler lays out, in a ${kind}`, () => {
+      const on = crossing(kind, "paint", true, "layout")
+      expect(on.frames).toEqual(crossing(kind, "paint", false, "layout").frames)
+      expect(on.mismatches).toBe(0)
+      // The row the pointer entered last is taller than the others.
+      const last = on.frames.at(-1).boxes
+      const heights = Object.values(last).map((box: { height: number }) => box.height)
+      expect(heights).toContain(HOT_ROW_HEIGHT)
+    })
+
+    unverified(`builds a frame whole for a handler that lays out, in a ${kind}`, () => {
+      const on = patched(kind, crossings, true, "paint", "layout")
+      expect(on.painted, "the commit that lays out is built whole").toBeGreaterThan(0)
     })
   }
 })

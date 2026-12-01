@@ -809,8 +809,10 @@ A scroll does not ask whether a hover would paint or restyle: the hover under a 
 (`restyle` true: a press that changes `:active`, a hover that is not paint-only), since a frame built whole draws them, and keeps
 them in `PointerState::paint_pending` for the tick. The four places that deliver an input (the deferred move through `submit`,
 a press, a release and a file drag in `events/listeners.rs`) ask the window for a tick, `Window::request_tick`, where they used
-to notify the view. A hover whose boundary events have a listener (on the path of the element, or on `window`) is `Whole`: the
-script may answer it, and the frame it asks for is built whole as before.
+to notify the view. A listener for the boundary events (`mouseenter`, `mouseover`, `pointerenter`, on the path of the element or on
+`window`) does not make the hover `Whole`: the frame never waits for the handler (the view is notified, and the events go to JS
+without blocking), so what the handler writes arrives as any commit does, as a commit patch when it only paints and a frame built whole
+when it lays out (see [Commit patches](#commit-patches)).
 
 The tick is drawn by a patch frame if the patcher takes it and by a frame built whole in the same draw if it does not (the
 window is dirty and the view renders, as for any tick), so a decline for any reason still shows the hover: the frame takes the
@@ -1787,13 +1789,13 @@ A wheel over a list moves the rows under a pointer that stays, so the row under 
 that: a scroll marks it dirty and it is recomputed when the scroll ends (500 ms after the last tick of a mouse wheel, 100 ms after a
 trackpad lift) or after a build that changed the page, as in Chrome ([scroll.md](scroll.md#the-hover-under-a-still-pointer)). So `Hover`
 holds a translate only for a pointer that moved, and a wheel under a still pointer is a translate whatever the rows have for a hover (a
-paint, a layout, a listener); the rows' hover is not asked of the owner.
+paint, a layout); the rows' hover is not asked of the owner.
 
 - **Who paints the hover.** The frame that translates the rows has the hover of the frame before. When the scroll ends the window follows the
   hover (`events/hover_after_scroll.rs`): it finds the row the pointer is over now and asks for a tick, which the draw after takes as any
   hover that paints: `Retain::preview` names the row that lost the hover and the row that got it, `Window::patch_blocker` accepts them (a
   row a translate moved keeps its unit, and a patch of it is painted in its region and rewrites its recording), and gpui writes the two
-  rows' primitives where the translate left them. A hover a listener hears, or one that restyles by more than paint, is a frame built whole
+  rows' primitives where the translate left them. A hover that restyles by more than paint is a frame built whole
   then. `scroll-patch-hover.test.tsx` ends each scroll with `advanceTime(500)` and the frames it asks for.
 - **`Hover:Relocated` is a row gpui cannot paint in its region.** A frame built whole after a scroll replays the rows from the recordings
   made where they were, with a delta. Such a row is a patch unit where it stands, as a row a translate moved is: the patch of it paints in its
@@ -2149,7 +2151,7 @@ come at the frames a per-frame tick gives them, and `getAnimations()` reads the 
   (a background, a text, a border, a shadow, an outline); a colour a transition below inherits (colours only or not); what might lift
   (a list of colours does not, any other transition does); `motion::transitions_only_colours` and `Retain::land_patch` (what a patch found running
   is what ticks build again, and only the transition bit is taken). `events/dispatcher.rs`:
-  what a hover change names (a colour, an entered parent, `whileHover`, a group, `hasHover`), and what `dispatch` hands out as `paint` and as `restyle` (a listener, a layout hover, a press beside a paint one, an inline span).
+  what a hover change names (a colour, an entered parent, `whileHover`, a group, `hasHover`), and what `dispatch` hands out as `paint` and as `restyle` (a layout hover, a press beside a paint one, an inline span).
 - react `hover-transition-patch.test.tsx`: a row with `transition: background-color 200ms` (and one with `color` and `background-color`) and a
   hover background is a patched frame, none built whole and `sceneRebuilds` 0 (the test window draws the first tick of the run in the
   step of the hover, so the hover is 1 or 2), 12 patched ticks for the 192 ms before the end, one for the tick that ends it, none after, and
@@ -2167,8 +2169,8 @@ come at the frames a per-frame tick gives them, and `getAnimations()` reads the 
   `--x` and a colour that resolves to transparent are frames built whole that show the same.
 - react `hover-patch.test.tsx`: a paint-only hover, one that changes the padding and one that a `pointerenter` listener hears,
   over a virtual list and a plain column, cross the rows and back: the picture, the boxes, what is under the pointer and the cursor
-  are what patching off draws (also under the verifier, with 0 mismatches), a tick is asked for only by the first, and the listener
-  hears the same events; the paint hover is a patched frame for each crossing in a column and a list, none built whole, with
+  are what patching off draws (also under the verifier, with 0 mismatches), a tick is asked for by the first and the third (the
+  listener hears the same events as with patching off), and not by the padding hover; the paint hover is a patched frame for each crossing in a column and a list, none built whole, with
   `sceneRebuilds` at most 1 and `inPlacePrimitives` above 0; a `:has(:hover)` ancestor too big to be a root is `Hover` and a frame
   built whole, in a root it is patched; a group is a frame built whole, however small.
 - gpui `window/hover_patch_tests.rs`: a row recorded to be put elsewhere is patched where it was recorded and paints what the frame
