@@ -876,6 +876,9 @@ struct PatchRootScan {
     rooted: bool,
     /// Something in it has a size an intrinsic keyword gives, or declares or follows a group.
     unfit: bool,
+    /// A transition of the element or of something below it can run on more than a colour (`hover_paint::can_run_a_lift`):
+    /// the root is refused while a run that lifts is current in it (`Retain::runs_a_lift_in`).
+    can_run_a_lift: bool,
 }
 
 /// What a node adds up to with what is below it, filled in bottom-up when the build is done.
@@ -1264,6 +1267,11 @@ pub(crate) struct Retain {
     /// kept for its later passes and the pass that builds the frame again to compare it: what a root is judged by must
     /// not move between them, and a build that finishes moves it.
     quiet: bool,
+    /// The elements that a run of an opacity, a transform or a filter lifts, as the frame before left them: they run (`dynamic`),
+    /// are lifted by the last build and declare nothing that lifts them. Taken with `quiet`, for the same reason. A transition
+    /// list names such a property without any run being current, so it does not refuse a patch root; a run that is does
+    /// (`Retain::runs_a_lift_in`), for the element in it to be the unit of its own run that a patch root would suppress.
+    lift_runs: FxHashSet<u64>,
     #[cfg(test)]
     frame_log: Vec<bool>,
     /// Whether a frame skips the building of what the sources say did not change, and hands it
@@ -1545,6 +1553,7 @@ impl Retain {
             pass: 1,
             elements: 0,
             quiet: true,
+            lift_runs: FxHashSet::default(),
             #[cfg(test)]
             frame_log: Vec::new(),
             planning: enabled && !cfg!(test),
@@ -1769,6 +1778,7 @@ impl Retain {
         self.elements = sources.tree.elements.len();
         if sources.pass == 1 && !sources.reference {
             self.quiet = self.dynamic.is_empty() && self.dormant.is_empty();
+            self.lift_runs = self.lifting_runs(sources.tree);
         }
         self.backoff.resting = self.enabled && self.rests(&sources);
         #[cfg(test)]
@@ -2582,10 +2592,44 @@ impl Retain {
         if crate::layout::stacking::is_virtual_row(tree, element) {
             return true;
         }
-        if scan.lifts_out {
+        if scan.lifts_out || (scan.can_run_a_lift && self.runs_a_lift_in(tree, id)) {
             return false;
         }
         scan.hovers || (self.quiet && !scan.root_below && (self.worth(scan.size, false) || costly(tree, element)))
+    }
+
+    /// The elements that a run of an opacity, a transform or a filter lifts now, and no declared style does: what runs (`dynamic`)
+    /// was lifted by its last build (a `lift_z`, or `lift_run`, which a transform that a run keeps at every value sets) and
+    /// declares nothing that lifts it (`hover_paint::may_lift`; one that does is the scan's to refuse).
+    fn lifting_runs(&self, tree: &crate::retained_tree::RetainedTree) -> FxHashSet<u64> {
+        self.dynamic
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.records.get(id).is_some_and(|record| record.lift_run || record.lift_z.is_some())
+                    && tree
+                        .elements
+                        .get(id)
+                        .is_some_and(|element| !element.style.as_deref().is_some_and(crate::events::hover_paint::may_lift))
+            })
+            .collect()
+    }
+
+    /// Whether a run that lifts (`lift_runs`) is on the element `id` or below it. A root that holds one is no patch root: what
+    /// is built inside a patch root has no unit of its own (`begin_unit`), so the run would be built whole by every tick,
+    /// where an element outside one is a unit that the ticks patch. The run's own start is a frame built whole (it is no
+    /// paint), which leaves this set for the frame after.
+    fn runs_a_lift_in(&self, tree: &crate::retained_tree::RetainedTree, id: u64) -> bool {
+        self.lift_runs.iter().any(|run| {
+            let mut at = Some(*run);
+            while let Some(up) = at {
+                if up == id {
+                    return true;
+                }
+                at = tree.elements.get(&up).and_then(|element| element.parent);
+            }
+            false
+        })
     }
 
     /// What a subtree holds that a patch root is judged by: whether `id` or something below it declares a hover that
@@ -2624,10 +2668,12 @@ impl Retain {
             .as_deref()
             .is_some_and(|style| crate::events::hover_paint::has_intrinsic_size(style) || crate::events::hover_paint::uses_groups(style));
         let mut root_below = false;
+        let mut can_run_a_lift = element.style.as_deref().is_some_and(crate::events::hover_paint::can_run_a_lift);
         let mut size = 1;
         for child in crate::layout::generated::layout_children(tree, element).iter() {
             let below = self.scan_patch_root(tree, *child, colors, lengths);
             hovers |= below.hovers;
+            can_run_a_lift |= below.can_run_a_lift;
             lifted_below |= below.lifts;
             unfit |= below.unfit;
             root_below |= below.rooted;
@@ -2643,10 +2689,19 @@ impl Retain {
         let lifts_out = lifted_below && !forms_context;
         let lifts = lifts_itself || lifts_out;
         let scanned = if size > PATCH_ROOT_MAX_ELEMENTS {
-            PatchRootScan { hovers: false, size: PATCH_ROOT_MAX_ELEMENTS + 1, lifts, lifts_out, root_below: true, rooted: true, unfit }
+            PatchRootScan {
+                hovers: false,
+                size: PATCH_ROOT_MAX_ELEMENTS + 1,
+                lifts,
+                lifts_out,
+                root_below: true,
+                rooted: true,
+                unfit,
+                can_run_a_lift,
+            }
         } else {
             let rooted = root_below || self.worth(size, false) || costly(tree, element);
-            PatchRootScan { hovers, size, lifts, lifts_out, root_below, rooted, unfit }
+            PatchRootScan { hovers, size, lifts, lifts_out, root_below, rooted, unfit, can_run_a_lift }
         };
         self.patch_root_scans.insert(id, (element.subtree_revision, scanned));
         scanned
@@ -7906,7 +7961,6 @@ mod tests {
         assert!(!refused(scan_of([(2, style_of(&format!(r##"{{{faded},"hover":{{"backgroundColor":"#eee"}}}}"##))), (3, dot()), (4, plain())])));
         for restyled in [
             r#""animation":"fade-in 1s forwards""#,
-            r#""transition":"opacity 1s""#,
             r#""active":{"opacity":1}"#,
             r#""focus":{"opacity":1}"#,
             r#""focusWithin":{"opacity":1}"#,
@@ -7916,6 +7970,14 @@ mod tests {
             let scan = scan_of([(2, style_of(&format!("{{{faded},{restyled}}}"))), (3, dot()), (4, plain())]);
             assert!(refused(scan), "{restyled}: the opacity may not be the one the element is built with");
         }
+        // A transition list is no state: it lifts nothing until a run is current (`Retain::runs_a_lift_in`), so the opacity that is
+        // declared is the one the element is built with, and the scan says that the list could run one.
+        let scan = scan_of([(2, style_of(&format!(r#"{{{faded},"transition":"opacity 1s"}}"#))), (3, dot()), (4, plain())]);
+        assert!(!refused(scan) && scan.can_run_a_lift);
+        let scan = scan_of([(2, plain()), (3, style_of(r#"{"transition":"opacity 1s"}"#)), (4, plain())]);
+        assert!(!scan.lifts && !scan.lifts_out && scan.can_run_a_lift);
+        let scan = scan_of([(2, plain()), (3, style_of(r#"{"transition":"color 1s"}"#)), (4, plain())]);
+        assert!(!scan.can_run_a_lift);
         // A lifted child below an element with a state that is not a hover: it may form no context.
         let scan = scan_of([(2, style_of(r#"{"opacity":0.5,"active":{"opacity":1}}"#)), (3, dot()), (4, plain())]);
         assert!(scan.lifts_out);
@@ -7973,6 +8035,46 @@ mod tests {
         assert!(scan.lifts_out);
         let scan = scan_from(1, [(1, plain()), (2, plain()), (3, plain()), (4, plain()), (5, plain())]);
         assert!(!scan.lifts_out && !scan.lifts);
+    }
+
+    #[test]
+    fn a_root_is_no_patch_root_while_a_run_that_lifts_is_current_in_it() {
+        #[derive(Clone, Copy)]
+        enum Run {
+            None,
+            Lifts,
+            Colour,
+        }
+        let mut page = Units::new();
+        page.tree.set_style_arc(2, Arc::new(style_of(r##"{"backgroundColor":"#fff","hover":{"backgroundColor":"#eee"}}"##)));
+        // The list names an opacity, which lifts nothing until a run of it is current.
+        page.tree.set_style_arc(3, Arc::new(style_of(r#"{"transition":"all 1s"}"#)));
+        let (colors, lengths) = (page.inherited.colors.clone(), page.inherited.lengths.clone());
+        let mut answers = Vec::new();
+        for run in [Run::None, Run::None, Run::Lifts, Run::Lifts, Run::Lifts, Run::Colour, Run::None] {
+            // Built whole, as the frame of a run's start or end is.
+            [1, 2, 3].into_iter().for_each(|id| page.edit(id));
+            page.frame(&[], false, |page| {
+                answers.push(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths));
+                page.element(1, None, |page| {
+                    assert!(!page.enter(2));
+                    assert!(!page.enter(3));
+                    match run {
+                        Run::None => {}
+                        Run::Lifts => {
+                            page.retain.dynamic(Dynamic::Transition);
+                            page.retain.lift_run(true);
+                            page.retain.stacking(|| (Some(0), false));
+                        }
+                        Run::Colour => page.retain.dynamic(Dynamic::Transition),
+                    }
+                    page.retain.exit();
+                    page.retain.exit();
+                });
+            });
+        }
+        // A run is known from the frame that built it: the frame that starts one is built whole, and the root is judged again after it.
+        assert_eq!(answers, [true, true, true, false, false, false, true]);
     }
 
     #[test]

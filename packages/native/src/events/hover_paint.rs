@@ -127,9 +127,15 @@ pub(crate) fn may_lift(style: &StyleDesc) -> bool {
         || style.content_visibility.is_some()
 }
 
+/// Whether a transition of the element (or of a state of it) can run on more than a colour: an opacity or a transform that it
+/// runs lifts the element for as long as the run is current. The list is no reason to refuse a root, a run that is current is
+/// (`Retain::can_be_patch_root`).
+pub(crate) fn can_run_a_lift(style: &StyleDesc) -> bool {
+    !crate::motion::transitions_only_colours(style)
+}
+
 /// Whether the style the build lays out for an element may be other than the one it declares by anything but a
-/// hover that paints only: an animation, a transition that can run on more than a colour (one of colours only is run
-/// by a patch, as a hover that paints starts it), Motion (`motion`, `motionValues`, `layout`), a `var()` in a property
+/// hover that paints only: an animation, Motion (`motion`, `motionValues`, `layout`), a `var()` in a property
 /// that is not in `PAINT_KEYS` (one in a state block too: `holds_var_declarations_beyond`, since what it resolves to is not
 /// read before the build and could lift the element; a colour is checked against the custom properties when the hover
 /// happens, `vars_paint_only`), an `@container` block, a state variant other than `hover` and `hasHover`, or a `hover` or `hasHover` that is
@@ -137,6 +143,9 @@ pub(crate) fn may_lift(style: &StyleDesc) -> bool {
 /// caller's memo, not computed here: folding the states clones the style. Only a paint-only hover is ignored, since it
 /// never changes what an element lifts. A fold like the others can give the element an opacity, a
 /// transform or a context that it does not declare, or take one away.
+///
+/// A transition list is not here: a list that names an opacity or a transform lifts nothing until a run of one is current,
+/// which no declared style says (`can_run_a_lift`, and `Retain::can_be_patch_root` for the run that is).
 fn restyles_beyond_hover(element: &RetainedElement, style: Option<&StyleDesc>, hover: Option<bool>) -> bool {
     let props = element.custom_props();
     if ["motion", "motionValues", "layout"].into_iter().any(|key| props.contains_key(key)) {
@@ -148,7 +157,6 @@ fn restyles_beyond_hover(element: &RetainedElement, style: Option<&StyleDesc>, h
             || style.holds_var_declarations_beyond(&PAINT_KEYS)
             || (declares_hover && hover == Some(false))
             || crate::motion::declares_animation(style)
-            || !crate::motion::transitions_only_colours(style)
             || crate::css::var_substitution::state_blocks(style)
                 .into_iter()
                 .any(|(key, state)| state.is_some() && !matches!(key, "hover" | "hasHover"))
@@ -787,19 +795,22 @@ mod tests {
     }
 
     #[test]
-    fn a_transition_of_colours_does_not_make_an_element_restyle_beyond_a_hover() {
+    fn a_transition_list_does_not_make_an_element_restyle_beyond_a_hover() {
         let lifts = |json: &str| {
             let (tree, id) = tree_of(style(json));
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            may_lift_in_any_state(element, hover, &colors, &lengths)
+            (may_lift_in_any_state(element, hover, &colors, &lengths), can_run_a_lift(element.style.as_deref().expect("a style")))
         };
-        assert!(!lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee"}}"##));
-        // A list that names more than colours is what `restyles_beyond_hover` asks of an element, whatever a hover changes.
-        assert!(lifts(r##"{"backgroundColor":"#fff","transition":"all 1s","hover":{"backgroundColor":"#eee"}}"##));
-        assert!(lifts(r##"{"backgroundColor":"#fff","transition":"opacity 1s","hover":{"backgroundColor":"#eee"}}"##));
-        assert!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s, transform 1s","hover":{"backgroundColor":"#eee"}}"##));
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee"}}"##), (false, false));
+        // A list that names more than colours lifts nothing until a run of an opacity or a transform is current, which
+        // `Retain::can_be_patch_root` asks of what runs; the scan only says the list could.
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"all 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"opacity 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s, transform 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
+        // The lists of a state count, as they do for what a hover starts.
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee","transition":"all 1s"}}"##).1, true);
     }
 
     #[test]
