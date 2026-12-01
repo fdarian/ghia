@@ -219,7 +219,8 @@ describeNative("the card of these cases, with nothing moving in it", () => {
         const built = view.built()
         for (let frame = 0; frame < 6; frame++) view.renderer.flush()
         if (retained) expect(view.counters().hits - hits).toBe(6)
-        if (retained && !verifying) expect(view.built() - built).toBe(0)
+        // the window's <html> is excluded as a scroller, so it is the one element each idle frame builds (the body below it is a replayed root).
+        if (retained && !verifying) expect(view.built() - built).toBe(6)
         view.finish(false)
       } finally {
         view.unmount()

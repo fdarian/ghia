@@ -27,7 +27,8 @@ describeNative("a page of retained cards", () => {
       expect(counters().replays).toBeGreaterThan(before.replays)
       if (!verifying) {
         expect(counters().builds).toBe(before.builds)
-        expect(built() - builtBefore).toBe(0)
+        // Two frames, each building the window's <html> is excluded as a scroller, so it is the one element each idle frame builds (the body below it is a replayed root).
+        expect(built() - builtBefore).toBe(2)
       }
       expectWhatABuildShows("idle")
       finish()
