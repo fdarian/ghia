@@ -796,7 +796,7 @@ and a `var()` timing function; v3 the colours, `fill` and `stroke` with literal 
   operation and the hover is whole; a background keeps its quad (`keeps_background_quad` sees a held `backgroundColor`), so one that
   turns transparent is written over it. A value that does not resolve (a missing name, a text that is not a value of its property), a
   `background` that resolves to a gradient and any element on the path that declares a custom property under a state or an
-  `@container` block (it may be in that state, which the tree does not say) are whole, as is a state that declares or changes a `var()` in a property that is not a colour; a `var()` that reads the same in both states is patched as it was. A
+  `@container` block (it may be in that state, which the tree does not say) are whole, as is a state that declares or changes a `var()` in a property that is not a colour; a `var()` that reads the same in both states is patched as it was. A state whose only held declarations are of the duration, timing function, delay or behavior of a transition (Tailwind's `transition`) is judged as held, with no resolved copy (`var_substitution::resolves_only`); the build still resolves them for every element it builds that holds one (`build_element`, and `motion::resolve_vars` for the declared style), which is where `hover-transition-default` spends its `styleDescClones`. A
   commit that changes such a colour (`restyle_paints_of`) is still whole.
 
 **The ticks of the run.** The build of a patch's unit records nothing (`Retain::suspend`), so what it found running on each element
