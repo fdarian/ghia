@@ -190,11 +190,7 @@ export function assertPlacement(parent: Instance | undefined, child: Instance | 
 
 function syncEventListeners(container: Container, instance: Instance): void {
   const listeners = listenersOf(instance)
-  listeners.attach({
-    eventHandlers: container.eventHandlers,
-    renderer: container.renderer,
-    elementId: instance.nativeId,
-  })
+  listeners.attach({ eventHandlers: container.eventHandlers, renderer: container.renderer }, instance.nativeId)
   if (instance.elementType === "nativeview") syncNativeviewProps(container, instance.nativeId, instance.props as Record<string, unknown>)
   const record = instance.props as Record<string, unknown>
   for (const propName in record) {

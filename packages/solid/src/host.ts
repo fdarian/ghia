@@ -16,6 +16,7 @@ import {
   Text,
   defineScrollMembers,
   ElementListeners,
+  type ListenerSink,
   EVENT_PROP_NAMES,
   blurHostElement,
   eventTypesWithOverrides,
@@ -49,6 +50,7 @@ import {
   SentWrites,
   writePopoverAttribute,
   serializeCustomProp,
+  hasMotionValue,
   splitMotionStyle,
   styleFromCssText,
   syncMotionBindings,
@@ -142,6 +144,8 @@ export class HostRoot implements MotionBindingHost {
   readonly nativeRenderer: NativeRenderer
   readonly eventHandlers: EventHandlerMap
   readonly allocateId: () => number
+  /** What every element of the root attaches its listeners to. */
+  readonly listenerSink: ListenerSink
 
   /** The window's `<html>`: its native root. A child of this root only in that it is mounted through it. Made by `ensureDocumentElements`, which comes before anything reads it. */
   html!: HostElement
@@ -161,6 +165,7 @@ export class HostRoot implements MotionBindingHost {
     this.nativeRenderer = options.nativeRenderer
     this.eventHandlers = options.eventHandlers
     this.allocateId = options.allocateId
+    this.listenerSink = { eventHandlers: options.eventHandlers, renderer: options.mutations }
   }
 
   /** The app's top-level nodes: what `body` holds. */
@@ -601,10 +606,13 @@ function isConnected(node: HostNode): boolean {
   return treeRoot(node) !== null
 }
 
+/** The children of every text node, which has none: nothing can be inserted into a text node (`insertHostNode` takes elements, and the DOM API throws), so a push into this throws. */
+const NO_CHILDREN = Object.freeze([]) as unknown as HostNode[]
+
 export class HostText extends Text {
   readonly kind = "text" as const
   readonly [HOST_NODE] = true
-  readonly childList: HostNode[] = []
+  readonly childList: HostNode[] = NO_CHILDREN
   parent: HostContainer | null = null
   root: HostRoot | null = null
   nativeId = 0
@@ -846,17 +854,21 @@ export function setHostProperty(
     return
   }
   if (name === "style") {
-    const split = splitMotionStyle(styleObjectOf(value))
-    const next = split.style ?? {}
-    if (hasMutationObservers()) recordAttributeChanges(node, () => ["style"], () => node.setFrameworkStyle(next))
+    const written = styleObjectOf(value)
+    const split = hasMotionValue(written) ? splitMotionStyle(written) : undefined
+    const next = split ? (split.style ?? {}) : (written ?? {})
+    if (hasMutationObservers()) setFrameworkStyleObserved(node, next)
     else {
       node.setFrameworkStyle(next)
       bumpTreeVersion()
     }
-    node.motionValues = split.motionValues
+    node.motionValues = split?.motionValues
     if (node.root && node.mounted) {
       node.writeStyle()
-      syncMotionBindings(node.root, node.root.mutations, node.nativeId, node.motionValues, node.kind === "element" ? node.elementType : undefined, node.liveStyle)
+      // Nothing to bind and nothing bound before: `syncMotionBindings` would compare two absent bindings and return.
+      if (node.motionValues !== undefined || node.root.motionBindings.has(node.nativeId)) {
+        syncMotionBindings(node.root, node.root.mutations, node.nativeId, node.motionValues, node.kind === "element" ? node.elementType : undefined, node.liveStyle)
+      }
     }
     return
   }
@@ -879,14 +891,28 @@ export function setHostProperty(
   }
   if (name === "popover" && node.props.get(name) !== value) {
     // A showing popover whose prop changed closes, with its events, once the prop is stored and sent.
-    writePopoverAttribute(node, () => storeAndSyncProp(node, name, value))
+    writePopoverProp(node, name, value)
     return
   }
   storeAndSyncProp(node, name, value)
 }
 
+// The closures of these three live in functions of their own: a closure capturing a parameter makes JavaScriptCore allocate
+// a lexical environment on every call of the function that holds it, whether or not the branch runs.
+function setFrameworkStyleObserved(node: HostElement, next: StyleDesc): void {
+  recordAttributeChanges(node, () => ["style"], () => node.setFrameworkStyle(next))
+}
+
+function writePopoverProp(node: HostElement, name: string, value: HostPropertyValue): void {
+  writePopoverAttribute(node, () => storeAndSyncProp(node, name, value))
+}
+
+function storeHostPropObserved(node: HostElement, name: string, value: HostPropertyValue): void {
+  recordAttributeChanges(node, () => [name], () => storeHostProp(node, name, value))
+}
+
 function storeAndSyncProp(node: HostElement, name: string, value: HostPropertyValue): void {
-  if (hasMutationObservers()) recordAttributeChanges(node, () => [name], () => storeHostProp(node, name, value))
+  if (hasMutationObservers()) storeHostPropObserved(node, name, value)
   else {
     storeHostProp(node, name, value)
     bumpTreeVersion()
@@ -1008,12 +1034,14 @@ function mount(root: HostRoot, node: HostNode): void {
     node.sent.reset()
     node.writeStyle()
     if (node.motionValues) syncMotionBindings(root, root.mutations, node.nativeId, node.motionValues, node.elementType, node.liveStyle)
-    node.listeners.attach({ eventHandlers: root.eventHandlers, renderer: root.mutations, elementId: node.nativeId })
-    for (const [name, value] of node.props) {
-      syncAttribute(root, node, name, value)
-      if (!EVENT_PROP_NAMES.has(name) && customPropAllowed(node, name)) {
-        const serialized = serializeCustomProp(name, value)
-        if (node.sent.writesProp(name, serialized)) root.mutations.setCustomProp(node.nativeId, name, serialized)
+    node.listeners.attach(root.listenerSink, node.nativeId)
+    if (node.props.size > 0) {
+      for (const [name, value] of node.props) {
+        syncAttribute(root, node, name, value)
+        if (!EVENT_PROP_NAMES.has(name) && customPropAllowed(node, name)) {
+          const serialized = serializeCustomProp(name, value)
+          if (node.sent.writesProp(name, serialized)) root.mutations.setCustomProp(node.nativeId, name, serialized)
+        }
       }
     }
     if (node.elementType === "nativeview") syncNativeviewProps(root, node)

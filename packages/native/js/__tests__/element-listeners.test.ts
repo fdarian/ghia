@@ -13,14 +13,16 @@ function setup() {
   const native: Array<[number, string, boolean]> = []
   const make = (id: number) => {
     const listeners = new ElementListeners()
-    listeners.attach({
-      eventHandlers,
-      elementId: id,
-      renderer: {
-        setEventListener: (element, type, on) => native.push([element, type, on]),
-        flushMutations() {},
+    listeners.attach(
+      {
+        eventHandlers,
+        renderer: {
+          setEventListener: (element, type, on) => native.push([element, type, on]),
+          flushMutations() {},
+        },
       },
-    })
+      id
+    )
     return listeners
   }
   const dispatch = (type: string, path = [CHILD, PARENT]) => {
@@ -214,14 +216,16 @@ describe("ElementListeners", () => {
     listeners.setProp("click", () => calls.push("prop"))
     listeners.addEventListener("click", () => calls.push("listener"))
     expect(eventHandlers.size).toBe(0)
-    listeners.attach({
-      eventHandlers,
-      elementId: CHILD,
-      renderer: {
-        setEventListener: (element, type, on) => native.push([element, type, on]),
-        flushMutations() {},
+    listeners.attach(
+      {
+        eventHandlers,
+        renderer: {
+          setEventListener: (element, type, on) => native.push([element, type, on]),
+          flushMutations() {},
+        },
       },
-    })
+      CHILD
+    )
     dispatch("click")
     expect(calls).toEqual(["prop", "listener"])
     listeners.detach()
