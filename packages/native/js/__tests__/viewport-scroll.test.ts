@@ -732,12 +732,18 @@ describe.skipIf(!hasNativeTestRenderer)("a page that the root scrolls is replaye
     }
   }
 
-  it("builds nothing on a frame of a page that fits the window", () => {
+  it("builds the root alone on a frame of a page that fits the window, and replays the body", () => {
     built(5, (renderer, count) => {
-      const before = count()
-      renderer.flush()
-      renderer.flush()
-      expect(count() - before).toBe(0)
+      // The root is excluded as a scroller whether or not it has something to scroll: not excluded, a page that fits has a
+      // recorded, tracked scroll container for a root, and a hover or a commit on any box of it is built whole (the controls
+      // of "a restyle of the body or the root is never patched as a unit"). The body below it is a root and is replayed.
+      for (let frame = 0; frame < 3; frame++) {
+        const before = count()
+        const replays = renderer.getRetainedCounters().replays
+        renderer.flush()
+        expect(count() - before).toBe(1)
+        expect(renderer.getRetainedCounters().replays - replays).toBeGreaterThanOrEqual(1)
+      }
     })
   })
 
