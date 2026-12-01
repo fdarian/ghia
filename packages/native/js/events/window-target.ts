@@ -331,6 +331,35 @@ export class GpuixDocument<Element = unknown> extends Document {
     this.target.run(event, state, capture, phase, fail)
   }
 
+  readonly #onscroll: { handler: ((this: object, event: Event) => unknown) | null; listener: WindowEventListener | null } = {
+    handler: null,
+    listener: null,
+  }
+
+  /**
+   * The `onscroll` property: one listener, added when a handler is set and none is, calls the current one, and is
+   * removed when the handler is unset, as the HTML standard deactivates an event handler.
+   */
+  get onscroll(): ((this: object, event: Event) => unknown) | null {
+    return this.#onscroll.handler
+  }
+
+  set onscroll(value: unknown) {
+    const slot = this.#onscroll
+    slot.handler = typeof value === "function" ? (value as typeof slot.handler) : null
+    if (slot.handler === null) {
+      if (slot.listener !== null) this.removeEventListener("scroll", slot.listener)
+      slot.listener = null
+      return
+    }
+    if (slot.listener !== null) return
+    const listener: WindowEventListener = (event) => {
+      slot.handler?.call(this, event as unknown as Event)
+    }
+    slot.listener = listener
+    this.addEventListener("scroll", listener)
+  }
+
   /** @internal Whether anything listens for `selectionchange` on this document or its window. */
   listensForSelectionChange(): boolean {
     return this.hasListeners("selectionchange") || this.window.events.hasListeners("selectionchange")
