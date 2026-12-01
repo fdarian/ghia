@@ -1484,7 +1484,7 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
 | Cause (`held`) | It holds when |
 |---|---|
 | `NotRelocatable.entered` | a child culling left out (it was apart from the clip by the overscan) would not be apart at the new offset: it has to be built, so the frame is built whole and never paints it empty |
-| `NotRelocatable.unrooted` | the content painted an operation no root holds (a background on the box that holds the rows), or inserted a hitbox no root holds that is not a plain box under the scroller's clip (a hitbox of a plain element, such as the box that holds the rows, is moved by the shift) |
+| `NotRelocatable.unrooted` | the content painted an operation no root holds that is not a quad or a shadow under exactly the scroller's clip (text, a path, a sprite, an underline, a surface, a caret, a group or a quad under a mask or transform of its own), or inserted a hitbox no root holds that is not a plain box under the scroller's clip. A plain element's hitbox, quad and shadow (the box that holds the rows, a background behind them, a divider between them) are moved by the shift |
 | `NotRelocatable.nested` | a list or another scroller is inside the scroller |
 | `NotRelocatable.layered` | the scroller's children are painted in a stacking context of its own or in an order of its own, or hold a sticky or escaping box |
 | `NotRelocatable.noRun` | none of the content is a root |
@@ -1492,7 +1492,10 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
 - **Roots with differing z-indexes decline.** Roots that differ in `z-index` and are lifted into a stacking context outside the scroller are painted where that
   context paints them, ordered by it, so what a run left in the frame is not the recording's operations placed one after the other. The classifier calls such a frame
   eligible and the apply declines it as `Operations` at every tick (`applyDeclines`), so the frame is built whole. Not a cause of `held`; known, and not changed.
-- **The translate** writes the runs as a list's, then the hitboxes no root holds (`Hitbox::scrolled_by`: the box moved, the clip around it stays), the
+- **The translate** writes the runs as a list's, then the quads and shadows no root holds (`Window::loose_operations` finds them while the frame is classified; the
+  translate moves their bounds by the shift in place and leaves the mask, which is the scroller's clip, where it is: what the frame built at the new offset paints, in the
+  same place in the order; they are told to the damage ledger as the runs' operations are, before and after, so the pixel copy of the scroller sees where they went. One that
+  was clipped away before is moved too, as one that comes in is painted), the hitboxes no root holds (`Hitbox::scrolled_by`: the box moved, the clip around it stays), the
   scroller's `ScrollAnchoring` as its prepaint would leave it (`note_scrolled_in_place`: the anchor is dropped, the offset is the one the last step
   left, and the next layout picks another), the thumbs, the runs' hooks (`RetainedPhase::Scrolled`, which moves what the roots wrote into the
   registries), and tells the owner of the scroller (`InteractiveElement::on_scroll_translated(shift)`): Ghia's moves the boxes the build wrote for the
@@ -1526,7 +1529,8 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
   open around it (`Window::is_recording_any_relocation`): inside one the root's run holds it.
 
 Tests: zed `window/scroll_patch_div_tests.rs` (the translate is the frame built whole for the box that holds the rows, with a hitbox, rows in the flow,
-rows with no hitbox and rows not culled; each cause; the thumb; the verifier; the anchoring; the owner told), `scrollbar.rs`, `retain.rs`
+rows with no hitbox and rows not culled, and for a background behind the rows, dividers of 1 px between them and a box with a z-index
+(`a_box_that_paints_among_the_roots_moves_with_the_scroll`); each cause; the thumb; the verifier; the anchoring; the owner told), `scrollbar.rs`, `retain.rs`
 (`a_frame_that_only_moves_the_rows_of_a_list_asks_for_the_sources_a_tick_asks_for`; `a_translate_notes_the_scroller_it_moved_and_not_another_so_the_next_frame_finds_the_other_moved`),
 and react `scroll-patch-div.test.tsx` (every step a translate, pictures, boxes, hit points, clicks, `scroll` events and `scrollTop`, a culled child that comes
 into reach, the scrollbar, the verifier). A scroller inside a row that script moved: zed `a_scroller_inside_a_root_is_no_scroller_of_the_frame_shown` (the gate
