@@ -2210,6 +2210,7 @@ come at the frames a per-frame tick gives them, and `getAnimations()` reads the 
   it back is what patching off draws (also under the verifier, with 0 mismatches), and the row's hover after the run is a patch. `retain.rs`:
   `a_root_is_no_patch_root_while_a_run_that_lifts_is_current_in_it` (a run that lifts refuses the root from the frame after the one that built it until the frame after the one
   that ends it; a run of a colour does not), and the scan's `can_run_a_lift`.
+- react `hover-positioned-patch.test.tsx`: a `relative` card with an `absolute` badge (and variants: `zIndex: 0`, a colour transition, a nested context holding a `z-index: 5` box) is a patched frame for every hover, leave and overlap of the walk, and its pictures are those of patching off, of the same cards at `z-index: 0`, and of the build before it (`GHIA_SHOT_HASHES`); a badge at `z-index` 1 or -1, one with a hover, focus or `transition: all` that can give it one, and a card with a focus `z-index` are refused and show the same pictures.
 - react `hover-patch.test.tsx`: a paint-only hover, one that changes the padding and one that a `pointerenter` listener hears,
   over a virtual list and a plain column, cross the rows and back: the picture, the boxes, what is under the pointer and the cursor
   are what patching off draws (also under the verifier, with 0 mismatches), a tick is asked for by the first and the third (the
