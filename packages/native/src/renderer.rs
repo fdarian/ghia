@@ -11455,16 +11455,16 @@ fn build_element_in(
             forced: false,
         });
         if unit.is_none() {
-            // The root never is one: it scrolls the document, so an anchor of it would lay out and repaint the whole page
-            // for an edit that a box in it holds (`viewport` module docs).
-            let scrolls = crate::viewport::role_of(ctx.tree, known) != Some(crate::viewport::Role::Root)
-                && known.style.as_deref().is_some_and(|style| {
-                    let axes = crate::viewport::declared_axes(ctx.tree, known, crate::scroll::Axes::of(style));
-                    axes.x.scrolls_for_user() || axes.y.scrolls_for_user()
-                });
+            let own = known.style.as_deref().map_or(crate::scroll::Axes { x: crate::scroll::Overflow::Visible, y: crate::scroll::Overflow::Visible }, crate::scroll::Axes::of);
+            let axes = crate::viewport::declared_axes(ctx.tree, known, own);
+            let scrolls = axes.x.scrolls_for_user() || axes.y.scrolls_for_user();
+            // The root that scrolls the document is no root of any kind: an anchor of it would lay out and repaint the whole page
+            // for an edit that a box in it holds, and a patch root or box root is a root that is excluded as a scroller and
+            // would be recorded by nothing, while it keeps the elements below it from being tried (`viewport` module docs).
+            let scrolls_document = scrolls && crate::viewport::role_of(ctx.tree, known) == Some(crate::viewport::Role::Root);
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
             // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it.
-            if scrolls {
+            if scrolls && !scrolls_document {
                 anchor_env = ctx.retain.begin_anchor(plain && boxed && prekeyed.is_none()).map(|enter| FrameEnv {
                     start: BuildStart::of(ctx),
                     enter,
@@ -11472,7 +11472,7 @@ fn build_element_in(
                     forced: false,
                 });
             }
-            if anchor_env.is_none() {
+            if anchor_env.is_none() && !scrolls_document {
                 patch_root_env = ctx.retain.begin_patch_root().map(|enter| FrameEnv {
                     start: BuildStart::of(ctx),
                     enter,
