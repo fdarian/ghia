@@ -105,6 +105,25 @@ describe("SentWrites", () => {
     expect(sent.writesStyle({ width: 1 })).toBe(false)
   })
 
+  it("takes a hole or undefined in an array, and a non-finite number, for the null JSON writes", () => {
+    const sent = new SentWrites()
+    expect(sent.writesStyle({ items: [1, undefined, Infinity] })).toBe(true)
+    expect(sent.styleJson).toBe('{"items":[1,null,null]}')
+    expect(sent.writesStyle({ items: [1, null, null] })).toBe(false)
+    expect(sent.writesStyle({ items: [1, null, 2] })).toBe(true)
+  })
+
+  it("writes a style that cannot be copied only when its JSON changed, and goes back to a copy after", () => {
+    const sent = new SentWrites()
+    expect(sent.writesStyle({ width: 1 })).toBe(true)
+    expect(sent.writesStyle({ width: 1, onClick: () => {} })).toBe(false)
+    expect(sent.writesStyle({ width: 2, onClick: () => {} })).toBe(true)
+    expect(sent.writesStyle({ width: 2, onClick: () => {} })).toBe(false)
+    expect(sent.writesStyle({ width: 2 })).toBe(false)
+    expect(sent.writesStyle({ width: 2 })).toBe(false)
+    expect(sent.writesStyle({ width: 3 })).toBe(true)
+  })
+
   it("writes a prop that was never written, even as null, and then only changes", () => {
     const sent = new SentWrites()
     expect(sent.writesProp("title", null)).toBe(true)
