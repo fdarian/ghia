@@ -35,6 +35,12 @@ export type Page = {
   scroller: ScrollPiece
   /** The ids of the elements native sent a `scroll` event for. */
   reported: number[]
+  /** Makes a `<div>` under `parentId`, natively and in the JS tree, with its listeners attached. Native sees it with the next frame. */
+  create(id: number, parentId: number, style?: Record<string, unknown>): ScrollPiece
+  /** Moves the element under another parent, natively and in the JS tree. */
+  move(id: number, parentId: number): void
+  /** Removes the element and everything below it, natively and from the JS tree, as a handler's commit does. */
+  remove(id: number): void
   detach(): void
 }
 
@@ -127,12 +133,48 @@ export function open(): Page {
     piece.listeners.attach({ eventHandlers: binding.eventHandlers, renderer: mutations, elementId: id })
   }
   for (let frame = 0; frame < 2; frame++) renderer.flush()
+  const send = (ops: Op[]) => renderer.applyBatch(encodeWireBatchForTest(ops))
   return {
     renderer,
     html,
     body,
     scroller,
     reported,
+    create(id, parentId, style = {}) {
+      const parent = ids.get(parentId)
+      if (!(parent instanceof Piece)) throw new Error(`No element ${parentId}`)
+      send([["createElement", id, "div"], ["appendChild", parentId, id], ["setStyle", id, style]])
+      const piece = new ScrollPiece("div")
+      piece.renderer = renderer
+      piece.nativeId = id
+      piece.parent = parent
+      parent.kids.push(piece)
+      piece.root = root
+      ids.set(id, piece)
+      piece.listeners.attach({ eventHandlers: binding.eventHandlers, renderer: mutations, elementId: id })
+      return piece
+    },
+    move(id, parentId) {
+      const piece = ids.get(id)
+      const parent = ids.get(parentId)
+      if (!(piece instanceof Piece) || !(parent instanceof Piece) || piece.parent === null) throw new Error(`Cannot move ${id}`)
+      send([["appendChild", parentId, id]])
+      piece.parent.kids.splice(piece.parent.kids.indexOf(piece), 1)
+      piece.parent = parent
+      parent.kids.push(piece)
+    },
+    remove(id) {
+      const piece = ids.get(id)
+      if (!(piece instanceof Piece) || piece.parent === null) throw new Error(`Cannot remove ${id}`)
+      piece.parent.kids.splice(piece.parent.kids.indexOf(piece), 1)
+      piece.parent = null
+      const forget = (node: Piece) => {
+        for (const [key, value] of ids) if (value === node) ids.delete(key)
+        for (const kid of node.kids) if (kid instanceof Piece) forget(kid)
+      }
+      forget(piece)
+      send([["detachChild", id], ["destroyElement", id]])
+    },
     detach() {
       stopListeners()
       stop()

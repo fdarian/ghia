@@ -10820,6 +10820,7 @@ impl GpuixView {
     fn frame_steps(&self) -> crate::frame_steps::FrameSteps {
         crate::frame_steps::FrameSteps::new(
             self.paint_reports.clone(),
+            self.tree.clone(),
             self.event_callback.clone(),
             self.clock.clone(),
         )
@@ -14940,7 +14941,6 @@ fn scroll_reporter(
     }
     let handle = ctx.scroll_handles.get(&id)?.clone();
     let reports = ctx.paint_reports.clone();
-    let path: Rc<[u64]> = crate::events::path::event_path(ctx.tree, id).into();
     Some(Rc::new(move |_, _, window, _| {
         // A layout-only pass paints nothing, and the event of the offset it left is the next
         // frame's, as the DOM's is: an anchoring adjustment of a forced layout runs it a frame later.
@@ -14948,7 +14948,7 @@ fn scroll_reporter(
             reports.borrow_mut().scrolls.note_laid_out(id);
             return;
         }
-        if reports.borrow_mut().scrolls.note_painted(id, &handle, &path) {
+        if reports.borrow_mut().scrolls.note_painted(id, &handle) {
             window.request_animation_frame();
         }
     }))

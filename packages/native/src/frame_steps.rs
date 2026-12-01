@@ -26,6 +26,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use gpui::{App, ScrollHandle, Window};
 
@@ -42,8 +43,6 @@ type Offset = (f32, f32);
 
 struct Watched {
     handle: ScrollHandle,
-    /// The event path of the scroller as of its last paint, target first.
-    path: Rc<[u64]>,
     reported: Offset,
     painted_at: u64,
     /// Where the offset was when the pass in progress began, before its layout clamped or anchored it.
@@ -123,20 +122,18 @@ pub(crate) struct ScrollReports {
 impl ScrollReports {
     /// Registers `id` as painted. Its first paint sets the baseline, which is not an event. True
     /// when the offset it painted is not the reported one, so a frame is needed to report it.
-    pub(crate) fn note_painted(&mut self, id: u64, handle: &ScrollHandle, path: &Rc<[u64]>) -> bool {
+    pub(crate) fn note_painted(&mut self, id: u64, handle: &ScrollHandle) -> bool {
         self.painted += 1;
         let painted_at = self.painted;
         let offset = offset_of(handle);
         let watched = self.watched.entry(id).or_insert_with(|| Watched {
             handle: handle.clone(),
-            path: path.clone(),
             reported: offset,
             painted_at,
             pass_start: offset,
             laid_out: None,
         });
         watched.handle = handle.clone();
-        watched.path = path.clone();
         watched.painted_at = painted_at;
         watched.laid_out = None;
         !same(watched.reported, offset)
@@ -185,11 +182,6 @@ impl ScrollReports {
             .collect();
         changed.sort_unstable();
         changed.into_iter().map(|(_, id)| id).collect()
-    }
-
-    /// The path of `id`'s events as of its last paint, target first.
-    fn path(&self, id: u64) -> Option<Rc<[u64]>> {
-        self.watched.get(&id).map(|watched| watched.path.clone())
     }
 
     /// The offset of `id` if it is not the reported one, which it is from now on. A handler that ran
@@ -264,13 +256,32 @@ const ANIMATION_FRAME_EVENT: &str = "animationframe";
 #[derive(Clone)]
 pub(crate) struct FrameSteps {
     reports: SharedPaintReports,
+    tree: Arc<Mutex<RetainedTree>>,
     callback: Option<EventCallback>,
     clock: AutomationClock,
 }
 
 impl FrameSteps {
-    pub(crate) fn new(reports: SharedPaintReports, callback: Option<EventCallback>, clock: AutomationClock) -> Self {
-        Self { reports, callback, clock }
+    pub(crate) fn new(
+        reports: SharedPaintReports,
+        tree: Arc<Mutex<RetainedTree>>,
+        callback: Option<EventCallback>,
+        clock: AutomationClock,
+    ) -> Self {
+        Self { reports, tree, callback, clock }
+    }
+
+    /// The path of a `scroll` event of `id`, target first, from the tree as it is now. `None` when
+    /// the scroller is gone, or nobody hears it any more: a handler of an earlier event of this
+    /// frame (or a commit since the paint) may have removed it or its listeners, and the frame
+    /// that follows prunes its report only when it builds.
+    fn live_path(&self, id: u64) -> Option<Vec<f64>> {
+        let tree = self.tree.lock().unwrap();
+        let element = tree.elements.get(&id)?;
+        if !tree.scroll_reporting().wants(&tree, element) {
+            return None;
+        }
+        Some(crate::events::path::event_path(&tree, id).into_iter().map(|id| id as f64).collect())
     }
 
     /// What `Window::set_frame_steps` runs before every draw.
@@ -317,15 +328,18 @@ impl FrameSteps {
     fn report_scrolls(&self, window: &mut Window, cx: &mut App) {
         let changed = self.reports.borrow().scrolls.changed();
         for id in changed {
+            // Read before the offset is taken as reported: a scroller that cannot be told of stays unreported.
+            let Some(path) = self.live_path(id) else {
+                continue;
+            };
             let Some(offset) = self.reports.borrow_mut().scrolls.take_change(id) else {
                 continue;
             };
             // The path is what lets a capture listener on an ancestor, `document` or `window` hear it.
-            let path = self.reports.borrow().scrolls.path(id);
             sync_dispatch::emit_full(window, cx, &self.callback, id, "scroll", |payload| {
                 payload.scroll_x = Some(f64::from(offset.0));
                 payload.scroll_y = Some(f64::from(offset.1));
-                payload.path = path.map(|path| path.iter().map(|id| *id as f64).collect());
+                payload.path = Some(path);
             });
         }
     }
@@ -355,10 +369,6 @@ mod tests {
     use super::*;
     use gpui::{point, px};
 
-    fn path() -> Rc<[u64]> {
-        Rc::from([1u64])
-    }
-
     fn handle_at(y: f32) -> ScrollHandle {
         let handle = ScrollHandle::new();
         handle.set_offset(point(px(0.0), px(y)));
@@ -379,31 +389,31 @@ mod tests {
     fn the_first_paint_is_the_baseline_and_a_moved_handle_is_reported_once() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(0.0);
-        assert!(!reports.note_painted(1, &handle, &path()), "the first paint reports nothing");
+        assert!(!reports.note_painted(1, &handle), "the first paint reports nothing");
         assert!(reports.changed().is_empty());
 
         handle.set_offset(point(px(0.0), px(-40.0)));
         assert_eq!(reports.changed(), vec![1]);
         assert_eq!(reports.take_change(1), Some((0.0, -40.0)));
         assert_eq!(reports.take_change(1), None, "the offset is reported");
-        assert!(!reports.note_painted(1, &handle, &path()), "a paint of the reported offset needs no frame");
+        assert!(!reports.note_painted(1, &handle), "a paint of the reported offset needs no frame");
     }
 
     #[test]
     fn a_paint_of_an_offset_the_steps_did_not_report_asks_for_a_frame() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(0.0);
-        reports.note_painted(1, &handle, &path());
+        reports.note_painted(1, &handle);
         handle.set_offset(point(px(0.0), px(-5.0)));
-        assert!(reports.note_painted(1, &handle, &path()));
+        assert!(reports.note_painted(1, &handle));
     }
 
     #[test]
     fn scrollers_are_reported_in_paint_order() {
         let mut reports = ScrollReports::default();
         let (first, second) = (handle_at(0.0), handle_at(0.0));
-        reports.note_painted(7, &first, &path());
-        reports.note_painted(3, &second, &path());
+        reports.note_painted(7, &first);
+        reports.note_painted(3, &second);
         first.set_offset(point(px(0.0), px(-1.0)));
         second.set_offset(point(px(0.0), px(-1.0)));
         assert_eq!(reports.changed(), vec![7, 3]);
@@ -413,14 +423,14 @@ mod tests {
     fn what_a_layout_only_pass_moved_waits_for_a_paint() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(-100.0);
-        reports.note_painted(1, &handle, &path());
+        reports.note_painted(1, &handle);
 
         reports.begin_pass();
         handle.set_offset(point(px(0.0), px(-150.0)));
         reports.note_laid_out(1);
         assert!(reports.changed().is_empty(), "the steps report the offset the pass began with");
 
-        assert!(reports.note_painted(1, &handle, &path()), "the paint shows an offset nobody reported");
+        assert!(reports.note_painted(1, &handle), "the paint shows an offset nobody reported");
         assert_eq!(reports.take_change(1), Some((0.0, -150.0)));
     }
 
@@ -428,7 +438,7 @@ mod tests {
     fn a_write_after_a_layout_only_pass_is_reported_as_it_stands() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(-100.0);
-        reports.note_painted(1, &handle, &path());
+        reports.note_painted(1, &handle);
 
         reports.begin_pass();
         handle.set_offset(point(px(0.0), px(-150.0)));
@@ -468,7 +478,7 @@ mod tests {
     fn two_layout_only_passes_with_no_write_between_report_what_the_first_began_with() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(-100.0);
-        reports.note_painted(1, &handle, &path());
+        reports.note_painted(1, &handle);
 
         reports.begin_pass();
         handle.set_offset(point(px(0.0), px(-150.0)));
@@ -478,7 +488,7 @@ mod tests {
         reports.note_laid_out(1);
 
         assert!(reports.changed().is_empty(), "the offset before either pass is still the reported one");
-        assert!(reports.note_painted(1, &handle, &path()));
+        assert!(reports.note_painted(1, &handle));
         assert_eq!(reports.take_change(1), Some((0.0, -200.0)));
     }
 
@@ -486,7 +496,7 @@ mod tests {
     fn a_write_between_two_layout_only_passes_is_not_hidden_by_the_second() {
         let mut reports = ScrollReports::default();
         let handle = handle_at(-100.0);
-        reports.note_painted(1, &handle, &path());
+        reports.note_painted(1, &handle);
 
         reports.begin_pass();
         handle.set_offset(point(px(0.0), px(-150.0)));

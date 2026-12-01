@@ -8,7 +8,7 @@ import "../dom-globals.js"
 import { windowOf, document } from "../events/window-target.js"
 import type { NativeRenderer } from "../host.js"
 import { hasNativeTestRenderer } from "../testing.js"
-import { frames, HTML, noMismatches, offset, open, SCROLLER, type Page } from "./fixtures/viewport-page.js"
+import { BODY, frames, HTML, noMismatches, offset, open, SCROLLER, type Page } from "./fixtures/viewport-page.js"
 
 type Heard = { type: string; target: unknown; currentTarget: unknown; phase: number; bubbles: boolean }
 
@@ -351,6 +351,77 @@ describe.skipIf(!hasNativeTestRenderer)("capture listeners hear every scroller",
     } finally {
       page.scroller.removeEventListener("scroll", ownListener as never)
       page.body.removeEventListener("scroll", ancestorListener as never)
+      page.detach()
+    }
+  })
+})
+
+describe.skipIf(!hasNativeTestRenderer)("a scroll event names the tree as it is when it is sent", () => {
+  const SECOND = 40
+  const SECOND_CONTENT = 41
+
+  it("a scroller removed in the frame of its scroll is dropped, and nothing throws", () => {
+    const page = open()
+    const heard: Heard[] = []
+    const capture = hear(heard)
+    window.addEventListener("scroll", capture, true)
+    try {
+      frames(page)
+      page.scroller.scrollTop = 40
+      page.remove(SCROLLER)
+      frames(page)
+      expect(page.reported).toEqual([])
+      expect(heard).toEqual([])
+      noMismatches(page)
+    } finally {
+      window.removeEventListener("scroll", capture, true)
+      page.detach()
+    }
+  })
+
+  it("an ancestor removed in the frame of its scroller's scroll takes the event with it", () => {
+    const page = open()
+    const heard: Heard[] = []
+    const capture = hear(heard)
+    const holder = page.create(30, BODY)
+    page.move(SCROLLER, 30)
+    window.addEventListener("scroll", capture, true)
+    try {
+      frames(page)
+      page.scroller.scrollTop = 40
+      page.remove(30)
+      frames(page)
+      expect(page.reported).toEqual([])
+      expect(heard).toEqual([])
+      expect(holder.parentNode).toBeNull()
+      noMismatches(page)
+    } finally {
+      window.removeEventListener("scroll", capture, true)
+      page.detach()
+    }
+  })
+
+  it("a scroller moved in the frame of its scroll is heard by its new ancestors and not its old", () => {
+    const page = open()
+    const old: Heard[] = []
+    const now: Heard[] = []
+    const oldCapture = hear(old)
+    const newCapture = hear(now)
+    const holder = page.create(30, HTML)
+    page.body.addEventListener("scroll", oldCapture as never, true)
+    holder.addEventListener("scroll", newCapture as never, true)
+    try {
+      frames(page)
+      page.scroller.scrollTop = 40
+      page.move(SCROLLER, 30)
+      frames(page)
+      expect(page.reported).toEqual([SCROLLER])
+      expect(old).toEqual([])
+      expect(now).toEqual([{ type: "scroll", target: page.scroller, currentTarget: holder, phase: 1, bubbles: false }])
+      noMismatches(page)
+    } finally {
+      page.body.removeEventListener("scroll", oldCapture as never, true)
+      holder.removeEventListener("scroll", newCapture as never, true)
       page.detach()
     }
   })
