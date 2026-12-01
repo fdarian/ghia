@@ -425,6 +425,7 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-listener', 'listener', false),
   idiomHover('hover-table-row', 'table-row', false),
   idiomHover('hover-row-transition-child', 'row-transition-child', false),
+  idiomHover('hover-transition-colors-var', 'transition-colors-var', true),
   {
     name: 'idle',
     fixture: mailbox('inline'),
