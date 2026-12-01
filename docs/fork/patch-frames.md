@@ -509,10 +509,11 @@ over the page, each in something that did not move.
   and asked every entry whose list it was (`replace`), `publish_captured_text` compared the key of every entry, and `preview` and
   `Retain::unit` walked every root of the frame. A registry keeps where each list wrote (`placed`, and `placed_pending` for the
   replays it holds unexpanded), made when a patch first asks and kept while patches write as many entries as they take out
-  (`replace_runs` then overwrites in place); a push, an expansion, a `order_by_rows` or a patch that writes another number makes it
+  (`replace_runs` then overwrites in place); a push, an expansion, an `order_by_rows` that has to move writes or a patch that writes another number makes it
   again. `CHILDREN` is `PARENTS` the other way round, so the lists a root holds are found from the root. `Plan` keeps each list of
   units with their position (`UnitList`), and `preview` looks up the few ids it touches. 10000 rows, a1 / a2 / d: 1.44M / 1.68M /
-  1.33M (1000 rows: 1.44M / 1.67M / 1.34M). Still made again by the frame that moves rows (`order_by_rows`): the first patch
+  1.33M (1000 rows: 1.44M / 1.67M / 1.34M). Still made again by a frame that moves rows when what its rows wrote is not in order (`order_by_rows`; the section on roots that leave and
+  come into a `div` scroller says when): the first patch
   after a wheel tick pays one pass over the registries (a4 at 10000 rows is 6.2M against 2.2M at 1000).
 
 Patched ticks alone: the showcase page went from mean 4.11 to 1.82 ms (median 4.27 to 1.18) against 1.92 (median 1.55) for the tile
@@ -1347,6 +1348,12 @@ what the frame shown cut moved by the offset would be. So for each row it makes 
   Measured (mailbox proxy, `PHASE=scroll A11Y=0`, 2 runs each, instructions per tick): the `div` scroller's translates 5.01M to 4.29M (pure moves) and
   11.75M to 11.21M (rows come in and go), the plain list unchanged (3.4M and 6.3M); the scene's replay is now what the list's is (1.39M), and the roots'
   hitboxes, the verdict and the plan (about 0.25M more than the list's for 30 roots instead of 11) are what a hidden root still costs.
+  The splice of the operation log is the other cost a hidden root keeps: a row that leaves the front of the scroller and one that comes in at its end are
+  two `Vec::splice`s of `scene.paint_operations`, and the one at the front moves everything after it (a `PaintOperation` is several hundred bytes), about
+  5300 operations in the `div` (46% of them a hidden root's, which stay in the log balanced, drawing nothing) against 2500 in the list: 0.58M a membership
+  tick against 0.32M. Batching the two changes nothing (the move of the tail after the entering row is the small one), and a log without the hidden
+  roots' operations, or one that does not move the tail (a gap, or a smaller `PaintOperation`), is a change of how the log is held, which no slice of the
+  translate has made.
 - **The hitboxes.** `Hitbox::relocated` of the recorded hitboxes with the total delta and the prepaint mask, keeping the id and the parent
   of the one in the frame. `hitboxes_changed` and the hit test at the pointer are redone (`mouse_hit_test`), as a draw does; the cursor
   is asked again.
@@ -1671,8 +1678,8 @@ additions only and 224 both.
   context holds. A group that comes in where a root that leaves ends or begins is put in the order the splices are made in (last first, a tie by the order of the batch). The roots that leave are taken out as before.
 - **Ghia's part** (`TapeStore::note_membership`, `settle_rows`, `settle_membership`). The roots that left are taken out of the registries as a list's rows are (their tapes, boxes, text and start
   regions) and out of the page's records (`forget_left_rows`), before the sweeps and before a frame builds. What the roots that stay wrote of text carries the path the root has in the document, the child
-  indices from the root: each is put under the index it has among its siblings now (`DocPath::moved_sibling`) as a replay of it is (`text::replace` with the tape's writes) and its tape keeps the path.
-  What the roots that came in wrote is at the end of the registries and goes where the tree has it (`order_by_rows` over the roots of the parent in the order of the tree). The gate only plans it: `note_membership` keeps the plan, and `settle_adopted` (the settled callback of a translate, or the registries callback of the verifier's translate) settles it; every other settling
+  indices from the root: each is put under the index it has among its siblings now (`DocPath::moved_sibling`) as a replay of it is (`text::renumber`: the tape's writes in the text registry, the one registry whose writes hold a path (`write_placed`); the start regions, painted text and paragraphs of the root are what they were and are not taken out and put back) and its tape keeps the path.
+  What the roots that came in wrote is at the end of the registries and goes where the tree has it (`order_by_rows` over the roots of the parent in the order of the tree). The row of each list that wrote is found by walking up the lists it was nested in until one is the root of a row (`RowIndex`, made once for the registries), and a registry whose rows are one block in the order of the rows already is left as it is: the rows of a scroll that brings a row in at the end of the siblings, with nothing written after them, cost a pass over the owners and no move. Only a registry whose rows are apart or out of order is rebuilt. The gate only plans it: `note_membership` keeps the plan, and `settle_adopted` (the settled callback of a translate, or the registries callback of the verifier's translate) settles it; every other settling
   (`settle_rows`, which the classification of the next frame and the build of a frame whole start with) forgets it, so a translate that gpui declined leaves the registries as the frame built whole has them. When the translate is
   settled the frame shown is the frame of the revision (`note_membership_drawn`: the changes are taken, what came in is no longer fresh, and `note_patched`); the entry starts of parents the tree destroyed go with the next `Retain::prune`.
 - **The layout engine** (`TaffyLayoutEngine::note_entered_origin`, `mark_computed_unplaced`, `lay_out_entered_roots_of_scrollers_that_moved`, `last_computed`). The roots were laid out as roots, so their nodes hold the boxes of a layout of their own and not the page's: a scroller that picks its scroll anchor
