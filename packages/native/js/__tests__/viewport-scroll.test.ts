@@ -387,6 +387,25 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     renderer.dispose()
   })
 
+  it("scrolls a gradient of the root's own with the document and repeats it, as one of the body does", () => {
+    const transparent = [...box(10, 400, "transparent"), ...box(11, 400, "transparent"), ...box(12, 400, "transparent")]
+    const renderer = mount({ backgroundImage: "linear-gradient(#ff0000, #0000ff)" }, {}, transparent)
+    const sample = (y: number) => colourAt(renderer, 200, y)
+    const [start, below] = [sample(20), sample(220)]
+    expect(near(start, below, 40)).toBe(false)
+    const scrollTo = (top: number) => {
+      renderer.scrollTo(HTML, undefined, top)
+      renderer.flush()
+      renderer.flush()
+    }
+    scrollTo(200)
+    expect(near(sample(20), below)).toBe(true)
+    scrollTo(400)
+    expect(near(sample(20), start)).toBe(true)
+    noMismatches(renderer)
+    renderer.dispose()
+  })
+
   it("fills the window with a colour of the body wherever the document is scrolled to", () => {
     const transparent = [...box(10, 400, "transparent"), ...box(11, 400, "transparent"), ...box(12, 400, "transparent")]
     const renderer = mount({}, { backgroundColor: "#ff0000" }, transparent)

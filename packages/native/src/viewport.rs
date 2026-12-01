@@ -280,29 +280,32 @@ fn used_body_style(ctx: &mut BuildCtx, body: &RetainedElement, style: Option<&St
     Some(rewritten(tree, body, style, new_axes, true))
 }
 
-/// Paints the canvas on the root, once its children are built: the fill the body was built with. The root has no
-/// background of its own then, so this is all it paints behind its content.
+/// Paints the canvas on the root, once its children are built. When the root has no background of its own that is the fill
+/// the body was built with, which is all the root paints behind its content then; a root that has one paints its own.
 ///
-/// A colour fills the box of the root, the window. The layers are positioned against that box as it is with the
-/// document at its start, as a root's background is against the root element's, and scroll with the document, repeating
-/// over what it holds as `background-repeat` says: the box of the root does not move, so they follow the offset of
-/// `scroll`, read when the root is built (a layout that clamps the offset after shows the canvas a frame behind).
+/// A colour fills the box of the root, the window. The layers (the body's, or the root's own that the build already put on
+/// `el`) are positioned against that box as it is with the document at its start, as a root's background is against the root
+/// element's, and scroll with the document, repeating over what it holds as `background-repeat` says: the box of the root does
+/// not move, so they follow the offset of `scroll`, read when the root is built (a layout that clamps the offset after shows
+/// the canvas a frame behind).
 pub(crate) fn paint_canvas<E: gpui::Styled>(mut el: E, tree: &RetainedTree, element: &RetainedElement, scroll: Option<&gpui::ScrollHandle>) -> E {
     if role_of(tree, element) != Some(Role::Root) {
         return el;
     }
     let resolved = tree.resolved.borrow();
     let canvas = resolved.canvas();
-    let Some(fill) = canvas.fill.clone().filter(|_| canvas.from_body) else {
-        return el;
+    let layers = match canvas.fill.clone().filter(|_| canvas.from_body) {
+        Some(fill) => {
+            if let Some(color) = fill.color {
+                el = el.bg(color);
+            }
+            fill.layers
+        }
+        None => el.style().background_layers.take().unwrap_or_default(),
     };
-    if let Some(color) = fill.color {
-        el = el.bg(color);
-    }
-    if !fill.layers.is_empty() {
+    if !layers.is_empty() {
         let offset = scroll.map_or_else(gpui::Point::default, |handle| crate::scroll::clamp_offset(handle.offset(), handle.max_offset()));
-        let layers = fill.layers.into_iter().map(|layer| scrolled(layer, -offset.x, -offset.y)).collect();
-        el.style().background_layers = Some(layers);
+        el.style().background_layers = Some(layers.into_iter().map(|layer| scrolled(layer, -offset.x, -offset.y)).collect());
     }
     el
 }
