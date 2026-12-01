@@ -600,4 +600,38 @@ mod tests {
         tree.set_scroll_reporting(Reporting { viewport: true, every: true });
         assert_eq!(tree.take_dirty(), Dirty::Paint);
     }
+
+    #[test]
+    fn a_flip_builds_again_the_scrollers_as_they_were_last_built_whatever_their_style_declares() {
+        let mut tree = RetainedTree::new();
+        for id in 1..=4 {
+            tree.create_element(id, "div".to_string());
+        }
+        tree.append_child(1, 2);
+        tree.append_child(1, 3);
+        tree.append_child(1, 4);
+        // Declared visible, built hidden (a `var()`, a pointer state, an `@container` block): what the build resolved is what scrolls.
+        tree.set_style_desc(2, serde_json::from_value(serde_json::json!({"overflow": "var(--o)"})).expect("a style"));
+        // Declared hidden, built visible.
+        tree.set_style_desc(3, serde_json::from_value(serde_json::json!({"overflow": "hidden"})).expect("a style"));
+        tree.set_style_desc(4, serde_json::from_value(serde_json::json!({})).expect("a style"));
+        let built = |overflow: crate::scroll::Overflow| crate::resolved_style::Resolved {
+            overflow: crate::scroll::Axes { x: overflow, y: overflow },
+            ..crate::resolved_style::Resolved::UNSTYLED
+        };
+        {
+            let mut resolved = tree.resolved.borrow_mut();
+            resolved.record(2, built(crate::scroll::Overflow::Hidden));
+            resolved.record(3, built(crate::scroll::Overflow::Visible));
+            resolved.record(4, built(crate::scroll::Overflow::Visible));
+        }
+        let before: Vec<u64> = (2..=4).map(|id| tree.elements[&id].subtree_revision).collect();
+
+        tree.set_scroll_reporting(Reporting { viewport: true, every: true });
+
+        let after: Vec<u64> = (2..=4).map(|id| tree.elements[&id].subtree_revision).collect();
+        assert!(after[0] > before[0], "built as a scroller, declared as none: it has to register its reporter");
+        assert_eq!(after[1], before[1], "declared as a scroller, built as none: there is nothing to register");
+        assert_eq!(after[2], before[2]);
+    }
 }
