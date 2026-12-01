@@ -2,6 +2,8 @@ import { fileURLToPath } from 'node:url'
 import { createTestRoot } from '@ghia/solid/testing'
 import { decodeWireBatchForTest, type TestRenderer } from '@ghia/native/testing'
 import { App, type Message } from './app'
+import { App as DivListApp } from '../solid/tanstack-virtual/App'
+import { makeMessages as makeDivListMessages } from '../solid/tanstack-virtual/messages'
 
 const FRAME_MS = 1000 / 120
 const MESSAGE_COUNT = 200
@@ -17,6 +19,15 @@ const FIRST_ROW_Y = 90
 const WARMUP_PRESSES = 2
 const VISIBLE_ROWS = 10
 const IDLE_MS = 1500
+const DIV_LIST_MESSAGES = 2000
+/** The overscan of ghia-bench's stack app (examples/solid/mailbox-stack): rows are mounted 720 px past the viewport. */
+const DIV_LIST_OVERSCAN = 10
+const DIV_LIST_WHEEL_X = 200
+const DIV_LIST_WHEEL_Y = 442
+const DIV_LIST_WHEEL_DELTA = 30
+/** 100 ticks of 30 px down is 3000 px: more than the 2156 px a row travels from entering below the overscan to leaving above it, so the rows that are mounted at the start leave past the region of their recordings. */
+const DIV_LIST_TICKS_DOWN = 100
+const DIV_LIST_TICKS_UP = 40
 
 const FIRST_NAMES = ['Ada', 'Grace', 'Alan', 'Linus', 'Margaret', 'Dennis', 'Barbara', 'Ken']
 const LAST_NAMES = ['Lovelace', 'Hopper', 'Turing', 'Torvalds', 'Hamilton', 'Ritchie', 'Liskov', 'Thompson']
@@ -60,6 +71,9 @@ type BatchCounts = { calls: number; ops: number; bytes: number }
 
 type Styling = 'inline' | 'sheet'
 
+/** `mailbox` is perf-gate/app.tsx; `div-list` is examples/solid/tanstack-virtual, a @tanstack/solid-virtual list in an `overflow-y: auto` div. */
+type AppName = 'mailbox' | 'div-list'
+
 type Session = {
   renderer: TestRenderer
   messages: Message[]
@@ -69,7 +83,7 @@ type Session = {
   dispose(): void
 }
 
-function openWindow(styling: Styling): Session {
+function openWindow(styling: Styling, app: AppName): Session {
   const root = createTestRoot({ width: 1280, height: 800, scaleFactor: 1, appearance: 'light', fonts: [FONT_FILE] })
   const renderer = root.renderer
   // The accessibility tree holds every list scroll off the scroll-patch fast path, as it does in the profilers.
@@ -85,7 +99,7 @@ function openWindow(styling: Styling): Session {
   }
   renderer.clockPause()
   renderer.setInlineDraws(false)
-  const messages = makeMessages()
+  const messages = app === 'div-list' ? makeDivListMessages(DIV_LIST_MESSAGES) : makeMessages()
   const frame = () => {
     renderer.clockAdvance(FRAME_MS)
     renderer.dispatchNativeEvents()
@@ -99,7 +113,11 @@ function openWindow(styling: Styling): Session {
     mount() {
       root.render(() => (
         <div style={{ width: '100%', height: '100%', fontFamily: FONT_FAMILY }}>
-          <App messages={messages} styling={styling} />
+          {app === 'div-list' ? (
+            <DivListApp messages={messages} overscan={DIV_LIST_OVERSCAN} />
+          ) : (
+            <App messages={messages} styling={styling} />
+          )}
         </div>
       ))
     },
@@ -135,6 +153,8 @@ function press(session: Session, keystrokes: string) {
 export type Scenario = {
   name: string
   styling: Styling
+  /** The app the window shows; the mailbox when absent. */
+  app?: AppName
   /** Opens the session and warms it up. `run` is the measured span; `verify` runs after it, outside the span, and throws if the app did not do what the scenario is for. */
   prepare(session: Session): { run(): void; verify(): void }
 }
@@ -333,6 +353,48 @@ export const scenarios: Scenario[] = [
       }
     },
   },
+  {
+    name: 'scroll-div',
+    styling: 'inline',
+    app: 'div-list',
+    prepare(session) {
+      settle(session)
+      const list = session.renderer.findByTestId('list')
+      if (!list) throw new Error('the div list has no scroller')
+      const wheel = (dy: number) => {
+        session.renderer.dispatchScrollWheel(DIV_LIST_WHEEL_X, DIV_LIST_WHEEL_Y, 0, dy, undefined, 'moved')
+        session.frame()
+      }
+      session.renderer.dispatchMouseMove(DIV_LIST_WHEEL_X, DIV_LIST_WHEEL_Y)
+      session.frame()
+      for (let i = 0; i < 3; i++) wheel(DIV_LIST_WHEEL_DELTA)
+      // Reading the scroll offset can flush and lay out, so the reads sit outside the span and a frame follows them.
+      const offset = (): number => {
+        const scrolled = session.renderer.getScrollOffset(list.id)
+        if (!scrolled) throw new Error('the div list has no scroll offset')
+        return scrolled[1]
+      }
+      const top = offset()
+      // The subject of message 0 is shown by the first row alone, which leaves the window once the list is a screen down.
+      const first = session.messages[0].subject
+      expectTextCount(session, first, 1, 'before scrolling')
+      session.frame()
+      return {
+        // Down far enough that every row mounted at the start leaves past the region of its recording (a Region miss of a root that is clipped away), most ticks a pure move and one in 2.4 a row entering and one leaving; then back up.
+        run() {
+          for (let i = 0; i < DIV_LIST_TICKS_DOWN; i++) wheel(DIV_LIST_WHEEL_DELTA)
+          for (let i = 0; i < DIV_LIST_TICKS_UP; i++) wheel(-DIV_LIST_WHEEL_DELTA)
+        },
+        verify() {
+          const moved = (DIV_LIST_TICKS_DOWN - DIV_LIST_TICKS_UP) * DIV_LIST_WHEEL_DELTA
+          if (offset() !== top + moved) throw new Error(`the div list is at ${offset()}, expected ${top + moved}`)
+          expectTextCount(session, first, 0, 'after scrolling, the first row was not unmounted')
+          const visible = session.messages[Math.floor((top + moved) / ROW_HEIGHT) + 2].subject
+          expectTextCount(session, visible, 1, 'after scrolling, the row at the top of the list is not mounted')
+        },
+      }
+    },
+  },
   hover('hover', 'inline'),
   hover('hover-transition', 'transition'),
   {
@@ -403,7 +465,7 @@ function difference(before: Counts, after: Counts): Counts {
 
 /** The counts one scenario's measured span adds, from a session of its own. */
 export function measure(scenario: Scenario): Counts {
-  const session = openWindow(scenario.styling)
+  const session = openWindow(scenario.styling, scenario.app ?? 'mailbox')
   try {
     const step = scenario.prepare(session)
     session.renderer.resetBuildCounters()
