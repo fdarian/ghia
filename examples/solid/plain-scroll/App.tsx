@@ -21,6 +21,8 @@ export type AppProps = {
   page: "feed" | "settings" | "chat"
   feedFlags: ReadonlySet<FeedFlag>
   chatMessages: number
+  /** The scroller's font family; the default is the system's, a test that pins counts passes the font it loaded. */
+  fontFamily?: string
   /** Called while the App is built; the handle is read after the first render, once the scroller is mounted. */
   onReady: (handle: () => PageHandle) => void
 }
@@ -252,7 +254,7 @@ export function App(props: AppProps) {
       ref={(element: HostElement) => {
         scroller = element
       }}
-      style={scrollerStyle}
+      style={props.fontFamily ? { ...scrollerStyle, fontFamily: props.fontFamily } : scrollerStyle}
     >
       {content}
     </div>
