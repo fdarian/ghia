@@ -205,6 +205,12 @@ function threadDeltas(snapshots: Snapshot[], firstIndex: number, lastIndex: numb
   return deltas
 }
 
+const exitedSummary = (gone: ThreadDelta[]) => {
+  const counts = new Map<string, number>()
+  for (const delta of gone) counts.set(delta.name || "(unnamed)", (counts.get(delta.name || "(unnamed)") ?? 0) + 1)
+  return [...counts].map(([name, count]) => (count > 1 ? `${name} x${count}` : name)).join(", ")
+}
+
 const sumTiers = (tiers: Tier[]): Tier =>
   tiers.reduce((total, tier) => ({
     instructions: total.instructions + tier.instructions,
@@ -322,7 +328,7 @@ async function runPhase(spec: string) {
   console.log(`    context switches ${totals.contextSwitches}  interrupt wakeups ${totals.interruptWakeups}  pkg idle wakeups ${totals.pkgIdleWakeups}`)
   console.log(`  main thread: ${m(mainAll.cycles)}M cycles, IPC ${ipc(mainAll)}, Super share of its cycles ${(mainSuperShare * 100).toFixed(1)}%;  JSC/Bun helper threads: ${m(helperCycles)}M cycles`)
   const gap = (value: number, whole: number) => `${m(value)}M (${whole > 0 ? ((value / whole) * 100).toFixed(1) : "-"}%)`
-  console.log(`  reconciliation, process minus sum of polled threads: instructions ${gap(reconcile.instructions, totals.instructions)}, cycles ${gap(reconcile.cycles, totals.cycles)}, Super cycles ${gap(reconcile.superCycles, totals.superCycles)}, energy ${gap(reconcile.energyNj, totals.energyNj)}; ${gone.length} thread(s) exited during the window${gone.length > 0 ? ` (${gone.map((delta) => delta.name || delta.id).join(", ")})` : ""}`)
+  console.log(`  reconciliation, process minus sum of polled threads: instructions ${gap(reconcile.instructions, totals.instructions)}, cycles ${gap(reconcile.cycles, totals.cycles)}, Super cycles ${gap(reconcile.superCycles, totals.superCycles)}, energy ${gap(reconcile.energyNj, totals.energyNj)}; ${gone.length} thread(s) exited during the window${gone.length > 0 ? ` (${exitedSummary(gone)})` : ""}`)
 
   const jsonl = process.env.JSONL
   if (jsonl) {
