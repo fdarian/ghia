@@ -906,7 +906,7 @@ keeps what builds it again.
     element is a flex or grid item, one whose `z-index` alone forms a context is judged as forming none), and an element **lifts itself** when
     `may_lift` says so, when it forms a context as declared (a `transform-style: preserve-3d`, a Motion transform key or a mask border forms one and
     lifts at `z-index` 0 without `may_lift` naming it) or when something other than a hover that paints only might restyle it (`hover_paint::may_lift_in_any_state`).
-    A `position: relative` or `absolute` root at `z-index: auto` (a Tailwind card with an `absolute` badge, a `relative` row with a `relative` dot) is taken as a context too when nothing it holds can have a `z-index` other than 0 (`PatchRootScan::pseudo_context`, `stacking::may_form_context_alone`,
+    A `position: relative` or `absolute` root at `z-index: auto` (a Tailwind card with an `absolute` badge, a `relative` row with a `relative` dot) that declares the hover itself is taken as a context too when nothing it holds can have a `z-index` other than 0 (`PatchRootScan::pseudo_context`, `stacking::may_form_context_alone`,
     `stacking::may_leave_z_zero`, one pass of the same scan: `PatchRootScan::z_escapes` is whether something in the context of the element may sit at another
     `z-index`; the argument and what it refuses are in [layout.md](layout.md#stacking-contexts-and-zindex-c3)): the build flags it for gpui and for its record by
     `Retain::forms_pseudo_context`, and `can_be_patch_root` takes the root unless an element above sets `visibility` (`hides_above`). A static root

@@ -2613,7 +2613,7 @@ impl Retain {
     }
 
     /// Whether the element `id` is made the context of what is lifted in it, though its style forms none: a `position` with
-    /// `z-index: auto` in a subtree that a hover repaints, none of which can have a `z-index` other than 0
+    /// `z-index: auto` that declares a hover that paints, nothing below which can have a `z-index` other than 0
     /// (`layout::stacking::is_context_candidate`; paint and hit order are those of a context at 0 by CSS 2.1 Appendix E). The
     /// build flags the element for gpui and for its record with this, and the scan of a patch root takes it as a context in
     /// the same way, so they cannot differ. Not decided by the state of the window: the same tree gives the same answer in
@@ -2691,7 +2691,8 @@ impl Retain {
             .style
             .as_ref()
             .map(|style| self.hover_scans.of_one(style, crate::events::hover_paint::paint_hover_of));
-        let mut hovers = hover_paints == Some(true);
+        let hovers_itself = hover_paints == Some(true);
+        let mut hovers = hovers_itself;
         let lifts_itself = crate::events::hover_paint::may_lift_in_any_state(element, hover_paints, colors, lengths);
         let mut lifted_below = false;
         let mut unfit = element
@@ -2720,10 +2721,12 @@ impl Retain {
         let context_in_every_state = crate::events::hover_paint::forms_context_in_every_state(element, hover_paints, colors, lengths);
         let forms_context = lifted_below && context_in_every_state;
         // A `position` with `z-index: auto` is painted as a context at 0 when nothing it holds can have another `z-index`: what
-        // is below it is in its context and not in the one around it, and is no more lifted out of it. Only for a subtree that
-        // a hover repaints, where it makes a patch root: every `relative` box that holds an `absolute` one would otherwise change
-        // how it is recorded. Unfit subtrees hold a group, which a lifted element does not see past its context.
-        let pseudo_context = hovers
+        // is below it is in its context and not in the one around it, and is no more lifted out of it. Only for the element that
+        // declares the hover, where it makes a patch root: every `relative` box that holds an `absolute` one would otherwise change
+        // how it is recorded, and so would a container of hover rows, which would take the roots of its rows (a virtual list's
+        // `position: relative` container of absolute rows is a patch root of its own rows, and no scroll patch moves them from a
+        // root that holds them). Unfit subtrees hold a group, which a lifted element does not see past its context.
+        let pseudo_context = hovers_itself
             && lifted_below
             && !context_in_every_state
             && !z_escapes_below
@@ -8182,9 +8185,14 @@ mod tests {
         }
         let scan = scan_of([(2, vars_of(r##"{"position":"relative","zIndex":"var(--z)","hover":{"backgroundColor":"#eee"}}"##)), (3, badge()), (4, plain())]);
         assert!(!scan.pseudo_context);
-        // A subtree of no hover is no patch root that this would make: the element is recorded as before.
+        // The element that declares the hover is the one that benefits: a container of hover rows (a virtual list's `relative`
+        // box of absolute rows) is recorded as before, and its rows are its roots.
         let scan = scan_of([(2, style_of(r#"{"position":"relative"}"#)), (3, badge()), (4, plain())]);
         assert!(!scan.pseudo_context && scan.lifts_out);
+        let rows = style_of(r##"{"position":"relative","width":10}"##);
+        let hover_row = style_of(r##"{"position":"absolute","hover":{"backgroundColor":"#eee"}}"##);
+        let scan = scan_of([(2, rows), (3, hover_row), (4, plain())]);
+        assert!(scan.hovers && !scan.pseudo_context && scan.lifts_out);
         // Nothing lifted in it, nothing to hold.
         let scan = scan_of([(2, style_of(POSITIONED_CARD)), (3, plain()), (4, plain())]);
         assert!(!scan.pseudo_context && !scan.lifts_out);
