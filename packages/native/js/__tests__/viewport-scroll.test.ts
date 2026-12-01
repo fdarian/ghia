@@ -341,15 +341,29 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
   const at = [200, 200] as const
 
   it("paints it once, as the root would have painted it", () => {
+    const bare = mount({}, {}, [])
+    const red = mount({}, { backgroundColor: "#ff0000" }, [])
     const body = mount({}, { backgroundColor: half }, [])
     const root = mount({ backgroundColor: half }, {}, [])
     const both = mount({ backgroundColor: "#0000ff" }, { backgroundColor: half }, [])
+    const [base, full] = [colourAt(bare, ...at), colourAt(red, ...at)]
+    expect(full).toBe("ff0000")
+    // Half red over what is behind the window, once: painted twice it would be three quarters.
+    const mix = (amount: number) =>
+      [0, 2, 4]
+        .map((channel) => {
+          const [from, to] = [Number.parseInt(base.slice(channel, channel + 2), 16), Number.parseInt(full.slice(channel, channel + 2), 16)]
+          return Math.round(from + (to - from) * amount).toString(16).padStart(2, "0")
+        })
+        .join("")
     const fromBody = colourAt(body, ...at)
-    expect(fromBody).toBe(colourAt(root, ...at))
+    expect(near(fromBody, mix(0.5), 3)).toBe(true)
+    expect(near(fromBody, mix(0.75), 20)).toBe(false)
+    expect(colourAt(root, ...at)).toBe(fromBody)
     // An html with a background of its own keeps it, and the body paints its own over it.
     expect(colourAt(both, ...at)).not.toBe(fromBody)
     noMismatches(body)
-    for (const renderer of [body, root, both]) renderer.dispose()
+    for (const renderer of [bare, red, body, root, both]) renderer.dispose()
   })
 
   it("leaves the computed backgrounds as written", () => {
@@ -361,48 +375,41 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
 
   it("paints a gradient of the body over the whole window, which is its tile at the start of the document", () => {
     const renderer = mount({}, { backgroundImage: "linear-gradient(#ff0000, #0000ff)", height: 100 }, [])
-    // The body is 100 px high, and the canvas is the window: the gradient is sized by the root, as in Chrome.
-    const upper = colourAt(renderer, 200, 20)
-    const lower = colourAt(renderer, 200, 380)
-    expect(upper).not.toBe(lower)
+    // The body is 100 px high, and the canvas is the window: the gradient is sized by the root, as in Chrome, so the window runs
+    // from red at its top to blue at its bottom, and nothing of it is the gradient of a body of 100 px.
+    const channels = (colour: string) => [0, 2, 4].map((at) => Number.parseInt(colour.slice(at, at + 2), 16))
+    const [upper, middle, lower] = [20, 200, 380].map((y) => channels(colourAt(renderer, 200, y)))
+    expect(upper[0]).toBeGreaterThan(220)
+    expect(upper[2]).toBeLessThan(40)
+    expect(lower[0]).toBeLessThan(40)
+    expect(lower[2]).toBeGreaterThan(220)
+    expect(Math.abs(middle[0] - middle[2])).toBeLessThan(30)
     renderer.dispose()
   })
 
-  it("scrolls a gradient of the body with the document and repeats it, a tile of the window each", () => {
+  // Read from the frame drawn last (`captureShownFrame`): a screenshot builds the frame whole and shows a canvas a frame behind right.
+  it.each([
+    ["the body", {}, { backgroundImage: "linear-gradient(#ff0000, #0000ff)" }],
+    ["the root's own", { backgroundImage: "linear-gradient(#ff0000, #0000ff)" }, {}],
+  ])("scrolls a gradient of %s with the document and repeats it, a tile of the window each", (_, html, body) => {
     const transparent = [...box(10, 400, "transparent"), ...box(11, 400, "transparent"), ...box(12, 400, "transparent")]
-    const renderer = mount({}, { backgroundImage: "linear-gradient(#ff0000, #0000ff)" }, transparent)
-    const sample = (y: number) => colourAt(renderer, 200, y)
+    const renderer = mount(html, body, transparent, false)
+    renderer.setInlineDraws(false)
+    renderer.drawFrame()
+    const sample = (y: number) => colourAt(renderer, 200, y, true)
     const [start, below] = [sample(20), sample(220)]
     expect(near(start, below, 40)).toBe(false)
     const scrollTo = (top: number) => {
       renderer.scrollTo(HTML, undefined, top)
-      renderer.flush()
-      renderer.flush()
+      renderer.drawFrame()
+      renderer.drawFrame()
     }
     scrollTo(200)
     expect(near(sample(20), below)).toBe(true)
     scrollTo(400)
     expect(near(sample(20), start)).toBe(true)
-    noMismatches(renderer)
-    renderer.dispose()
-  })
-
-  it("scrolls a gradient of the root's own with the document and repeats it, as one of the body does", () => {
-    const transparent = [...box(10, 400, "transparent"), ...box(11, 400, "transparent"), ...box(12, 400, "transparent")]
-    const renderer = mount({ backgroundImage: "linear-gradient(#ff0000, #0000ff)" }, {}, transparent)
-    const sample = (y: number) => colourAt(renderer, 200, y)
-    const [start, below] = [sample(20), sample(220)]
-    expect(near(start, below, 40)).toBe(false)
-    const scrollTo = (top: number) => {
-      renderer.scrollTo(HTML, undefined, top)
-      renderer.flush()
-      renderer.flush()
-    }
-    scrollTo(200)
-    expect(near(sample(20), below)).toBe(true)
-    scrollTo(400)
-    expect(near(sample(20), start)).toBe(true)
-    noMismatches(renderer)
+    // What was shown is what a frame built whole shows.
+    expect(near(sample(120), colourAt(renderer, 200, 120))).toBe(true)
     renderer.dispose()
   })
 
