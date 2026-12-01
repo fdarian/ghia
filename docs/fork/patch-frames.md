@@ -908,8 +908,11 @@ keeps what builds it again.
     lifts at `z-index` 0 without `may_lift` naming it) or when something other than a hover that paints only might restyle it (`hover_paint::may_lift_in_any_state`).
     A `position: relative` or `absolute` root at `z-index: auto` (a Tailwind card with an `absolute` badge, a `relative` row with a `relative` dot) that declares the hover itself is taken as a context too when nothing it holds can have a `z-index` other than 0 (`PatchRootScan::pseudo_context`, `stacking::may_form_context_alone`,
     `stacking::may_leave_z_zero`, one pass of the same scan: `PatchRootScan::z_escapes` is whether something in the context of the element may sit at another
-    `z-index`; the argument and what it refuses are in [layout.md](layout.md#stacking-contexts-and-zindex-c3)): the build flags it for gpui and for its record by
-    `Retain::forms_pseudo_context`, and `can_be_patch_root` takes the root unless an element above sets `visibility` (`hides_above`). A static root
+    `z-index`, and `z_escapes_as_item` what only an item of a flex or grid container can (the container counts it, so the cached scan of a subtree reads nothing
+    outside it); the argument and what it refuses are in [layout.md](layout.md#stacking-contexts-and-zindex-c3)): the build flags it for gpui and for its record by
+    `Retain::forms_pseudo_context`, and `can_be_patch_root` takes the root unless an element above sets `visibility` (`hides_above`) or the frame began with a run
+    on a `z-index` or a `visibility` that no style of the subtree says, a script's `element.animate()` (`Retain::stacking_runs`, taken from the animation and transition stores
+    when the first pass of a draw begins, as the runs that lift are). A static root
     that holds a `relative` descendant is not this (the descendant lifts out of it): that is the `hover-positioned-child-static-row` scenario, whole.
     A root is refused too often, never too seldom; the build re-decides with the real flags. `Recording::patch_root` and `Record::patch_root` then ask `Node::hands_lifts_out` (`!forms_context && below.lifts`),
     the clause that a relocation does not share (`Node::blocks_move` is the one a relocation asks: the relevance watch, and a hole among what the root hands out; a
@@ -929,7 +932,11 @@ keeps what builds it again.
   whether anything needs to be repainted): `compute_deltas(preview)`. Each element is mapped to the innermost unit or patch root
   that holds it in the last frame built whole, walking up the tree; an element no root of the frame holds (the frame skipped the
   root above it, so it never visited it, or the root is not a patch root) is `Unpatchable::Hover(id)` and the frame is built whole:
-  that frame visits the roots, and the hover after it is patched. A root the frame has elsewhere than it was recorded that gpui cannot paint
+  that frame visits the roots, and the hover after it is patched. A card that is a pseudo context is such a root below a box that is none (the box that
+  holds the cards lifts them): a frame that replays the box visits no card, so the next hover is built whole once. `hover-positioned-patch.test.tsx` counts
+  it without warming the cards, and the perf gate's `hover-positioned-child` has its one painted frame there: the first crossing, after the idle frames of
+  its preparation replayed the section that holds the twelve rows, so the plan held the six sections that are roots and no row. The rule is every patch
+  root's below a box that is none, not the pseudo context's. A root the frame has elsewhere than it was recorded that gpui cannot paint
   in its region (a mask that differs from the one it recorded under, a culled or direct recording, a scroller in the row that the user scrolls or that has a non-zero offset) is asked of gpui before it is built
   (`Window::patch_blocker`), and counted as `Hover:Relocated`. A row a translate moved is not one, and neither is a row a frame built whole
   replayed from a recording made elsewhere (a list or a scroller scrolled since): both keep a unit, and a patch of either paints in its region
