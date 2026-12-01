@@ -14,6 +14,9 @@
 #   GHIA_ENV="K=V ..." environment for the third arm, e.g. GHIA_ENV="BUN_JSC_useFTLJIT=0". LaunchServices does not pass the
 #                      caller's environment, so that arm is launched with `open -n --env K=V` and its pid found by bundle path
 #   POLL_MS, IDLE_SECONDS  passed to live-phase.ts (defaults 50 ms, 10 s)
+#   SAMPLE=1           also run `sample` (1 ms) on the app pid during type@steady and navigate@steady, plus an extra idle@post (the idle
+#                      baseline), writing <arm>-<pair>.<phase@label>.txt next to the tables (live-phase.ts SAMPLE_PHASES)
+#   SAMPLE_REPS=1      with SAMPLE=1, how many sampled repetitions of type@steady, navigate@steady (the extra ones are type@steady2, ...)
 #   --smoke            one Ghia launch with idle (3 s) and type only; prints the tables, no summary
 #   --env-check        one launch of the ghia-env arm that only checks GHIA_ENV reaches the process (ps eww), then quits
 set -euo pipefail
@@ -93,6 +96,13 @@ launch_app() {
   fi
 }
 
+# type@steady:6,navigate@steady:5,type@steady2:6,... idle@post:11 (name:seconds the sampler runs)
+sample_phases() {
+  local list="type@steady:6,navigate@steady:5" n
+  for n in $(seq 2 "${SAMPLE_REPS:-1}"); do list="$list,type@steady$n:6,navigate@steady$n:5"; done
+  echo "$list,idle@post:11"
+}
+
 session() {
   local arm="$1" pair="$2" out="$3" phases="$4"
   refuse_if_bench_running
@@ -118,6 +128,9 @@ session() {
   [ "$(echo "$window" | jq -r '.appActive and .coveredFraction == 0')" = true ] || die "$arm is not the active, uncovered app: $window"
   local meta
   meta="$(jq -cn --arg arm "$arm" --argjson pair "$pair" --arg env "${GHIA_ENV:-}" '{arm: $arm, pair: $pair, env: (if $arm == "ghia-env" then $env else "" end)}')"
+  if [ "${SAMPLE:-0}" = 1 ]; then
+    export SAMPLE_PREFIX="$out/$arm-$pair" SAMPLE_PHASES="$(sample_phases)"
+  fi
   RUN_META="$meta" JSONL="$out/runs.jsonl" bun "$here/live-phase.ts" "$pid" $phases | tee "$out/$arm-$pair.txt"
 }
 
@@ -151,6 +164,10 @@ mkdir -p "$out"
 : > "$out/runs.jsonl"
 echo "output: $out"
 
+if [ "${SAMPLE:-0}" = 1 ] && [ "$smoke" = 0 ]; then
+  for n in $(seq 2 "${SAMPLE_REPS:-1}"); do phases="$phases type@steady$n navigate@steady$n"; done
+  phases="$phases idle@post"
+fi
 arms=(ghia gpui)
 [ -z "${GHIA_ENV:-}" ] || arms+=(ghia-env)
 if [ "$smoke" = 1 ]; then arms=(ghia); fi

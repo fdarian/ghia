@@ -12,6 +12,10 @@
 //   BUCKET_MS=250      width of the buckets of the instructions timeline (0 turns it off)
 //   JSONL=<path>       append one raw record per phase (every thread, every tier, process totals, reconciliation)
 //   RUN_META='{"app":"ghia","pair":1}'  merged into every JSONL record
+//   SAMPLE_PHASES="type@steady:6,navigate@steady:5"  run `sample <pid> <seconds> 1 -file <SAMPLE_PREFIX>.<phase@label>.txt` (1 ms, call graph of every
+//                      thread) around those phases only, started 0.3 s before the harness; the number is the sample's length in seconds
+//                      (the phase plus about a second of slack). SAMPLE_PREFIX is required with it. Samplers perturb: the phase's counters
+//                      are those of a sampled run.
 //   PHASE_LOG=<path>   append "name t0 t1 cpu_ms=.. main_ms=.. instr_m=.." per phase (seconds on the mach_absolute_time clock)
 // Per thread and tier (tier 0 = Super, 1 = Performance on an M-series Pro/Max with Super cores), from
 // proc_pidinfo(PROC_PIDTHREADCOUNTS): instructions, cycles, CPU time, energy. Process totals come from proc_pid_rusage
@@ -28,6 +32,14 @@ const helper = process.env.GHIA_BENCH_HELPER ?? `${homedir()}/code/fdarian/ghia-
 const POLL_MS = Number(process.env.POLL_MS ?? "50")
 const BUCKET_MS = Number(process.env.BUCKET_MS ?? "250")
 const IDLE_SECONDS = process.env.IDLE_SECONDS ?? "10"
+const samplePhases = new Map<string, number>(
+  (process.env.SAMPLE_PHASES ?? "").split(",").filter(Boolean).map((entry) => {
+    const [name, seconds] = entry.split(":")
+    return [name!, Number(seconds)] as [string, number]
+  }),
+)
+const samplePrefix = process.env.SAMPLE_PREFIX
+if (samplePhases.size > 0 && !samplePrefix) throw new Error("SAMPLE_PHASES needs SAMPLE_PREFIX")
 const runMeta: Record<string, unknown> = process.env.RUN_META ? JSON.parse(process.env.RUN_META) : {}
 
 const PROC_PIDTASKINFO = 4
@@ -267,10 +279,17 @@ async function runPhase(spec: string) {
   const timer = setInterval(() => snapshots.push(snapshot()), POLL_MS)
   const own = base.startsWith("own:")
   const command = helperCommand(base)
+  const sampleSeconds = samplePhases.get(spec)
+  const sampler =
+    sampleSeconds === undefined
+      ? undefined
+      : Bun.spawn(["sample", String(pid), String(sampleSeconds), "1", "-file", `${samplePrefix}.${spec}.txt`], { stdout: "ignore", stderr: "ignore" })
+  if (sampler) await Bun.sleep(300)
   const child = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" })
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   clearInterval(timer)
   snapshots.push(snapshot())
+  if (sampler) await sampler.exited
   if (code !== 0) throw new Error(`${command.join(" ")} failed: ${stderr.trim()}`)
   const result: PhaseResult = own ? fromPoster(base, JSON.parse(stdout)) : (JSON.parse(stdout) as PhaseResult)
 
