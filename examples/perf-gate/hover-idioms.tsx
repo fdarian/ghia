@@ -13,6 +13,7 @@ export const SECTION_NAMES = [
   'transition-all',
   'listener',
   'table-row',
+  'row-transition-child',
 ] as const
 export type SectionName = (typeof SECTION_NAMES)[number]
 
@@ -21,6 +22,9 @@ export const ROW_HEIGHT = 24
 export const SECTION_TOP = 20
 export const SECTION_LEFT = 10
 export const SECTION_PITCH = 180
+/** The window holds this many sections side by side; the next ones start a band below. */
+const SECTIONS_PER_BAND = 7
+const BAND_PITCH = 320
 const SECTION_WIDTH = 176
 
 /** Tailwind v4's `transition` utility: the literal list, and the timing function and duration from variables. */
@@ -29,7 +33,7 @@ const TAILWIND_TRANSITION_PROPERTY =
 
 const SHEET = `
   :root { --default-transition-duration: 150ms; --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1) }
-  .section { position: absolute; top: ${SECTION_TOP}px; width: ${SECTION_WIDTH}px }
+  .section { position: absolute; width: ${SECTION_WIDTH}px }
   .row { height: ${ROW_HEIGHT}px; background-color: #FFFFFF }
   .swatch { margin-left: 100px; width: 16px; height: 16px; border-radius: 8px; background-color: #2563EB }
   .relative { position: relative }
@@ -44,7 +48,15 @@ const SHEET = `
 `
 
 function swatchClass(section: SectionName): string {
-  return section === 'positioned-child' || section === 'positioned-child-static-row' ? 'swatch relative' : 'swatch'
+  switch (section) {
+    case 'positioned-child':
+    case 'positioned-child-static-row':
+      return 'swatch relative'
+    case 'row-transition-child':
+      return 'swatch transition'
+    default:
+      return 'swatch'
+  }
 }
 
 function rowClass(section: SectionName): string {
@@ -95,7 +107,12 @@ function Table() {
 
 /** The window's x of the left edge of a section's column. */
 export function sectionLeft(section: SectionName): number {
-  return SECTION_LEFT + SECTION_NAMES.indexOf(section) * SECTION_PITCH
+  return SECTION_LEFT + (SECTION_NAMES.indexOf(section) % SECTIONS_PER_BAND) * SECTION_PITCH
+}
+
+/** The window's y of the top edge of a section's column. */
+export function sectionTop(section: SectionName): number {
+  return SECTION_TOP + Math.floor(SECTION_NAMES.indexOf(section) / SECTIONS_PER_BAND) * BAND_PITCH
 }
 
 export function HoverIdioms() {
@@ -104,7 +121,7 @@ export function HoverIdioms() {
       <style>{SHEET}</style>
       <For each={SECTION_NAMES}>
         {(section) => (
-          <div class="section" style={{ left: `${sectionLeft(section)}px` }}>
+          <div class="section" style={{ left: `${sectionLeft(section)}px`, top: `${sectionTop(section)}px` }}>
             {section === 'table-row' ? <Table /> : <Rows section={section} />}
           </div>
         )}

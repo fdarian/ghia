@@ -5,8 +5,8 @@ import { App, type Message } from './app'
 import {
   HoverIdioms,
   ROW_HEIGHT as IDIOM_ROW_HEIGHT,
-  SECTION_TOP,
   sectionLeft,
+  sectionTop,
   type SectionName,
 } from './hover-idioms'
 
@@ -285,7 +285,7 @@ function hover(name: string, styling: Styling): Scenario {
 const IDIOM_TRANSITION_FRAMES = 24
 
 function idiomPoint(section: SectionName, row: number): { x: number; y: number } {
-  return { x: sectionLeft(section) + 4, y: SECTION_TOP + row * IDIOM_ROW_HEIGHT + IDIOM_ROW_HEIGHT / 2 }
+  return { x: sectionLeft(section) + 4, y: sectionTop(section) + row * IDIOM_ROW_HEIGHT + IDIOM_ROW_HEIGHT / 2 }
 }
 
 /** The background colour of the row (`div`, or the `tr` of a table) under the window point. */
@@ -424,6 +424,7 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-transition-all', 'transition-all', true),
   idiomHover('hover-listener', 'listener', false),
   idiomHover('hover-table-row', 'table-row', false),
+  idiomHover('hover-row-transition-child', 'row-transition-child', false),
   {
     name: 'idle',
     fixture: mailbox('inline'),
