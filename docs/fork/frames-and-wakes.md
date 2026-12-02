@@ -206,8 +206,9 @@ again for a second after that frame, otherwise it trims the `CAMetalLayer`'s spa
 1x, [syncing-upstream.md](syncing-upstream.md#engine-patches-we-carry)) and is not armed again. That main-queue block is
 a run-loop wake like any other, so `tick()` runs once for it and the loop goes quiet. There is no timer: a window that
 presents nothing costs one wake after a burst. The #77 rule ("an idle window gets no wakes") holds from then on, and the
-"frame of a key for an idle window" tests in `packages/react/src/__tests__/events.test.tsx` count it exactly: 1 wake
-after the last key, 0 over 3 s more.
+"frame of a key for an idle window" tests in `packages/react/src/__tests__/events.test.tsx` count it: one or two wakes (three on a loaded machine) in
+the 2 s after the last key (the check a burst armed earlier may fire first and arm itself again, then the trim's), at
+most one stray wake over 3 s more (a repeating check would make about three).
 ### Input to an idle window (#93)
 
 With only the watch, an idle window did not wake on input: a key down, a mouse move, a click or a scroll sat in AppKit's

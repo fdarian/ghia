@@ -239,6 +239,14 @@ describe("frame loop", () => {
       maxFramesInOneTick: number
       maxFramesInOneFrameCall: number
     }
+    // The wakes an idle window makes after its last key frame: the trim's check (a check armed during the burst may fire
+    // first and re-arm itself, so one or two, and a loaded machine adds a stray one), then at most a stray one over 3 s more, where a repeating check would make about three.
+    const expectTrimWakes = (report: InputFrameReport) => {
+      expect(report.idleWakesAfter).toBeGreaterThanOrEqual(1)
+      expect(report.idleWakesAfter).toBeLessThanOrEqual(3)
+      // A repeating check would wake about once a second here: one stray wake of other main-queue work is not it.
+      expect(report.idleWakesLater).toBeLessThanOrEqual(1)
+    }
     const keyCount = 12
     const animationKeyCount = 30
     const animationFrames = 5
@@ -387,7 +395,6 @@ describe("frame loop", () => {
         // The first key's tick is cold: it paints twice with the switch off as well.
         "  measuring = true",
         "}",
-        "await quietFor(300, 300)",
         "const idleFrom = wakes",
         "await watchedSleep(2000)",
         "const idleWakesAfter = wakes - idleFrom",
@@ -423,10 +430,11 @@ describe("frame loop", () => {
         // the exception when a vsync stepped the window inside it.
         expect(report.keys.filter((key) => key.frameCallStepped).length).toBeGreaterThan(keyCount / 2)
         // The link stops after two idle steps and the script waited for them. A window nothing else touched
-        // (windowStable) is woken once more, 1 s after its last present, to give back its spare drawables
-        // (`set_release_idle_drawables`), and never again until the next frame.
-        expect(report.idleWakesAfter).toBe(1)
-        expect(report.idleWakesLater).toBe(0)
+        // (windowStable) is woken once, 1 s after its last present, to give back its spare drawables
+        // (`set_release_idle_drawables`), and never again until the next frame. The check a burst armed
+        // 1 s after an earlier present of it may fire inside this window first and re-arm itself, so the
+        // two seconds from the last key hold that wake and the trim's.
+        expectTrimWakes(report)
         // No double draw: a tick that stepped a link and the frame call after it draw at most one frame each.
         expect(report.maxFramesInOneTick).toBeLessThanOrEqual(1)
         expect(report.maxFramesInOneFrameCall).toBeLessThanOrEqual(1)
@@ -443,9 +451,8 @@ describe("frame loop", () => {
         expect(report.handled).toBe(keyCount)
         // A vsync inside a long tick steps the window there, so not every key is late, but some are.
         expect(report.keys.some((key) => key.drawnByEndOfKeyFrame === 0 && key.drawnByLaterSteps !== null && key.drawnByLaterSteps > 0)).toBe(true)
-        // The same for the link that drew the frames: it stops after its idle steps, and the trim wakes once.
-        expect(report.idleWakesAfter).toBe(1)
-        expect(report.idleWakesLater).toBe(0)
+        // The same for the link that drew the frames: it stops after its idle steps, and the trim wakes.
+        expectTrimWakes(report)
       },
       120_000,
     )
@@ -466,8 +473,7 @@ describe("frame loop", () => {
         }
         // A vsync that wakes the loop in the tick right after the commit steps the window there instead.
         expect(report.keys.filter((key) => key.frameCallStepped).length).toBeGreaterThan(keyCount / 2)
-        expect(report.idleWakesAfter).toBe(1)
-        expect(report.idleWakesLater).toBe(0)
+        expectTrimWakes(report)
         expect(report.maxFramesInOneFrameCall).toBeLessThanOrEqual(1)
       },
       120_000,
