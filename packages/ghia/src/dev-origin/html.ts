@@ -100,32 +100,38 @@ export function createHtmlStart(): HtmlStart {
       for (const step of steps) if (step.kind === "classic") await runClassic(step.element, nextInlineName)
       const seen = new Map<string, number>()
       let entryError: { readonly error: unknown } | undefined
-      for (const step of steps) {
-        if (step.kind === "entry") {
-          // The scripts after the entry still run, as they would in a page whose entry threw; the error is for dev() and the reload queue.
-          try {
-            await options.importEntry()
-          } catch (error) {
-            entryError = { error }
+      try {
+        for (const step of steps) {
+          if (step.kind === "entry") {
+            // The scripts after the entry still run, as they would in a page whose entry threw; the error is for dev() and the reload queue.
+            try {
+              await options.importEntry()
+            } catch (error) {
+              entryError = { error }
+            }
+            continue
           }
-          continue
+          if (step.kind !== "deferred") continue
+          await runDeferred(
+            step.element,
+            base,
+            options.runner(),
+            (code) => {
+              // Named by its text, so a reload reuses the entries and the module graph stays as large as the distinct scripts; the
+              // same text twice in one page is two scripts, and the query makes the second a module of its own.
+              const id = `${INLINE_MODULE_PREFIX}${createHash("sha1").update(code).digest("hex").slice(0, 16)}.js`
+              const repeats = seen.get(id) ?? 0
+              seen.set(id, repeats + 1)
+              inlineModules.set(id, code)
+              return repeats === 0 ? id : `${id}?n=${repeats}`
+            },
+            nextInlineName
+          )
         }
-        if (step.kind !== "deferred") continue
-        await runDeferred(
-          step.element,
-          base,
-          options.runner(),
-          (code) => {
-            // Named by its text, so a reload reuses the entries and the module graph stays as large as the distinct scripts; the
-            // same text twice in one page is two scripts, and the query makes the second a module of its own.
-            const id = `${INLINE_MODULE_PREFIX}${createHash("sha1").update(code).digest("hex").slice(0, 16)}.js`
-            const repeats = seen.get(id) ?? 0
-            seen.set(id, repeats + 1)
-            inlineModules.set(id, code)
-            return repeats === 0 ? id : `${id}?n=${repeats}`
-          },
-          nextInlineName
-        )
+      } catch (error) {
+        // A step that throws outside the reported failures stops the walk, but a failed entry stays the error that rejects the start.
+        if (entryError === undefined) throw error
+        console.error("ghia dev: a tag after the failed entry threw and the rest were skipped", error)
       }
       if (entryError !== undefined) throw entryError.error
     },

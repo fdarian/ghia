@@ -398,6 +398,22 @@ describe("the walk over the injected tags", () => {
     expect(imported.filter((id) => id.startsWith("/") || id === ENTRY)).toEqual(["/head", ENTRY, "/appended"])
   })
 
+  test("rejects with the error of the entry when a later step throws as well, and logs the later one", async () => {
+    const base = options("")
+    const failure = new Error("entry failed")
+    const html = '<body><ghia-entry></ghia-entry><script type="module" src="http://other.example/x.js"></script></body>'
+    await expect(
+      createHtmlStart().start({
+        ...base,
+        server: { ...base.server, transformIndexHtml: async () => html },
+        importEntry: async () => {
+          throw failure
+        },
+      })
+    ).rejects.toBe(failure)
+    expect(String(error.mock.calls[0][1])).toContain("another origin")
+  })
+
   test("forgets the inline modules of the previous start", async () => {
     const start = createHtmlStart()
     await start.start(options('<head><script type="module">export const a = 1</script></head>'))

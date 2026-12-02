@@ -175,6 +175,21 @@ describe("the dev fetch", () => {
             devServer.middlewares.use("/destroy-unread", (request) => {
               request.destroy(request.url === "/error" ? new Error("x") : undefined)
             })
+            devServer.middlewares.use("/destroy-after-end", (request, response) => {
+              response.statusCode = 413
+              response.end("Payload Too Large")
+              if (request.url === "/socket") request.socket.destroy()
+              else request.destroy()
+            })
+            devServer.middlewares.use("/destroy-then-next", (request, response, next) => {
+              if (request.url === "/request") request.destroy()
+              else response.destroy()
+              next()
+            })
+            devServer.middlewares.use("/next-then-header", (_request, response, next) => {
+              next()
+              response.setHeader("x-late", "1")
+            })
             devServer.middlewares.use("/missing-aborted", (request, _response, next) => {
               request.on("close", () => {
                 missingAborted = request.aborted
@@ -395,6 +410,28 @@ describe("the dev fetch", () => {
       expect(failure).toBeInstanceOf(TypeError)
       expect(((failure as TypeError).cause as Error | undefined)?.message).toBe(message)
     }
+  })
+
+  test("keeps the body of a response that ended before request.destroy() or request.socket.destroy()", async () => {
+    for (const path of ["/destroy-after-end/request", "/destroy-after-end/socket"]) {
+      const response = await fetch(path)
+      expect(response.status).toBe(413)
+      expect(await response.text()).toBe("Payload Too Large")
+    }
+  })
+
+  test("rejects with a network error when a middleware destroys the request or the response and then calls next()", async () => {
+    for (const path of ["/destroy-then-next/request", "/destroy-then-next/response"]) {
+      const failure = await fetch(path).then(
+        () => undefined,
+        (error: unknown) => error
+      )
+      expect(failure).toBeInstanceOf(TypeError)
+    }
+  })
+
+  test("answers 404 after next() without throwing from a setHeader in the same tick", async () => {
+    expect((await fetch("/next-then-header/x")).status).toBe(404)
   })
 
   test("lets a middleware destroy a request it has read with an error without crashing, and still answer", async () => {
