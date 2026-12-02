@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "node:http"
+import { EventEmitter } from "node:events"
 import { Readable, Writable } from "node:stream"
 
 type HeaderValue = string | number | readonly string[]
@@ -8,31 +9,67 @@ export type InProcessRequestInit = {
   readonly method: string
   readonly headers: Record<string, string>
   readonly body: Uint8Array | undefined
-  /** Called when a middleware destroys the connection of the request (`request.socket.destroy()`). */
-  readonly onSocketDestroy: () => void
+  readonly socket: InProcessSocket
 }
 
-/** What `http-proxy-3`, Vite and connect read of `request.socket` and `request.connection`; no connection is opened. */
-export class InProcessSocket {
+/**
+ * What `http-proxy-3`, Vite, connect and `on-finished` read of `request.socket` and `request.connection`; no connection is opened.
+ * `close` fires when the exchange ends, whichever side ended it.
+ */
+export class InProcessSocket extends EventEmitter {
   readonly remoteAddress = "127.0.0.1"
   readonly remotePort = 0
   readonly encrypted = false
   private gone = false
 
-  constructor(private readonly onDestroy: () => void) {}
+  /** `onDestroy` is called when a middleware destroys the connection (`request.socket.destroy()`). */
+  constructor(private readonly onDestroy: () => void) {
+    super()
+  }
 
   get destroyed(): boolean {
     return this.gone
   }
 
+  get readable(): boolean {
+    return !this.gone
+  }
+
+  get writable(): boolean {
+    return !this.gone
+  }
+
   destroy(): this {
     if (this.gone) return this
-    this.gone = true
     this.onDestroy()
+    this.close()
     return this
   }
 
+  /** The exchange is over: what a real socket reports to `close` listeners, without calling `onDestroy`. */
+  close(): void {
+    if (this.gone) return
+    this.gone = true
+    process.nextTick(() => this.emit("close", false))
+  }
+
   setTimeout(): this {
+    return this
+  }
+
+  setNoDelay(): this {
+    return this
+  }
+
+  setKeepAlive(): this {
+    return this
+  }
+
+  ref(): this {
+    return this
+  }
+
+  unref(): this {
     return this
   }
 }
@@ -49,6 +86,8 @@ export class InProcessRequest extends Readable {
   readonly httpVersionMinor = 1
   readonly socket: InProcessSocket
   readonly connection: InProcessSocket
+  aborted = false
+  readonly complete = true
 
   constructor(init: InProcessRequestInit) {
     super()
@@ -57,13 +96,28 @@ export class InProcessRequest extends Readable {
     this.method = init.method
     this.headers = init.headers
     this.rawHeaders = Object.entries(init.headers).flat()
-    this.socket = new InProcessSocket(init.onSocketDestroy)
-    this.connection = this.socket
+    this.socket = init.socket
+    this.connection = init.socket
     if (init.body !== undefined && init.body.byteLength > 0) this.push(init.body)
     this.push(null)
   }
 
   override _read(): void {}
+
+  /** Node emits an `error` of `destroy(error)` only to a request that listens for it. */
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    callback(error !== null && this.listenerCount("error") > 0 ? error : null)
+  }
+
+  /** The response is over, as Node closes the request of a finished or dropped exchange, so `request.on("close")` fires. */
+  endExchange(aborted: boolean): void {
+    if (aborted) {
+      this.aborted = true
+      this.emit("aborted")
+    }
+    this.destroy()
+    this.socket.close()
+  }
 }
 
 /**
@@ -75,29 +129,40 @@ export class InProcessResponse extends Writable {
   statusCode = 200
   statusMessage: string | undefined = undefined
   req: IncomingMessage | undefined = undefined
+  socket: InProcessSocket | undefined = undefined
+  connection: InProcessSocket | undefined = undefined
   readonly body: ReadableStream<Uint8Array>
   private readonly headerEntries = new Map<string, { name: string; value: HeaderValue }>()
   private controller: ReadableStreamDefaultController<Uint8Array> | undefined = undefined
   private pendingWrite: (() => void) | undefined = undefined
   private discarding = false
-  private abortReason: unknown = undefined
+  private failureReason: unknown = undefined
   private sent = false
 
   constructor() {
     super()
-    this.body = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        this.controller = controller
+    // Room for a small response, so `end(small)` reaches `finish` when nobody reads the body; a write beyond it waits for the reader.
+    this.body = new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          this.controller = controller
+        },
+        pull: () => {
+          const release = this.pendingWrite
+          this.pendingWrite = undefined
+          release?.()
+        },
+        cancel: () => {
+          this.destroy()
+        },
       },
-      pull: () => {
-        const release = this.pendingWrite
-        this.pendingWrite = undefined
-        release?.()
-      },
-      cancel: () => {
-        this.destroy()
-      },
-    })
+      new ByteLengthQueuingStrategy({ highWaterMark: 64 * 1024 })
+    )
+  }
+
+  /** Why the exchange ended before the response did: what the body stream errors with, and what rejects a `fetch` that has no head yet. */
+  get failure(): unknown {
+    return this.failureReason
   }
 
   get headersSent(): boolean {
@@ -118,7 +183,7 @@ export class InProcessResponse extends Writable {
 
   /** Ends the response as a dropped connection: the body stream errors with `reason`. */
   abort(reason: unknown): void {
-    this.abortReason = reason
+    this.failureReason = reason
     this.destroy()
   }
 
@@ -195,7 +260,8 @@ export class InProcessResponse extends Writable {
     this.markSent()
     const controller = this.controller
     if (this.discarding || controller === undefined) return callback()
-    controller.enqueue(chunk)
+    // A middleware may reuse its buffer once it has written it.
+    controller.enqueue(new Uint8Array(chunk))
     if (controller.desiredSize !== null && controller.desiredSize > 0) callback()
     else this.pendingWrite = callback
   }
@@ -206,11 +272,16 @@ export class InProcessResponse extends Writable {
     callback()
   }
 
+  /** `destroy(error)` is a network error whose cause is `error`; as in Node, the `error` event is emitted only when something listens for it. */
   override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
     if (!this.writableFinished) {
-      this.controller?.error(error ?? this.abortReason ?? new TypeError("The response was destroyed before it ended"))
+      this.failureReason ??=
+        error === null
+          ? new TypeError("The response was destroyed before it ended")
+          : new TypeError("The response was destroyed with an error", { cause: error })
+      this.controller?.error(this.failureReason)
     }
-    callback(error)
+    callback(error !== null && this.listenerCount("error") > 0 ? error : null)
   }
 
   private markSent(): void {

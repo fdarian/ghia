@@ -1,5 +1,5 @@
 import { STATUS_CODES, type IncomingMessage, type ServerResponse } from "node:http"
-import { InProcessRequest, InProcessResponse } from "./in-process-http.js"
+import { InProcessRequest, InProcessResponse, InProcessSocket } from "./in-process-http.js"
 
 export interface DevFetchServer {
   readonly middlewares: {
@@ -118,14 +118,11 @@ function serve(server: DevFetchServer, hop: Hop, signal: AbortSignal): Promise<R
   if (hop.body !== undefined && headers["content-length"] === undefined) headers["content-length"] = String(hop.body.byteLength)
   const target = hop.url.pathname + hop.url.search
   const outgoing = new InProcessResponse()
-  const incoming = new InProcessRequest({
-    url: target,
-    method: hop.method,
-    headers,
-    body: hop.body,
-    onSocketDestroy: () => outgoing.abort(new TypeError("The connection was destroyed")),
-  })
+  const socket = new InProcessSocket(() => outgoing.abort(new TypeError("The connection was destroyed")))
+  const incoming = new InProcessRequest({ url: target, method: hop.method, headers, body: hop.body, socket })
   outgoing.req = incoming as unknown as IncomingMessage
+  outgoing.socket = socket
+  outgoing.connection = socket
 
   return new Promise<Response>((resolve, reject) => {
     let answered = false
@@ -148,7 +145,8 @@ function serve(server: DevFetchServer, hop: Hop, signal: AbortSignal): Promise<R
     signal.addEventListener("abort", abort, { once: true })
     outgoing.once("close", () => {
       signal.removeEventListener("abort", abort)
-      fail(signal.aborted ? signal.reason : new TypeError("The connection was closed before a response"))
+      incoming.endExchange(!outgoing.writableFinished)
+      fail(signal.aborted ? signal.reason : (outgoing.failure ?? new TypeError("The connection was closed before a response")))
     })
     outgoing.once("headers", () => answer(() => toResponse(hop.method, outgoing)))
     // Connect hands `out` the error of the chain or, after the last middleware, nothing: what finalhandler turns into a 500 or a 404 on a real server.
@@ -157,9 +155,10 @@ function serve(server: DevFetchServer, hop: Hop, signal: AbortSignal): Promise<R
         if (!outgoing.writableEnded) outgoing.abort(error ?? new Error(`${target} was not answered`))
         return
       }
-      if (error === undefined) return answer(() => new Response("Not Found", { status: 404, statusText: "Not Found" }))
-      const message = error instanceof Error ? error.message : String(error)
-      answer(() => new Response(message, { status: 500, statusText: "Internal Server Error" }))
+      if (error === undefined) answer(() => new Response("Not Found", { status: 404, statusText: "Not Found" }))
+      else answer(() => new Response(error instanceof Error ? error.message : String(error), { status: 500, statusText: "Internal Server Error" }))
+      // The answer is not the middleware's response, which would otherwise keep the abort listener on a long-lived signal.
+      outgoing.destroy()
     }
     // The in-process pair implements what the middlewares use of the Node types, not all of them.
     server.middlewares.handle(incoming as unknown as IncomingMessage, outgoing as unknown as ServerResponse, out)

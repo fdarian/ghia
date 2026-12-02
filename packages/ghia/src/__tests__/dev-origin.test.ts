@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { getEventListeners } from "node:events"
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createServer, type ViteDevServer } from "vite"
@@ -17,10 +18,22 @@ describe("the dev fetch", () => {
   const originalFetch = globalThis.fetch
   let streamEnded = false
   let hangClosed = false
+  let ticks = 0
+  let requestClosed = false
+  let socketClosed = false
+  let finished = false
+  let passedOnClosed = false
+  let destroyErrors: Error[] = []
 
   beforeEach(async () => {
     streamEnded = false
     hangClosed = false
+    ticks = 0
+    requestClosed = false
+    socketClosed = false
+    finished = false
+    passedOnClosed = false
+    destroyErrors = []
     mkdirSync(SCRATCH_ROOT, { recursive: true })
     root = mkdtempSync(join(SCRATCH_ROOT, "dev-fetch-"))
     writeFileSync(join(root, "note.txt"), "static note")
@@ -90,6 +103,69 @@ describe("the dev fetch", () => {
                 response.end("data: two\n\n")
                 streamEnded = true
               }, 400)
+            })
+            devServer.middlewares.use("/ticker", (request, response) => {
+              response.writeHead(200, { "Content-Type": "text/event-stream" })
+              response.write("tick\n\n")
+              const timer = setInterval(() => {
+                ticks += 1
+                response.write("tick\n\n")
+              }, 5)
+              request.on("close", () => {
+                clearInterval(timer)
+                requestClosed = true
+              })
+            })
+            devServer.middlewares.use("/socket", (request, response) => {
+              request.socket.on("close", () => {
+                socketClosed = true
+              })
+              request.connection.on("close", () => {})
+              response.socket?.setNoDelay(true)
+              response.socket?.setKeepAlive(true)
+              response.socket?.ref()
+              response.socket?.unref()
+              response.setHeader("X-Shared", String(response.socket === request.socket && response.connection === request.socket))
+              response.setHeader("X-Complete", String(request.complete))
+              response.end("ok")
+            })
+            devServer.middlewares.use("/finish", (_request, response) => {
+              response.on("finish", () => {
+                finished = true
+              })
+              response.end("small")
+            })
+            devServer.middlewares.use("/big", (_request, response) => {
+              response.write(Buffer.alloc(200_000, "x"), () => {
+                finished = true
+              })
+            })
+            devServer.middlewares.use("/reuse", (_request, response) => {
+              const buffer = Buffer.from("aaaa")
+              response.write(buffer)
+              buffer.fill("z")
+              response.end(buffer)
+            })
+            devServer.middlewares.use("/gone", (_request, response, next) => {
+              response.on("close", () => {
+                passedOnClosed = true
+              })
+              next()
+            })
+            devServer.middlewares.use("/destroy-early", (request, response) => {
+              if (request.url === "/handled") response.on("error", (error) => destroyErrors.push(error))
+              response.destroy(new Error("early"))
+            })
+            devServer.middlewares.use("/destroy-late", (request, response) => {
+              response.writeHead(200)
+              response.write("head")
+              if (request.url === "/handled") response.on("error", (error) => destroyErrors.push(error))
+              setTimeout(() => response.destroy(new Error("late")), 20)
+            })
+            devServer.middlewares.use("/destroy-request", (request, response) => {
+              if (request.url === "/handled") request.on("error", (error) => destroyErrors.push(error))
+              request.destroy(new Error("request"))
+              response.end("still answered")
             })
             devServer.middlewares.use("/hang", (_request, response) => {
               response.writeHead(200, { "Content-Type": "text/plain" })
@@ -267,6 +343,103 @@ describe("the dev fetch", () => {
     await response.body!.cancel()
     await Bun.sleep(20)
     expect(hangClosed).toBe(true)
+  })
+
+  test("turns response.destroy(error) before the head into a network error with the error as its cause, with or without an error listener", async () => {
+    for (const path of ["/destroy-early/unhandled", "/destroy-early/handled"]) {
+      const failure = await fetch(path).then(
+        () => undefined,
+        (error: unknown) => error
+      )
+      expect(failure).toBeInstanceOf(TypeError)
+      expect(((failure as TypeError).cause as Error).message).toBe("early")
+    }
+    expect(destroyErrors.map((error) => error.message)).toEqual(["early"])
+  })
+
+  test("errors the body when response.destroy(error) comes after the head", async () => {
+    for (const path of ["/destroy-late/unhandled", "/destroy-late/handled"]) {
+      const response = await fetch(path)
+      const reader = response.body!.getReader()
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe("head")
+      const failure = await reader.read().then(
+        () => undefined,
+        (error: unknown) => error
+      )
+      expect(failure).toBeInstanceOf(TypeError)
+      expect(((failure as TypeError).cause as Error).message).toBe("late")
+    }
+    expect(destroyErrors.map((error) => error.message)).toEqual(["late"])
+  })
+
+  test("lets a middleware destroy the request with an error without crashing, and still answer", async () => {
+    expect(await (await fetch("/destroy-request/unhandled")).text()).toBe("still answered")
+    expect(await (await fetch("/destroy-request/handled")).text()).toBe("still answered")
+    await Bun.sleep(20)
+    expect(destroyErrors.map((error) => error.message)).toEqual(["request"])
+  })
+
+  test("closes the request when the body is cancelled, so the SSE idiom stops its timer", async () => {
+    const response = await fetch("/ticker")
+    const reader = response.body!.getReader()
+    await reader.read()
+    await reader.cancel()
+    await Bun.sleep(30)
+    expect(requestClosed).toBe(true)
+    const stopped = ticks
+    await Bun.sleep(30)
+    expect(ticks).toBe(stopped)
+  })
+
+  test("closes the request when the signal aborts", async () => {
+    const controller = new AbortController()
+    const response = await fetch("/ticker", { signal: controller.signal })
+    await response.body!.getReader().read()
+    controller.abort(new Error("stop"))
+    await Bun.sleep(30)
+    expect(requestClosed).toBe(true)
+    const stopped = ticks
+    await Bun.sleep(30)
+    expect(ticks).toBe(stopped)
+  })
+
+  test("gives the request and the response one socket that emits close when the exchange ends", async () => {
+    const response = await fetch("/socket")
+    expect(response.headers.get("x-shared")).toBe("true")
+    expect(response.headers.get("x-complete")).toBe("true")
+    expect(await response.text()).toBe("ok")
+    await Bun.sleep(20)
+    expect(socketClosed).toBe(true)
+  })
+
+  test("finishes a small response nobody reads, and holds a big one until it is read", async () => {
+    await fetch("/finish")
+    await Bun.sleep(20)
+    expect(finished).toBe(true)
+
+    finished = false
+    const response = await fetch("/big")
+    await Bun.sleep(20)
+    expect(finished).toBe(false)
+    const reader = response.body!.getReader()
+    await reader.read()
+    await Bun.sleep(20)
+    expect(finished).toBe(true)
+    await reader.cancel()
+  })
+
+  test("copies what is written, so a middleware can reuse its buffer", async () => {
+    expect(await (await fetch("/reuse")).text()).toBe("aaaazzzz")
+  })
+
+  test("releases a signal's abort listener, and the response, when no middleware answers", async () => {
+    const controller = new AbortController()
+    const before = getEventListeners(controller.signal, "abort").length
+    const response = await fetch("/gone/missing", { signal: controller.signal })
+    expect(response.status).toBe(404)
+    await Bun.sleep(20)
+    expect(passedOnClosed).toBe(true)
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(before)
   })
 
   test("leaves another origin to the fetch that was installed before, and restores it", async () => {
