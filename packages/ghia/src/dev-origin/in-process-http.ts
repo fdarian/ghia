@@ -22,8 +22,8 @@ export class InProcessSocket extends EventEmitter {
   readonly encrypted = false
   private gone = false
 
-  /** `onDestroy` is called when a middleware destroys the connection (`request.socket.destroy()`). */
-  constructor(private readonly onDestroy: () => void) {
+  /** `onDestroy` is called when a middleware destroys the connection (`request.socket.destroy()`, or `request.destroy()` before the body was read), with the error if any. */
+  constructor(private readonly onDestroy: (error: Error | undefined) => void) {
     super()
   }
 
@@ -39,9 +39,9 @@ export class InProcessSocket extends EventEmitter {
     return !this.gone
   }
 
-  destroy(): this {
+  destroy(error?: Error): this {
     if (this.gone) return this
-    this.onDestroy()
+    this.onDestroy(error)
     this.close()
     return this
   }
@@ -88,6 +88,7 @@ export class InProcessRequest extends Readable {
   readonly connection: InProcessSocket
   aborted = false
   readonly complete = true
+  private exchangeOver = false
 
   constructor(init: InProcessRequestInit) {
     super()
@@ -104,14 +105,24 @@ export class InProcessRequest extends Readable {
 
   override _read(): void {}
 
-  /** Node emits an `error` of `destroy(error)` only to a request that listens for it. */
+  /**
+   * Node emits an `error` of `destroy(error)` only to a request that listens for it. A request destroyed before its body was read, with
+   * the exchange still open, is a dropped connection: `aborted`, and the socket goes with it, which fails the response.
+   */
   override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    if (!this.exchangeOver && !this.readableEnded) {
+      this.aborted = true
+      this.emit("aborted")
+      this.socket.destroy(error ?? undefined)
+    }
     callback(error !== null && this.listenerCount("error") > 0 ? error : null)
   }
 
   /** The response is over, as Node closes the request of a finished or dropped exchange, so `request.on("close")` fires. */
   endExchange(aborted: boolean): void {
-    if (aborted) {
+    if (this.exchangeOver) return
+    this.exchangeOver = true
+    if (aborted && !this.aborted) {
       this.aborted = true
       this.emit("aborted")
     }

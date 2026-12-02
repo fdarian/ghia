@@ -117,7 +117,7 @@ describe("the walk over the injected tags", () => {
       fetched.push({ url: String(input), headers: Object.fromEntries(new Headers(init?.headers)) })
       const response = responses[String(input)]
       if (response === undefined) throw new Error(`unexpected fetch of ${String(input)}`)
-      return response
+      return response.clone()
     }, originalFetch)
   }
 
@@ -288,13 +288,26 @@ describe("the walk over the injected tags", () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
-  test("runs classic scripts in the global lexical scope, named after their source", async () => {
-    stubFetch({ "/b.js": new Response('__html_test_log.push("b sees " + SHARED_BY_A); throw new Error("from b")') })
-    await run(`<head><script>const SHARED_BY_A = 5</script><script src="/b.js"></script><script>throw new Error("from inline")</script></head>`)
-    expect(evaluated).toEqual(["b sees 5"])
+  test("names a classic script after its source in stack traces", async () => {
+    stubFetch({ "/b.js": new Response('throw new Error("from b")') })
+    await run(`<head><script src="/b.js"></script><script>throw new Error("from inline")</script></head>`)
     const stacks = error.mock.calls.map((call: unknown[]) => String((call[1] as Error).stack))
     expect(stacks[0]).toContain("http://localhost/b.js")
-    expect(stacks[1]).toContain("index.html:inline-script-1")
+    expect(stacks[1]).toContain("index.html:inline-script-0")
+  })
+
+  test("gives each classic script a lexical scope of its own, so a full reload does not redeclare a const, and shares var", async () => {
+    stubFetch({ "/b.js": new Response('__html_test_log.push("b sees " + SHARED_BY_A); const THEME = 2') })
+    const start = createHtmlStart()
+    try {
+      for (let starts = 0; starts < 2; starts++) {
+        await start.start(options('<head><script>const THEME = 1; var SHARED_BY_A = 5</script><script src="/b.js"></script></head>'))
+      }
+    } finally {
+      Reflect.deleteProperty(globalThis, "SHARED_BY_A")
+    }
+    expect(evaluated).toEqual(["b sees 5", "b sees 5"])
+    expect(error).not.toHaveBeenCalled()
   })
 
   test("fires error on window for a script that throws, and not for a failure to load", async () => {
@@ -343,12 +356,46 @@ describe("the walk over the injected tags", () => {
     }
   })
 
-  test("rejects when a plugin removed the entry placeholder", async () => {
+  test("warns once per session and runs the entry last when a plugin returned a page without the placeholder", async () => {
+    const start = createHtmlStart()
     const base = options("")
+    const page = (html: string) => ({ ...base, server: { ...base.server, transformIndexHtml: async () => html } })
+    for (let starts = 0; starts < 2; starts++) {
+      imported.length = 0
+      await start.start(page('<html><head><script type="module" src="/a"></script></head><body><script type="module" src="/b"></script></body></html>'))
+      expect(imported.filter((id) => id.startsWith("/") || id === ENTRY)).toEqual(["/a", "/b", ENTRY])
+    }
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(String(warn.mock.calls[0][0])).toContain("ghia-entry")
+  })
+
+  test("warns once and imports the entry when a page without the placeholder holds nothing to run", async () => {
+    const start = createHtmlStart()
+    const base = options("")
+    for (let starts = 0; starts < 2; starts++) {
+      imported.length = 0
+      await start.start({ ...base, server: { ...base.server, transformIndexHtml: async () => "<html><head></head><body></body></html>" } })
+      expect(imported).toEqual([ENTRY])
+    }
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(String(warn.mock.calls[0][0])).toContain("ghia-entry")
+  })
+
+  test("runs the scripts after the entry when the entry throws, then rethrows its error", async () => {
+    const base = options("")
+    const failure = new Error("entry failed")
+    const html = '<head><script type="module" src="/head"></script></head><body><ghia-entry></ghia-entry><script type="module" src="/appended"></script></body>'
     await expect(
-      createHtmlStart().start({ ...base, server: { ...base.server, transformIndexHtml: async () => "<html><head><script>1</script></head><body></body></html>" } })
-    ).rejects.toThrow("ghia-entry")
-    expect(imported).toEqual([])
+      createHtmlStart().start({
+        ...base,
+        server: { ...base.server, transformIndexHtml: async () => html },
+        importEntry: async () => {
+          imported.push(ENTRY)
+          throw failure
+        },
+      })
+    ).rejects.toBe(failure)
+    expect(imported.filter((id) => id.startsWith("/") || id === ENTRY)).toEqual(["/head", ENTRY, "/appended"])
   })
 
   test("forgets the inline modules of the previous start", async () => {

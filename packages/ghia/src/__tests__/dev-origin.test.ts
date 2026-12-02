@@ -24,6 +24,7 @@ describe("the dev fetch", () => {
   let finished = false
   let passedOnClosed = false
   let destroyErrors: Error[] = []
+  let missingAborted: boolean | undefined
 
   beforeEach(async () => {
     streamEnded = false
@@ -34,6 +35,7 @@ describe("the dev fetch", () => {
     finished = false
     passedOnClosed = false
     destroyErrors = []
+    missingAborted = undefined
     mkdirSync(SCRATCH_ROOT, { recursive: true })
     root = mkdtempSync(join(SCRATCH_ROOT, "dev-fetch-"))
     writeFileSync(join(root, "note.txt"), "static note")
@@ -164,8 +166,20 @@ describe("the dev fetch", () => {
             })
             devServer.middlewares.use("/destroy-request", (request, response) => {
               if (request.url === "/handled") request.on("error", (error) => destroyErrors.push(error))
-              request.destroy(new Error("request"))
-              response.end("still answered")
+              request.on("end", () => {
+                request.destroy(new Error("request"))
+                response.end("still answered")
+              })
+              request.resume()
+            })
+            devServer.middlewares.use("/destroy-unread", (request) => {
+              request.destroy(request.url === "/error" ? new Error("x") : undefined)
+            })
+            devServer.middlewares.use("/missing-aborted", (request, _response, next) => {
+              request.on("close", () => {
+                missingAborted = request.aborted
+              })
+              next()
             })
             devServer.middlewares.use("/hang", (_request, response) => {
               response.writeHead(200, { "Content-Type": "text/plain" })
@@ -372,7 +386,18 @@ describe("the dev fetch", () => {
     expect(destroyErrors.map((error) => error.message)).toEqual(["late"])
   })
 
-  test("lets a middleware destroy the request with an error without crashing, and still answer", async () => {
+  test("turns request.destroy() before the body was read into a network error, with the error as its cause", async () => {
+    for (const [path, message] of [["/destroy-unread/plain", undefined], ["/destroy-unread/error", "x"]] as const) {
+      const failure = await fetch(path).then(
+        () => undefined,
+        (error: unknown) => error
+      )
+      expect(failure).toBeInstanceOf(TypeError)
+      expect(((failure as TypeError).cause as Error | undefined)?.message).toBe(message)
+    }
+  })
+
+  test("lets a middleware destroy a request it has read with an error without crashing, and still answer", async () => {
     expect(await (await fetch("/destroy-request/unhandled")).text()).toBe("still answered")
     expect(await (await fetch("/destroy-request/handled")).text()).toBe("still answered")
     await Bun.sleep(20)
@@ -440,6 +465,13 @@ describe("the dev fetch", () => {
     await Bun.sleep(20)
     expect(passedOnClosed).toBe(true)
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(before)
+  })
+
+  test("ends the exchange of a 404 as finished, not as aborted", async () => {
+    const response = await fetch("/missing-aborted/nothing")
+    expect(response.status).toBe(404)
+    await Bun.sleep(20)
+    expect(missingAborted).toBe(false)
   })
 
   test("leaves another origin to the fetch that was installed before, and restores it", async () => {
@@ -539,6 +571,40 @@ describe("the dev fetch with a chain that fails", () => {
     const response = await fetch("/anything")
     expect(response.status).toBe(500)
     expect(await response.text()).toBe("boom")
+    uninstall()
+  })
+
+  test("ends the exchange of a 500 as finished, and errors a body the chain fails after the head with the error as its cause", async () => {
+    Object.defineProperty(globalThis, "location", { value: new URL("http://localhost/"), configurable: true })
+    let aborted: boolean | undefined
+    const uninstall = installDevFetch({
+      middlewares: {
+        handle: (request, response, out) => {
+          if (request.url === "/late") {
+            response.writeHead(200)
+            response.write("head")
+            setTimeout(() => out(new Error("late")), 20)
+            return
+          }
+          request.on("close", () => {
+            aborted = (request as unknown as { aborted: boolean }).aborted
+          })
+          out(new Error("boom"))
+        },
+      },
+    })
+    expect((await fetch("/early")).status).toBe(500)
+    await Bun.sleep(20)
+    expect(aborted).toBe(false)
+
+    const reader = (await fetch("/late")).body!.getReader()
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("head")
+    const failure = await reader.read().then(
+      () => undefined,
+      (error: unknown) => error
+    )
+    expect(failure).toBeInstanceOf(TypeError)
+    expect(((failure as TypeError).cause as Error).message).toBe("late")
     uninstall()
   })
 

@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto"
 import { join, posix } from "node:path"
-import { runInThisContext } from "node:vm"
 import type { Plugin } from "vite"
 import type { DefaultTreeAdapterMap } from "parse5"
 import { updateStyle } from "@ghia/native/imported-styles"
@@ -49,6 +48,7 @@ type Step =
  */
 export function createHtmlStart(): HtmlStart {
   const warned = new Set<string>()
+  let warnedMissingEntry = false
   const inlineModules = new Map<string, string>()
   const plugin: Plugin = {
     name: "ghia:html-inline-modules",
@@ -77,7 +77,13 @@ export function createHtmlStart(): HtmlStart {
       const html = await options.server.transformIndexHtml(SHELL_URL, SHELL)
       const viteClient = posix.join(options.server.config.base, "/@vite/client")
       const steps = await stepsOf(html, viteClient, warned)
-      if (!steps.some((step) => step.kind === "entry")) throw new Error(`A plugin removed <${ENTRY_TAG}> from index.html, so the app entry has no place to run`)
+      if (!steps.some((step) => step.kind === "entry")) {
+        if (!warnedMissingEntry) {
+          warnedMissingEntry = true
+          console.warn(`A plugin replaced the page ghia dev gave it and left out <${ENTRY_TAG}>, so the app entry has no position in it; it runs after the last script.`)
+        }
+        steps.push({ kind: "entry" })
+      }
       // An app whose plugins inject nothing starts as before, so a config without the entry transform still sees `window` undefined at load.
       if (steps.length === 1) {
         await options.importEntry()
@@ -93,9 +99,15 @@ export function createHtmlStart(): HtmlStart {
       // A browser runs a classic script as the parser meets it and defers modules until the document is parsed.
       for (const step of steps) if (step.kind === "classic") await runClassic(step.element, nextInlineName)
       const seen = new Map<string, number>()
+      let entryError: { readonly error: unknown } | undefined
       for (const step of steps) {
         if (step.kind === "entry") {
-          await options.importEntry()
+          // The scripts after the entry still run, as they would in a page whose entry threw; the error is for dev() and the reload queue.
+          try {
+            await options.importEntry()
+          } catch (error) {
+            entryError = { error }
+          }
           continue
         }
         if (step.kind !== "deferred") continue
@@ -115,12 +127,14 @@ export function createHtmlStart(): HtmlStart {
           nextInlineName
         )
       }
+      if (entryError !== undefined) throw entryError.error
     },
   }
 }
 
 async function stepsOf(html: string, viteClient: string, warned: Set<string>): Promise<Step[]> {
-  if (!holdsInjectedTags(html, viteClient)) return [{ kind: "entry" }]
+  const shell = shellOnly(html, viteClient)
+  if (shell !== undefined) return shell.entry ? [{ kind: "entry" }] : []
   // Parsing costs startup time that an app whose plugins inject no tags should not pay.
   const parse5 = await import("parse5")
   const steps: Step[] = []
@@ -131,14 +145,17 @@ async function stepsOf(html: string, viteClient: string, warned: Set<string>): P
   return steps
 }
 
-/** False when every tag in `html` is the shell's or the one Vite client script, which is dropped anyway. */
-function holdsInjectedTags(html: string, viteClient: string): boolean {
+/** What `html` holds when every tag in it is the shell's or the one Vite client script, which is dropped anyway; undefined when a plugin injected a tag. */
+function shellOnly(html: string, viteClient: string): { readonly entry: boolean } | undefined {
   const escaped = viteClient.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const withoutClient = html.replace(new RegExp(`<script\\b[^>]*\\bsrc="${escaped}"[^>]*></script>`), "")
+  let entry = false
   for (const match of withoutClient.matchAll(/<([a-zA-Z][^\s/>]*)/g)) {
-    if (!SHELL_TAGS.has(match[1].toLowerCase())) return true
+    const tag = match[1].toLowerCase()
+    if (!SHELL_TAGS.has(tag)) return undefined
+    if (tag === ENTRY_TAG) entry = true
   }
-  return false
+  return { entry }
 }
 
 function elementsOf(parent: ParentNode): Element[] {
@@ -280,8 +297,8 @@ async function runClassic(element: Element, nextInlineName: () => string): Promi
     return reportFailure(describeScript(element), error)
   }
   try {
-    // Not `eval`: a classic script shares the global lexical scope, so a `const` of one script is visible to the next.
-    runInThisContext(code, { filename: located === undefined ? nextInlineName() : located.url.href })
+    // Indirect eval gives each script a lexical scope of its own: a top-level `const` in the realm's global scope would survive a full reload and throw as a duplicate on the next start.
+    (0, eval)(`${code}\n//# sourceURL=${located === undefined ? nextInlineName() : located.url.href}`)
   } catch (error) {
     reportEvaluationError(describeScript(element), error)
   }
