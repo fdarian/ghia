@@ -362,7 +362,7 @@ describeNative("a hover whose element transitions colours", { timeout: TIMEOUT }
 })
 
 /** What the pages below do with a colour transition that runs in a root a frame built whole records, or does not. */
-type Layout = "column" | "unit" | "list" | "scroller" | "unit-scroller" | "box" | "anchor" | "asleep"
+type Layout = "column" | "unit" | "list" | "scroller" | "flow-scroller" | "wrapped-scroller" | "table-beside" | "unit-scroller" | "box" | "anchor" | "asleep"
 
 let tintRows!: (tinted: boolean) => void
 let editPage!: (edit: number) => void
@@ -370,20 +370,22 @@ let editPage!: (edit: number) => void
 /**
  * `column`: the rows of `Page`. `unit`: each row is the child of an element with a bound motion value, which is a unit of its own
  * (`Dynamic::MotionValues`, here on a colour, which only paints), so the hover is in a unit and not in a patch root. `list`: the rows are those of a `<virtual-list>`, a scroller.
- * `scroller`: the rows in a `div` scroll container, absolute. `unit-scroller`: the rows of `unit` in a scroll container. `box`: the rows are in a box of a definite size with a caption above them whose text `editPage`
+ * `scroller`: the rows in a `div` scroll container, absolute. `flow-scroller`: the same in the flow of the page. `wrapped-scroller`: the same in the flow of
+ * an absolute `div` (the root a hover is judged by is that wrapper, which holds a scroller). `table-beside`: three rows and a table with collapsed borders in one box
+ * (its parts are excluded from every record, so what holds the table is no root). `unit-scroller`: the rows of `unit` in a scroll container. `box`: the rows are in a box of a definite size with a caption above them whose text `editPage`
  * changes, so the edit is a relayout of a box root. `anchor`: the same in a scroll container, whose caption is no box root, so the scroll container is
  * the anchor of the edit. `asleep`: the `box` clipped to a window of three rows, and `tintRows(true)` recolours the last row, which is out of sight.
  * `tintRows(true)` is a commit that changes the colour of row 1 (`Dirty::PaintPatchable`), and `editPage` one that edits the page, which
  * is a frame built whole.
  */
-function Layouts(props: { layout: Layout }) {
+function Layouts(props: { layout: Layout; variant?: Variant }) {
   const [tinted, setTinted] = React.useState(false)
   const [edit, setEdit] = React.useState(0)
   tintRows = (next) => flushSync(() => setTinted(next))
   editPage = (next) => flushSync(() => setEdit(next))
   const bound = useMotionValue("#ffffff")
   const rows = Array.from({ length: COUNT }, (_, index) => {
-    const row = <Row key={index} index={index} variant="background" seen={[]} tint={tinted && index === 1} />
+    const row = <Row key={index} index={index} variant={props.variant ?? "background"} seen={[]} tint={tinted && index === 1} />
     return props.layout === "unit" || props.layout === "unit-scroller" ? (
       <div key={index} testId={`unit-${index}`} style={{ width: 150, height: ROW, flexShrink: 0, color: bound }}>
         {row}
@@ -392,16 +394,33 @@ function Layouts(props: { layout: Layout }) {
       row
     )
   })
-  if (props.layout === "unit-scroller" || props.layout === "scroller") {
+  if (props.layout === "unit-scroller" || props.layout === "scroller" || props.layout === "flow-scroller" || props.layout === "wrapped-scroller") {
+    const scroller = (
+      <div testId="scroller" style={{ ...(props.layout === "scroller" ? { position: "absolute", left: 0, top: 0 } : {}), width: 200, height: ROW * 3, flexDirection: "column", overflow: "scroll", scrollbarWidth: "none" }}>
+        {rows}
+      </div>
+    )
     return (
       <>
-        <div testId="scroller" style={{ ...(props.layout === "scroller" ? { position: "absolute", left: 0, top: 0 } : {}), width: 200, height: ROW * 3, flexDirection: "column", overflow: "scroll", scrollbarWidth: "none" }}>
-          {rows}
-        </div>
+        {props.layout === "wrapped-scroller" ? <div testId="wrapper" style={{ position: "absolute", left: 0, top: 0 }}>{scroller}</div> : scroller}
         <div testId="edit" style={{ height: 0 }}>
           {edit}
         </div>
       </>
+    )
+  }
+  if (props.layout === "table-beside") {
+    const cell = (name: string) => <div style={{ display: "table-cell", width: 100, height: ROW, border: "1px solid #000000" }}>{name}</div>
+    return (
+      <div testId="card" style={{ width: 200, flexDirection: "column" }}>
+        {rows.slice(0, 3)}
+        <div style={{ display: "table", borderCollapse: "collapse", width: 200 }}>
+          <div style={{ display: "table-row" }}>
+            {cell("a")}
+            {cell("b")}
+          </div>
+        </div>
+      </div>
     )
   }
   if (props.layout === "box" || props.layout === "anchor" || props.layout === "asleep") {
@@ -448,7 +467,7 @@ let tintBoth!: (tinted: boolean) => void
 
 /**
  * A list whose row 1, and a row of the column after it in the document, both transition their colour when `tintBoth(true)` recolours
- * them. The list is absolute: a scroller in the flow of the page leaves the roots beside it unrecorded.
+ * them.
  */
 function ListThenColumn(props: { seen: string[] }) {
   const [tinted, setTinted] = React.useState(false)
@@ -478,10 +497,10 @@ function ListThenColumn(props: { seen: string[] }) {
 type Snap = (name: string) => void
 
 /** `play` on a page with patching on and with it off: the pictures it took. */
-async function played(layout: Layout, play: (renderer, snap: Snap) => void) {
+async function played(layout: Layout, play: (renderer, snap: Snap) => void, variant?: Variant) {
   const results = []
   for (const patch of [true, false]) {
-    const root = await openPage(<Layouts layout={layout} />, patch)
+    const root = await openPage(<Layouts layout={layout} variant={variant} />, patch)
     const renderer = root.renderer
     try {
       const pictures: string[] = []
@@ -609,8 +628,9 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
   })
 
   // A run in a root inside a `div` scroller is not recorded by a frame built whole (`Node::holds_only_a_run_a_patch_follows`), so a patch
-  // that would start one is declined (`RunningInScroller`) and the frame is built whole. The scroller is absolute: a scroller in the flow of
-  // the page leaves the rows unrecorded as roots, so the hover would be `Hover` and the commit `Commit` and the decline never reached. The rows of a `<virtual-list>` are the exception:
+  // that would start one is declined (`RunningInScroller`) and the frame is built whole, whether the scroller is absolute or in the flow:
+  // an element above an in-flow scroller is no patch root candidate (`PatchRootScan::excludes`), so the rows are roots of their own as they
+  // are in an absolute one. The rows of a `<virtual-list>` are the exception:
   // a frame that moves the rows builds the ones that run again, and records them while they do.
   it("builds the hover that starts a colour transition in the rows of a div scroller whole, and shows what patching off shows", async () => {
     const shown = await played("scroller", (renderer, snap) => {
@@ -624,6 +644,60 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
     sameAsOff(shown)
     expect(shown.on.unpatchable.RunningInScroller, "the hover").toBeGreaterThanOrEqual(1)
     expect(shown.off.unpatchable.RunningInScroller).toBeUndefined()
+  })
+
+  for (const layout of ["flow-scroller", "wrapped-scroller"] as const) {
+    it(`patches the hover in the rows of a div scroller in the flow of the ${layout === "flow-scroller" ? "page" : "wrapper"}, and shows what patching off shows`, async () => {
+      const shown = await played(
+        layout,
+        (renderer, snap) => {
+          hover(renderer)
+          snap("hovered")
+          elapse(renderer, FRAME * 4)
+          snap("after-4")
+          move(renderer, ...OFF)
+          snap("left")
+        },
+        "none",
+      )
+      sameAsOff(shown)
+      expect(shown.on.unpatchable.Outside, "the rows are roots of their own").toBeUndefined()
+      expect(shown.on.unpatchable.Hover, "the hover is a patch").toBeUndefined()
+      if (!verifying) expect(shown.on.patched, "the hover and the leave").toBeGreaterThanOrEqual(2)
+      expect(shown.off.patched).toBe(0)
+    })
+
+    it(`builds the hover that starts a colour transition in the rows of a div scroller in the flow of the ${layout === "flow-scroller" ? "page" : "wrapper"} whole, as one in an absolute scroller`, async () => {
+      const shown = await played(layout, (renderer, snap) => {
+        hover(renderer)
+        snap("hovered")
+        elapse(renderer, FRAME * 4)
+        snap("after-4")
+        elapse(renderer, FRAME * 14)
+        snap("end")
+      })
+      sameAsOff(shown)
+      expect(shown.on.unpatchable.RunningInScroller, "the hover").toBeGreaterThanOrEqual(1)
+      expect(shown.off.unpatchable.RunningInScroller).toBeUndefined()
+    })
+  }
+
+  it("patches the hover in rows that share a box with a table with collapsed borders, and shows what patching off shows", async () => {
+    const shown = await played(
+      "table-beside",
+      (renderer, snap) => {
+        hover(renderer)
+        snap("hovered")
+        move(renderer, ...OFF)
+        snap("left")
+      },
+      "none",
+    )
+    sameAsOff(shown)
+    expect(shown.on.unpatchable.Outside).toBeUndefined()
+    expect(shown.on.unpatchable.Hover, "the hover is a patch").toBeUndefined()
+    if (!verifying) expect(shown.on.patched, "the hover and the leave").toBeGreaterThanOrEqual(2)
+    expect(shown.off.patched).toBe(0)
   })
 
   it("builds the commit that starts a colour transition in the rows of a div scroller whole, and shows what patching off shows", async () => {

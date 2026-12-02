@@ -894,6 +894,10 @@ struct PatchRootScan {
     root_below: bool,
     /// The element or something below it is worth a root of its own.
     rooted: bool,
+    /// The element or something below it is one the build excludes from every record (`hover_paint::declared_exclusion`):
+    /// a root that holds it is left unrecorded and refused when it is left, with the roots inside it that it kept the
+    /// frames from making.
+    excludes: bool,
     /// Something in it has a size an intrinsic keyword gives, or declares or follows a group.
     unfit: bool,
     /// A transition of the element or of something below it can run on more than a colour (`hover_paint::can_run_a_lift`):
@@ -2662,6 +2666,11 @@ impl Retain {
         if crate::layout::stacking::is_virtual_row(tree, element) {
             return true;
         }
+        // The recording refuses a root that holds an excluded element when it is left, after the roots in it were kept from
+        // being made: the rows of a scroller would be roots of their own if it did not take the element above them.
+        if scan.excludes {
+            return false;
+        }
         let lifts_out = scan.lifts_out || (scan.pseudo_context && (hides_above || self.stacking_run_near(tree, id)));
         if lifts_out || (scan.can_run_a_lift && self.runs_a_lift_in(tree, id)) {
             return false;
@@ -2799,6 +2808,7 @@ impl Retain {
             .as_deref()
             .is_some_and(|style| crate::events::hover_paint::has_intrinsic_size(style) || crate::events::hover_paint::uses_groups(style));
         let mut root_below = false;
+        let mut excludes = crate::events::hover_paint::declared_exclusion(tree, element).is_some();
         let mut z_escapes_below = false;
         let mut z_escapes_as_item_below = false;
         let holds_items = crate::layout::stacking::is_flex_or_grid_container(tree, element);
@@ -2820,6 +2830,7 @@ impl Retain {
                     && tree.elements.get(child).is_some_and(|child| !crate::layout::stacking::is_virtual_row(tree, child));
             }
             unfit |= below.unfit;
+            excludes |= below.excludes;
             root_below |= below.rooted;
             size += below.size;
             if size > PATCH_ROOT_MAX_ELEMENTS {
@@ -2860,12 +2871,26 @@ impl Retain {
                 z_escapes_as_item: false,
                 root_below: true,
                 rooted: true,
+                excludes,
                 unfit,
                 can_run_a_lift,
             }
         } else {
             let rooted = root_below || self.worth(size, false) || costly(tree, element);
-            PatchRootScan { hovers, size, lifts, lifts_out, pseudo_context, z_escapes, z_escapes_as_item, root_below, rooted, unfit, can_run_a_lift }
+            PatchRootScan {
+                hovers,
+                size,
+                lifts,
+                lifts_out,
+                pseudo_context,
+                z_escapes,
+                z_escapes_as_item,
+                root_below,
+                rooted,
+                excludes,
+                unfit,
+                can_run_a_lift,
+            }
         };
         self.patch_root_scans.insert(id, (element.subtree_revision, scanned));
         scanned
@@ -8144,6 +8169,65 @@ mod tests {
 
     fn style_of(json: &str) -> crate::style::StyleDesc {
         serde_json::from_str(json).expect("a style")
+    }
+
+    #[test]
+    fn a_patch_root_scan_holds_what_the_build_excludes_from_every_record() {
+        let excludes = |styles: &[(u64, &str)]| {
+            let styles = styles.iter().map(|(id, json)| (*id, style_of(json))).collect::<Vec<_>>();
+            let mut page = Units::new();
+            for (id, style) in styles {
+                page.tree.set_style_arc(id, Arc::new(style));
+            }
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).excludes
+        };
+        for (what, json) in [
+            ("a scroller", r#"{"overflow":"auto"}"#),
+            ("an `overflow-y: scroll` one", r#"{"overflowY":"scroll"}"#),
+            ("a sticky box", r#"{"position":"sticky"}"#),
+            ("a fixed box", r#"{"position":"fixed"}"#),
+            ("a `display: contents` box", r#"{"display":"contents"}"#),
+            ("an intrinsic width", r#"{"width":"max-content"}"#),
+        ] {
+            assert!(excludes(&[(3, json)]), "{what} below");
+            assert!(excludes(&[(2, json)]), "{what} as the root itself");
+        }
+        // The table itself is no part of it: what it holds is, and a table with no part holds nothing.
+        let collapse = r#"{"borderCollapse":"collapse"}"#;
+        assert!(excludes(&[(2, collapse)]), "a collapsed table with parts");
+        assert!(!excludes(&[(3, collapse)]), "a collapsed table with none");
+        assert!(!excludes(&[(2, r#"{"borderCollapse":"separate"}"#)]));
+        for (what, json) in [
+            ("a clipped box that is not scrolled", r#"{"overflow":"hidden"}"#),
+            ("a relative box", r#"{"position":"relative"}"#),
+            ("a box with a width", r#"{"width":"200px"}"#),
+            ("no style", "{}"),
+        ] {
+            assert!(!excludes(&[(3, json)]), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_patch_root_scan_holds_the_props_listeners_and_kinds_the_build_excludes() {
+        let scan = |page: &mut Units| page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).excludes;
+        for key in ["highlight", "layout"] {
+            let mut page = Units::new();
+            assert!(!scan(&mut page));
+            page.tree.set_custom_prop(3, key.to_owned(), serde_json::json!("x"));
+            assert!(scan(&mut page), "a {key} below");
+        }
+        for kind in ["virtual-list", "anchored"] {
+            let mut page = Units::new();
+            page.tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), kind, None), (4, Some(2), "div", None), (5, Some(1), "div", None)]);
+            assert!(scan(&mut page), "{kind} below");
+        }
+        // `onScroll` is a paint reporter only on an element that has an offset: a clipped one does, a visible one has no handle.
+        for (style, reports) in [(r#"{"overflow":"hidden"}"#, true), ("{}", false)] {
+            let mut page = Units::new();
+            page.tree.set_style_arc(3, Arc::new(style_of(style)));
+            page.tree.set_event_listener(3, "scroll".to_owned(), true);
+            assert_eq!(scan(&mut page), reports, "{style}");
+        }
     }
 
     #[test]

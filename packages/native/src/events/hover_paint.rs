@@ -23,6 +23,7 @@
 use crate::color::{ColorContext, Scheme};
 use crate::css::length::LengthContext;
 use crate::events::state_styles::{resolve_pointer_states, PointerStates};
+use crate::retain::Exclusion;
 use crate::retained_tree::{RetainedElement, RetainedTree};
 use crate::style::{BackgroundValue, StyleDesc};
 
@@ -231,6 +232,53 @@ pub(crate) fn has_intrinsic_size(style: &StyleDesc) -> bool {
     [&style.width, &style.height, &style.min_width, &style.min_height, &style.max_width, &style.max_height, &style.flex_basis]
         .into_iter()
         .any(|size| matches!(size, Some(DimensionValue::Intrinsic(_))))
+}
+
+/// The reason the build will exclude `element` from every retained record (`Retain::exclude`), as far as its declared
+/// style, props, listeners and kind say it, which is what a scan of a patch root asks of each element in it
+/// (`Retain::can_be_patch_root`): a root that holds one is left unrecorded, and so is every root inside it, which a patch
+/// then finds none of. The build decides each of these from the same facts, and a change to one of its sites is a change here.
+///
+/// An element that holds an `<svg>` or a custom element is not here: whether either is excluded is what its instance says
+/// after it is rendered (`CustomElement::retain_state`, an `<svg>` not yet rasterised), which no declared fact gives. The
+/// parts of a collapsed table are excluded from a root that holds the table but not the table itself, so it is the element
+/// that declares `border-collapse: collapse` and has a child; a table inside one that does is excluded as a part, and the root
+/// it is in is refused for that, as it was.
+pub(crate) fn declared_exclusion(tree: &RetainedTree, element: &RetainedElement) -> Option<Exclusion> {
+    let style = element.style.as_deref();
+    let props = element.custom_props();
+    if props.contains_key("highlight") {
+        return Some(Exclusion::Highlight);
+    }
+    if props.contains_key("layout") {
+        return Some(Exclusion::LayoutAnimation);
+    }
+    match element.element_type.as_str() {
+        "virtual-list" => return Some(Exclusion::VirtualList),
+        "anchored" => return Some(Exclusion::Anchored),
+        _ => {}
+    }
+    if crate::layout::contents::is_display_contents(element) {
+        return Some(Exclusion::DisplayContents);
+    }
+    let style = style?;
+    match style.position.as_deref() {
+        Some("sticky") => return Some(Exclusion::Sticky),
+        Some("fixed") => return Some(Exclusion::Fixed),
+        _ => {}
+    }
+    let axes = crate::scroll::Axes::of(style);
+    if axes.scrolls_for_user() {
+        return Some(Exclusion::Scroller);
+    }
+    if axes.scrolls() && element.events().contains("scroll") {
+        return Some(Exclusion::PaintReporter);
+    }
+    if style.lays_out_unstably() {
+        return Some(Exclusion::UnstableLayout);
+    }
+    let collapses = style.border_collapse == Some(crate::css::table::BorderCollapse::Collapse);
+    (collapses && !crate::layout::generated::layout_children(tree, element).is_empty()).then_some(Exclusion::CollapsedTable)
 }
 
 /// Whether a style declares anything a hover of its element could restyle by paint alone, and
