@@ -45,6 +45,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 mod debug;
+mod declared;
 pub(crate) mod entering;
 pub(crate) mod gate;
 mod patch;
@@ -706,6 +707,9 @@ struct Node {
     enter: Key,
     vol: Vol,
     exclusion: Option<Exclusion>,
+    /// Every reason a build site gave the element (`Retain::exclude`), lifted or not.
+    #[cfg(feature = "test-support")]
+    own_exclusions: declared::Reasons,
     lift_z: Option<i32>,
     forms_context: bool,
     /// An animation of the element's opacity or transform was current when it was built: the element is an
@@ -894,9 +898,9 @@ struct PatchRootScan {
     root_below: bool,
     /// The element or something below it is worth a root of its own.
     rooted: bool,
-    /// The element or something below it is one the build excludes from every record (`hover_paint::declared_exclusion`):
-    /// a root that holds it is left unrecorded and refused when it is left, with the roots inside it that it kept the
-    /// frames from making.
+    /// The element or something below it is one the build excludes from every record (`Exclusion::declared`): a root that
+    /// holds it is left unrecorded and refused when it is left, with the roots inside it that it kept the frames from
+    /// making. Nothing in a `display: none` element is: the build returns at it, before every exclusion.
     excludes: bool,
     /// Something in it has a size an intrinsic keyword gives, or declares or follows a group.
     unfit: bool,
@@ -1319,6 +1323,9 @@ pub(crate) struct Retain {
     /// lifted. For measuring which to lift first; nothing reuses anything.
     lifted: u32,
     verify: bool,
+    /// Whether `check_declared` runs, see `declared.rs`.
+    #[cfg(feature = "test-support")]
+    declared_guard: bool,
     /// The smallest subtree that is skipped.
     min_root: u32,
     open: bool,
@@ -1597,6 +1604,8 @@ impl Retain {
             planning: enabled && !cfg!(test),
             lifted: 0,
             verify: cfg!(test) || std::env::var_os("GPUIX_RETAIN_VERIFY").is_some(),
+            #[cfg(feature = "test-support")]
+            declared_guard: cfg!(test),
             min_root: std::env::var("GPUIX_RETAIN_MIN_ROOT")
                 .ok()
                 .and_then(|min| min.parse().ok())
@@ -2808,7 +2817,13 @@ impl Retain {
             .as_deref()
             .is_some_and(|style| crate::events::hover_paint::has_intrinsic_size(style) || crate::events::hover_paint::uses_groups(style));
         let mut root_below = false;
-        let mut excludes = crate::events::hover_paint::declared_exclusion(tree, element).is_some();
+        // The build returns at `display: none` before it excludes anything, so nothing in it counts. Read as the element
+        // declares it, which a `display` transition that keeps it built (`display_held`) does not change: the scan is
+        // cached by the revision of the subtree, which that does not move, and the build is the backstop. A subtree that
+        // `content-visibility` skips is not left out for the same reason: whether it is skipped is the relevance of the
+        // moment, not a revision.
+        let hidden = crate::layout::box_generation::declares_display_none(element);
+        let mut excludes = !hidden && Exclusion::declared(tree, element).is_some();
         let mut z_escapes_below = false;
         let mut z_escapes_as_item_below = false;
         let holds_items = crate::layout::stacking::is_flex_or_grid_container(tree, element);
@@ -2830,7 +2845,7 @@ impl Retain {
                     && tree.elements.get(child).is_some_and(|child| !crate::layout::stacking::is_virtual_row(tree, child));
             }
             unfit |= below.unfit;
-            excludes |= below.excludes;
+            excludes |= !hidden && below.excludes;
             root_below |= below.rooted;
             size += below.size;
             if size > PATCH_ROOT_MAX_ELEMENTS {
@@ -3548,6 +3563,8 @@ impl Retain {
             enter,
             vol: Vol::default(),
             exclusion,
+            #[cfg(feature = "test-support")]
+            own_exclusions: declared::Reasons::default(),
             lift_z: None,
             forms_context: false,
             lift_run: false,
@@ -3981,6 +3998,10 @@ impl Retain {
     /// the others: a reason found in the build replaces it, so that a unit that is the table can
     /// tell the parts the table paints from what is excluded for another reason.
     pub(crate) fn exclude(&mut self, reason: Exclusion) {
+        #[cfg(feature = "test-support")]
+        if let Some(node) = self.top() {
+            node.own_exclusions.insert(reason);
+        }
         let Some(reason) = self.unless_lifted(reason) else { return };
         if let Some(node) = self.top() {
             match node.exclusion {
@@ -8233,6 +8254,56 @@ mod tests {
         ] {
             assert!(!excludes(&[(3, json)]), "{what}");
         }
+    }
+
+    #[test]
+    fn a_patch_root_scan_holds_nothing_the_build_excludes_inside_a_display_none_element() {
+        let scan = |kind: &str, hidden: &str, below: &str| {
+            let mut page = Units::new();
+            page.tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), kind, None), (4, Some(3), "div", None), (5, Some(1), "div", None)]);
+            page.tree.set_style_arc(3, Arc::new(style_of(hidden)));
+            page.tree.set_style_arc(4, Arc::new(style_of(below)));
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).excludes
+        };
+        let shown = r#"{"display":"block"}"#;
+        for (what, json) in [
+            ("a fixed box", r#"{"position":"fixed"}"#),
+            ("a scroller", r#"{"overflowX":"auto"}"#),
+            ("a max-content width", r#"{"width":"max-content"}"#),
+            ("a `display: contents` box", r#"{"display":"contents"}"#),
+        ] {
+            assert!(scan("div", shown, json), "{what} below a box that is shown");
+            assert!(!scan("div", r#"{"display":"none"}"#, json), "{what} below a `display: none` box");
+        }
+        assert!(scan("div", shown, r#"{"position":"fixed"}"#));
+        assert!(!scan("div", r#"{"display":"none","position":"fixed"}"#, "{}"), "a hidden box is no fixed one");
+        assert!(!scan("virtual-list", r#"{"display":"none"}"#, "{}"), "nor a hidden virtual list");
+        assert!(scan("virtual-list", shown, "{}"));
+    }
+
+    #[test]
+    fn a_patch_root_scan_holds_a_scroller_and_a_display_contents_box_only_where_the_build_makes_one() {
+        let excludes = |kind: &str, json: &str, scroll_listener: bool| {
+            let mut page = Units::new();
+            page.tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), kind, None), (5, Some(1), "div", None)]);
+            page.tree.set_style_arc(3, Arc::new(style_of(json)));
+            if scroll_listener {
+                page.tree.set_event_listener(3, "scroll".to_owned(), true);
+            }
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).excludes
+        };
+        // Only a host element has a scroll handle, and a `display: contents` one is built apart from it.
+        for kind in ["div", "section", "ul"] {
+            assert!(excludes(kind, r#"{"overflow":"auto"}"#, false), "{kind}");
+            assert!(excludes(kind, r#"{"display":"contents"}"#, false), "{kind}");
+            assert!(excludes(kind, r#"{"overflow":"hidden"}"#, true), "{kind} reports its scroll");
+        }
+        for kind in ["svg", "markdown", "code-block"] {
+            assert!(!excludes(kind, r#"{"overflow":"auto"}"#, false), "{kind} has no scroll handle");
+            assert!(!excludes(kind, r#"{"display":"contents"}"#, false), "{kind} is no `display: contents` host");
+            assert!(!excludes(kind, r#"{"overflow":"hidden"}"#, true), "{kind} has nothing to report");
+        }
+        assert!(excludes("svg", r#"{"position":"sticky"}"#, false), "a position is read of every kind");
     }
 
     #[test]

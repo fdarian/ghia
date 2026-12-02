@@ -23,8 +23,7 @@
 use crate::color::{ColorContext, Scheme};
 use crate::css::length::LengthContext;
 use crate::events::state_styles::{resolve_pointer_states, PointerStates};
-use crate::retain::Exclusion;
-use crate::retained_tree::{RetainedElement, RetainedTree};
+use crate::retained_tree::{ControlStyles, RetainedElement, RetainedTree};
 use crate::style::{BackgroundValue, StyleDesc};
 
 /// The most elements a root that a patch repaints holds. A frame built whole that rebuilds the root builds all
@@ -207,7 +206,8 @@ fn restyles_beyond_hover(tree: &RetainedTree, element: &RetainedElement, style: 
 /// declared opacity does. That is sound because the state is a prop of the control (`disabled`, `formControl`), and a write to one
 /// moves the `subtree_revision` of the element and of every element above it (`RetainedTree::set_custom_prop`), which the cached
 /// scan of a subtree is keyed by, and is a frame that is not a paint patch (`Dirty::Layout`). The other states (a group, a focus, a
-/// press) come from the pointer and the focus, which move no revision: they are judged as any.
+/// press) come from the pointer and the focus, which move no revision: they are judged as any. The scan is not made in a frame,
+/// so `hasDisabled` and `hasEnabled` read a `ControlStyles` of their own, which walks up from the controls of the tree.
 fn state_restacks(tree: &RetainedTree, element: &RetainedElement, style: &StyleDesc) -> bool {
     crate::css::var_substitution::state_blocks(style).into_iter().any(|(key, block)| {
         let Some(block) = block else {
@@ -217,33 +217,12 @@ fn state_restacks(tree: &RetainedTree, element: &RetainedElement, style: &StyleD
             "hover" | "hasHover" => return false,
             "disabled" => element.control_disabled() == Some(true),
             "enabled" => element.control_disabled() == Some(false),
-            "hasDisabled" => holds_control(tree, element, true),
-            "hasEnabled" => holds_control(tree, element, false),
+            "hasDisabled" => ControlStyles::default().has_disabled(tree, element.id),
+            "hasEnabled" => ControlStyles::default().has_enabled(tree, element.id),
             _ => true,
         };
         applies && block_restacks(block)
     })
-}
-
-/// Whether a strict descendant of `element` is a disabled (`disabled`) or an enabled form control: `:has(:disabled)` and
-/// `:has(:enabled)`. A subtree too big to look through in full says yes, the answer that restacks.
-fn holds_control(tree: &RetainedTree, element: &RetainedElement, disabled: bool) -> bool {
-    let mut budget = PATCH_ROOT_MAX_ELEMENTS * 4;
-    let mut pending: Vec<u64> = element.children.clone();
-    while let Some(id) = pending.pop() {
-        let Some(below) = tree.elements.get(&id) else {
-            continue;
-        };
-        if below.control_disabled() == Some(disabled) {
-            return true;
-        }
-        budget = match budget.checked_sub(1) {
-            Some(left) => left,
-            None => return true,
-        };
-        pending.extend(below.children.iter().copied());
-    }
-    false
 }
 
 /// Whether a block of a state declares something that could change what the element lifts or whether it forms a context: a
@@ -318,53 +297,6 @@ pub(crate) fn has_intrinsic_size(style: &StyleDesc) -> bool {
     [&style.width, &style.height, &style.min_width, &style.min_height, &style.max_width, &style.max_height, &style.flex_basis]
         .into_iter()
         .any(|size| matches!(size, Some(DimensionValue::Intrinsic(_))))
-}
-
-/// The reason the build will exclude `element` from every retained record (`Retain::exclude`), as far as its declared
-/// style, props, listeners and kind say it, which is what a scan of a patch root asks of each element in it
-/// (`Retain::can_be_patch_root`): a root that holds one is left unrecorded, and so is every root inside it, which a patch
-/// then finds none of. The build decides each of these from the same facts, and a change to one of its sites is a change here.
-///
-/// An element that holds an `<svg>` or a custom element is not here: whether either is excluded is what its instance says
-/// after it is rendered (`CustomElement::retain_state`, an `<svg>` not yet rasterised), which no declared fact gives. The
-/// parts of a collapsed table are excluded from a root that holds the table but not the table itself, so it is the element
-/// that declares `border-collapse: collapse` and has a child; a table inside one that does is excluded as a part, and the root
-/// it is in is refused for that, as it was.
-pub(crate) fn declared_exclusion(tree: &RetainedTree, element: &RetainedElement) -> Option<Exclusion> {
-    let style = element.style.as_deref();
-    let props = element.custom_props();
-    if props.contains_key("highlight") {
-        return Some(Exclusion::Highlight);
-    }
-    if props.contains_key("layout") {
-        return Some(Exclusion::LayoutAnimation);
-    }
-    match element.element_type.as_str() {
-        "virtual-list" => return Some(Exclusion::VirtualList),
-        "anchored" => return Some(Exclusion::Anchored),
-        _ => {}
-    }
-    if crate::layout::contents::is_display_contents(element) {
-        return Some(Exclusion::DisplayContents);
-    }
-    let style = style?;
-    match style.position.as_deref() {
-        Some("sticky") => return Some(Exclusion::Sticky),
-        Some("fixed") => return Some(Exclusion::Fixed),
-        _ => {}
-    }
-    let axes = crate::scroll::Axes::of(style);
-    if axes.scrolls_for_user() {
-        return Some(Exclusion::Scroller);
-    }
-    if axes.scrolls() && element.events().contains("scroll") {
-        return Some(Exclusion::PaintReporter);
-    }
-    if style.lays_out_unstably() {
-        return Some(Exclusion::UnstableLayout);
-    }
-    let collapses = style.border_collapse == Some(crate::css::table::BorderCollapse::Collapse);
-    (collapses && !crate::layout::generated::layout_children(tree, element).is_empty()).then_some(Exclusion::CollapsedTable)
 }
 
 /// Whether a style declares anything a hover of its element could restyle by paint alone, and

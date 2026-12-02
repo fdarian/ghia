@@ -12558,10 +12558,8 @@ fn build_element_unpumped(
     // republishes boxes of the content the frames skip, so it stays the escape it was.
     let escapes = position == Some("absolute") && !(places_absolute && !tree.relevance.any_forced());
     ctx.retain.containing_block(position.is_some_and(|position| position != "static"), escapes);
-    match position {
-        Some("sticky") => ctx.retain.exclude(crate::retain::Exclusion::Sticky),
-        Some("fixed") => ctx.retain.exclude(crate::retain::Exclusion::Fixed),
-        _ => {}
+    if let Some(reason) = crate::retain::Exclusion::of_position(position) {
+        ctx.retain.exclude(reason);
     }
 
     // Inheritable style resolves once here so both built-ins and custom
@@ -12966,6 +12964,8 @@ fn build_element_unpumped(
         }
         None => built,
     };
+    #[cfg(feature = "test-support")]
+    ctx.retain.check_declared(tree, element, style);
     let below = std::mem::replace(&mut ctx.subtree, enclosing);
     ctx.retain.subtree(below);
     ctx.subtree.merge(below);
