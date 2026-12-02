@@ -16984,6 +16984,12 @@ mod window_options_tests {
     }
 
     #[test]
+    fn every_window_skips_reading_the_native_tab_bar_state() {
+        assert!(mapped(WindowOptions::default()).skips_tab_bar_state);
+        assert!(mapped(crate::test_renderer::unset_window_options()).skips_tab_bar_state);
+    }
+
+    #[test]
     fn an_unfocused_window_is_not_throttled() {
         assert_eq!(
             mapped(WindowOptions::default()).inactive_frame_interval,
