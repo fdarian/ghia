@@ -2801,7 +2801,7 @@ impl Retain {
             .map(|style| self.hover_scans.of_one(style, crate::events::hover_paint::paint_hover_of));
         let hovers_itself = hover_paints == Some(true);
         let mut hovers = hovers_itself;
-        let lifts_itself = crate::events::hover_paint::may_lift_in_any_state(element, hover_paints, colors, lengths);
+        let lifts_itself = crate::events::hover_paint::may_lift_in_any_state(tree, element, hover_paints, colors, lengths);
         let mut lifted_below = false;
         let mut unfit = element
             .style
@@ -2839,7 +2839,7 @@ impl Retain {
         }
         // Something that lifts is in the context of the element if it forms one: certain only if it does in every
         // state it is built in, so an element that might form one is judged as one that does not.
-        let context_in_every_state = crate::events::hover_paint::forms_context_in_every_state(element, hover_paints, colors, lengths);
+        let context_in_every_state = crate::events::hover_paint::forms_context_in_every_state(tree, element, hover_paints, colors, lengths);
         let forms_context = lifted_below && context_in_every_state;
         // A `position` with `z-index: auto` is painted as a context at 0 when nothing it holds can have another `z-index`: what
         // is below it is in its context and not in the one around it, and is no more lifted out of it. Only for the element that
