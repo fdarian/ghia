@@ -448,6 +448,9 @@ How sheets work is in [stylesheets.md](stylesheets.md); the behaviour is in [ref
 
 ### Several windows
 
+- **`ghia dev` runs the scripts a plugin injects into `index.html` once per app, not once per window.** Electron loads `index.html` in every window it opens and so runs those scripts in each; every Ghia window shares one JS realm, so they run once, before the entry, and a window opened later does not run them again. The sheets (`<style>`, `<link rel="stylesheet">`) are in every window's head, like imported CSS. See [Dev origin](web-renderer.md#dev-origin).
+- **A classic script a plugin injects runs again in the same realm on every full reload.** A browser's new page starts with a new realm, so the timers and listeners the script added die with the old page; here they stay (`unmountAllRoots` and the cleared sheets do not reach them), and the script adds them again. Module scripts are evaluated again by the module runner, with the same caveat for what they leave behind outside their module.
+- **`media` and `disabled` of an injected `<style>` or `<link rel="stylesheet">` are not honoured.** The sheet always applies ([Dev origin](web-renderer.md#dev-origin)).
 - **The appearance override and the menu bar belong to the App, not a window.** `appearance` on a window after the first sets the
   App's override (one for all windows), and a window that names none leaves it; the app menu is built once, with the first window's
   `appName`.
@@ -505,6 +508,12 @@ How sheets work is in [stylesheets.md](stylesheets.md); the behaviour is in [ref
   does not find the old popups (or open a second set beside them).
 - **The first window's `dispatchEvent` is the runtime's.** `window.dispatchEvent` reaches the listeners both targets hold (every
   listener is added to both), while `dispatchEvent` of a window `window.open` made walks that window's target only.
+
+### The dev origin of `ghia dev`
+
+- **`document.currentScript` is not supported in the scripts a plugin injects.** They run through indirect `eval`, not as elements of a document, so `document.currentScript` is not the script being run. See [Dev origin](web-renderer.md#dev-origin).
+- **Top-level `let`, `const` and `class` of an injected classic script are not visible to the other scripts.** Each classic script runs in a lexical scope of its own (indirect `eval`), because a declaration in the realm's global lexical scope would survive the in-process full reload and throw as a duplicate on the next start. `var` and function declarations of a sloppy-mode script are global, as in a browser; in a `"use strict"` script they stay in the script too (indirect `eval` keeps them local), so assign to `globalThis` to publish one. See [Dev origin](web-renderer.md#dev-origin).
+- **The dev fetch of `ghia dev` is the middlewares called in process, not a browser's network stack.** `fetch` of a URL on the origin of `location` ([Dev origin](web-renderer.md#dev-origin)) has no CORS or preflight (the request is always same-origin), no HTTP cache (`cache` and `If-None-Match` handling are the middleware's own), no cookie jar (a `Set-Cookie` is in `response.headers.getSetCookie()` and nothing stores it or sends it back; `credentials` is ignored), no `Referer`, `Origin` or `User-Agent` header, and no `keepalive`, `priority`, `integrity` or `referrerPolicy`. A streamed request body is read whole before the middlewares run, so a middleware sees the complete body at once. The response is an ordinary `Response` and not an opaque or CORS-filtered one: `redirect: "manual"` gives the redirect response itself, not an opaque-redirect, and all headers are readable. A redirect to another origin is made by the original `fetch`, which does not know the dev origin, so a chain that comes back to it goes to the network. A middleware that calls `request.socket.destroy()`, destroys a request whose body it has not read (`request.destroy()`), or destroys the response (`response.destroy(error)` too, with the error as the `cause`; its `error` event is emitted only to a listener, as in Node) before it sent a head gives a network-error `TypeError`, with no status; after the head the body stream errors, unless the response already ended (`res.end(body)` then `req.destroy()`), which keeps the body.
 
 ### Window placement and displays, from Electron
 

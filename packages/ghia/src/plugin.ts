@@ -4,6 +4,7 @@ import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createRunnableDevEnvironment, DevEnvironment, type Plugin, type ResolvedConfig } from "vite"
 import { cssPlugins } from "./css.js"
+import { forwardDevSocket } from "./dev-origin/ws.js"
 import { inlineDevFontUrls } from "./font-urls.js"
 import { SERVER_PORT_SLOT_KEY } from "./protocol.js"
 import { createUiHotChannel, type UiHotChannel } from "./ui-channel.js"
@@ -16,7 +17,8 @@ export const PLUGIN_NAME = "ghia"
 
 const SERVER_PORT_MODULE = "virtual:ghia/server"
 const SERVER_MAIN_MODULE = "virtual:ghia/server-main"
-const APP_ID_MODULE = "virtual:ghia/app-id"
+export const APP_ID_MODULE = "virtual:ghia/app-id"
+export const DOM_GLOBALS_MODULE = "@ghia/native/dom-globals"
 const RESOLVED_PREFIX = "\0"
 
 export interface GhiaOptions {
@@ -65,7 +67,7 @@ export const ENTRY_FILE_NAMES: Record<string, string> = {
   [SERVER_ENVIRONMENT_NAME]: "server.js",
 }
 
-const DOM_GLOBALS_IMPORT = 'import "@ghia/native/dom-globals";'
+const DOM_GLOBALS_IMPORT = `import ${JSON.stringify(DOM_GLOBALS_MODULE)};`
 const APP_ID_IMPORT = `import ${JSON.stringify(APP_ID_MODULE)};`
 // Read by `@ghia/native` (js/shell/storage.ts) when `localStorage` is first used.
 const APP_ID_SLOT_KEY = "@ghia/native/app-id"
@@ -129,8 +131,12 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
               consumer: "server",
               dev: {
                 moduleRunnerTransform: true,
-                createEnvironment: (name, config) =>
-                  createRunnableDevEnvironment(name, config, { hot: true, transport: uiChannel }),
+                createEnvironment: (name, config, context) => {
+                  const environment = createRunnableDevEnvironment(name, config, { hot: true, transport: uiChannel })
+                  // `ghia dev` is the only server with `ws: false`. This runs before any `configureServer`, so a plugin's `server.ws.on` is never dropped.
+                  if (config.server.ws === false) forwardDevSocket(context.ws, environment.hot)
+                  return environment
+                },
               },
               resolve: {
                 conditions: UI_CONDITIONS,

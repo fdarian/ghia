@@ -162,6 +162,8 @@ component is a React Fast Refresh update and keeps the state of the components
 around it ([Hot reload](#hot-reload)). `ghia dev app.tsx` runs another entry
 file and replaces the `entry` option; `ghia` needs Bun.
 
+`ghia dev` is also the origin the app was loaded from, as a web dev server is: `fetch("/path")` (or a URL on the origin of `location`, `http://localhost/`) is answered by the Vite dev server's middlewares in the same process, with no port, and a plugin's `server.ws.send({ type: "custom", ... })` reaches the app's `import.meta.hot.on` while `import.meta.hot.send` reaches `server.ws.on`. Another origin goes to the real `fetch`, and nothing outside the process can reach the dev server. The tags a plugin injects with `transformIndexHtml` (StyleX's runtime script and stylesheet link, say) are applied around the entry, as a page loading them would: classic scripts first, then module scripts in document order with the app entry where a body module script would be (tags injected to the head or `body-prepend` run before it, those injected to `body` after it), `<style>` and `<link rel="stylesheet">` as stylesheets in every window, and any other tag warned about and ignored; the scripts run once per app, not once per window ([deviations](./fork/deviations.md#several-windows)), and an injected classic script keeps its top-level `let`, `const` and `class` to itself, and in strict mode its `var` and functions stay local too ([deviations](./fork/deviations.md#the-dev-origin-of-ghia-dev), [Dev origin](./fork/web-renderer.md#dev-origin)).
+
 The renderer itself does not need Bun. Ghia uses Node-API native bindings, and
 a React app built without `ghia` also runs on Node.js, after you compile TSX to
 JavaScript or use a Node-compatible TSX loader; that run has no hot reload.
@@ -10697,7 +10699,7 @@ In `ghia dev`, a plugin that transforms CSS must come before `ghia()` in `plugin
 
 **vitest** has no `ghia` environment, so a bare CSS import applies nothing in a component test. Render the CSS as on the web: `import css from './app.css?inline'` and `<style>{css}</style>` in the test's tree.
 
-StyleX works unchanged in a build when the app imports a CSS file: StyleX appends its rules to that file's CSS asset, as it does on the web, and the build turns the asset into code. Under `ghia dev`, StyleX's runtime fetches its CSS over HTTP from a dev origin that `ghia dev` does not have yet, so a dev app needs a bridge that hands the collected CSS over as a module (`stylexCss()` in `examples/vite.config.mts`, rendered in a `<style>` by `examples/solid/mailbox-stack/stack.tsx`).
+StyleX works unchanged in a build when the app imports a CSS file: StyleX appends its rules to that file's CSS asset, as it does on the web, and the build turns the asset into code. Under `ghia dev`, StyleX's runtime fetches `/virtual:stylex.css` and listens for `stylex:css-update`, and both now reach it through the [dev origin](./fork/web-renderer.md#dev-origin). What the runtime does with the CSS is still limited by the document: it appends a `<style>` to `document.head`, which refuses children until the first `render()` ([deviations](./fork/deviations.md#dom-building-from-code)), so a dev app still needs the bridge that hands the collected CSS over as a module (`stylexCss()` in `examples/vite.config.mts`, rendered in a `<style>` by `examples/solid/mailbox-stack/stack.tsx`).
 
 ### `CSSStyleSheet`
 
