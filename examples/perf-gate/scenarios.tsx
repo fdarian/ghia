@@ -305,8 +305,16 @@ function idiomRowBackground(session: Session, x: number, y: number): string {
   throw new Error('the row has no computed background-color')
 }
 
-/** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour. */
-function idiomHover(name: string, section: SectionName, transitions: boolean): Scenario {
+/** The patch counters as numbers: the patched frames, and how many frames were built whole for each reason (`unpatchable`). */
+function patchOutcome(session: Session): { patchedFrames: number; unpatchable: Record<string, number> } {
+  const counters = session.renderer.getPatchCounters()
+  return { patchedFrames: counters.patchedFrames, unpatchable: JSON.parse(counters.unpatchable) }
+}
+
+/** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour.
+ *  `wholeFrames` is the reason a section that is drawn whole today gives (`patch.unpatchable`): the span must patch none of
+ *  its frames and count that reason for every one, so a recording that accepts the counts of a patched section cannot pass. */
+function idiomHover(name: string, section: SectionName, transitions: boolean, wholeFrames?: string): Scenario {
   return {
     name,
     fixture: { name: 'hover-idioms' },
@@ -319,6 +327,7 @@ function idiomHover(name: string, section: SectionName, transitions: boolean): S
       const last = at(hoverRow(STEPS))
       const before = idiomRowBackground(session, last.x, last.y)
       session.frame()
+      const outcomeBefore = patchOutcome(session)
       return {
         run() {
           let previous = 0
@@ -331,6 +340,14 @@ function idiomHover(name: string, section: SectionName, transitions: boolean): S
           }
         },
         verify() {
+          if (wholeFrames !== undefined) {
+            const outcome = patchOutcome(session)
+            if (outcome.patchedFrames !== outcomeBefore.patchedFrames) {
+              throw new Error(`${name}: ${outcome.patchedFrames - outcomeBefore.patchedFrames} frames of the span were patched, expected none`)
+            }
+            const counted = (outcome.unpatchable[wholeFrames] ?? 0) - (outcomeBefore.unpatchable[wholeFrames] ?? 0)
+            if (counted !== STEPS) throw new Error(`${name}: ${counted} frames were built whole as ${wholeFrames}, expected ${STEPS}`)
+          }
           // Outside the span: the runs that the crossings started finish.
           if (transitions) for (let i = 0; i < IDIOM_TRANSITION_FRAMES; i++) session.frame()
           const hovered = idiomRowBackground(session, last.x, last.y)
@@ -426,6 +443,7 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-table-row', 'table-row', false),
   idiomHover('hover-row-transition-child', 'row-transition-child', false),
   idiomHover('hover-transition-colors-var', 'transition-colors-var', true),
+  idiomHover('hover-scroller-transition', 'scroller-transition', true, 'Outside'),
   {
     name: 'idle',
     fixture: mailbox('inline'),

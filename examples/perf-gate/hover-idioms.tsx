@@ -15,6 +15,7 @@ export const SECTION_NAMES = [
   'table-row',
   'row-transition-child',
   'transition-colors-var',
+  'scroller-transition',
 ] as const
 export type SectionName = (typeof SECTION_NAMES)[number]
 
@@ -27,6 +28,8 @@ export const SECTION_PITCH = 180
 const SECTIONS_PER_BAND = 7
 const BAND_PITCH = 320
 const SECTION_WIDTH = 176
+/** The `div` scroller of `scroller-transition` shows this many of the section's rows, so the pointer's crossings (rows 0 to 9) stay inside it while the 12 rows overflow it. */
+const SCROLLER_VISIBLE_ROWS = 10
 
 /** Tailwind v4's `transition-colors` utility: the colour list (v4 names the gradient's custom properties too), the timing function and duration as `var()`s. */
 const TAILWIND_TRANSITION_COLORS_PROPERTY =
@@ -49,6 +52,7 @@ const SHEET = `
   td { box-sizing: border-box; width: 40px; height: ${ROW_HEIGHT}px; padding: 0; border: 1px solid #E4E4E7 }
   .hover-bg { background-color: #FFFFFF }
   .ghost { height: ${ROW_HEIGHT}px }
+  .scroller { height: ${SCROLLER_VISIBLE_ROWS * ROW_HEIGHT}px; overflow: auto }
   @media (hover: hover) {
     .hover-bg:hover { background-color: #E4E4E7 }
     .hover-bg-gray-100:hover { background-color: var(--color-gray-100) }
@@ -75,6 +79,8 @@ function rowClass(section: SectionName): string {
       return 'row hover-bg transition'
     case 'transition-all':
       return 'row hover-bg transition-all'
+    case 'scroller-transition':
+      return 'row hover-bg transition-colors'
     case 'transition-colors-var':
       // The ghost button: no background at rest, a `var()` colour on hover, `transition-colors`.
       return 'ghost hover-bg-gray-100 transition-colors'
@@ -133,7 +139,15 @@ export function HoverIdioms() {
       <For each={SECTION_NAMES}>
         {(section) => (
           <div class="section" style={{ left: `${sectionLeft(section)}px`, top: `${sectionTop(section)}px` }}>
-            {section === 'table-row' ? <Table /> : <Rows section={section} />}
+            {section === 'table-row' ? (
+              <Table />
+            ) : section === 'scroller-transition' ? (
+              <div class="scroller">
+                <Rows section={section} />
+              </div>
+            ) : (
+              <Rows section={section} />
+            )}
           </div>
         )}
       </For>
