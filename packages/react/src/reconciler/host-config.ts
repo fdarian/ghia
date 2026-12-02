@@ -189,18 +189,19 @@ function attachTextControlMethods(control: TextControlInstance): void {
   control.select = () => (mounted() ? selectTextControl(textHost) : unmountedSelectionOf(control).select())
   control.setSelectionRange = (start, end, direction) =>
     mounted() ? setTextControlSelectionRange(textHost, start, end, direction) : unmountedSelectionOf(control).setRange(start, end, direction)
+  const readSelection = () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read())
   Object.defineProperties(control, {
     selectionStart: {
-      get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).start,
-      set: (value: unknown) => assignSelectionMember(control, "selectionStart", value),
+      get: () => readSelection().start,
+      set: (value: unknown) => assignSelectionMember(control, readSelection, "selectionStart", value),
     },
     selectionEnd: {
-      get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).end,
-      set: (value: unknown) => assignSelectionMember(control, "selectionEnd", value),
+      get: () => readSelection().end,
+      set: (value: unknown) => assignSelectionMember(control, readSelection, "selectionEnd", value),
     },
     selectionDirection: {
-      get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).direction,
-      set: (value: unknown) => assignSelectionMember(control, "selectionDirection", value),
+      get: () => readSelection().direction,
+      set: (value: unknown) => assignSelectionMember(control, readSelection, "selectionDirection", value),
     },
   })
 }

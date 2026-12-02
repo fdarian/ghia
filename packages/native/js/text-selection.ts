@@ -7,7 +7,8 @@ export type SelectionDirection = "forward" | "backward" | "none"
 
 /**
  * The selection API a ref to an `<input>` or `<textarea>` carries, shaped like
- * the DOM. Offsets are UTF-16 code units. The getters are synchronous.
+ * the DOM. Offsets are UTF-16 code units. The getters are synchronous, and the three members
+ * can be assigned: each assignment is one `setSelectionRange` that keeps the other two.
  */
 export interface TextControlSelection {
   /** Select all of the text. Does not move focus. Does nothing for the types HTML does not apply it to (`checkbox`, `radio`, `range`, `hidden` and the buttons). */
@@ -18,9 +19,9 @@ export interface TextControlSelection {
    */
   setSelectionRange(start: number, end: number, direction?: SelectionDirection): void
   /** `null` for an `<input>` of a type the selection API does not apply to (anything but `text`, `search`, `url`, `tel` and `password`), as in the DOM. */
-  readonly selectionStart: number | null
-  readonly selectionEnd: number | null
-  readonly selectionDirection: SelectionDirection | null
+  selectionStart: number | null
+  selectionEnd: number | null
+  selectionDirection: SelectionDirection | null
 }
 
 /** What an adapter hands the helpers below for one text control. */
@@ -79,11 +80,13 @@ export function setTextControlSelectionRange(
   native(host).setSelectionRange(host.id, start, end, direction)
 }
 
-export function readTextControlSelection(host: TextControlHost): {
+export interface TextSelectionSnapshot {
   start: number | null
   end: number | null
   direction: SelectionDirection | null
-} {
+}
+
+export function readTextControlSelection(host: TextControlHost): TextSelectionSnapshot {
   if (!hasTextSelection(host)) return { start: null, end: null, direction: null }
   const selection = native(host).getTextSelection(host.id)
   return {
@@ -96,21 +99,25 @@ export function readTextControlSelection(host: TextControlHost): {
 /**
  * What assigning `selectionStart`, `selectionEnd` or `selectionDirection` does in the DOM: one
  * `setSelectionRange` that keeps the other two. `control` is the element itself, so a mounted
- * control and one in no window each take the path their own `setSelectionRange` has.
+ * control and one in no window each take the path their own `setSelectionRange` has; `read` is one
+ * read of the selection the same way, so the three members cost a single native read.
  */
 export function assignSelectionMember(
-  control: Pick<TextControlSelection, "selectionStart" | "selectionEnd" | "selectionDirection" | "setSelectionRange">,
+  control: Pick<TextControlSelection, "setSelectionRange">,
+  read: () => TextSelectionSnapshot,
   member: "selectionStart" | "selectionEnd" | "selectionDirection",
   value: unknown
 ): void {
-  const start = control.selectionStart
-  const end = control.selectionEnd
-  const direction = control.selectionDirection
+  const selection = read()
+  const start = selection.start
+  const end = selection.end
+  const direction = selection.direction
   if (start === null || end === null || direction === null) {
     throw namedError("InvalidStateError", `${member} does not apply to this control`)
   }
   if (member === "selectionDirection") {
-    control.setSelectionRange(start, end, value === "forward" || value === "backward" ? value : "none")
+    const requested = String(value)
+    control.setSelectionRange(start, end, requested === "forward" || requested === "backward" ? requested : "none")
     return
   }
   const offset = Number(value) >>> 0
@@ -154,7 +161,7 @@ export class UnmountedTextSelection {
     this.range = { start: clampedStart, end: clampedEnd, direction }
   }
 
-  read(): { start: number | null; end: number | null; direction: SelectionDirection | null } {
+  read(): TextSelectionSnapshot {
     if (!TYPES_WITH_TEXT_SELECTION.has(normalizedInputType(this.control.inputType()))) return { start: null, end: null, direction: null }
     const length = this.control.text().length
     if (this.range === undefined) {

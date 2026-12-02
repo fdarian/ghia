@@ -96,6 +96,7 @@ import type {
   NodeRoot,
   ParentBinding,
   SelectionDirection,
+  TextSelectionSnapshot,
   ScrollableElement,
   StyleDesc,
   TextBinding,
@@ -436,35 +437,29 @@ export class HostElement extends HTMLElement {
 
   /** `<input>` and `<textarea>` only. */
   get selectionStart(): number | null {
-    return this.mountedControl()
-      ? readTextControlSelection(this.textControl("selectionStart")).start
-      : this.unmountedSelection("selectionStart").read().start
+    return this.readSelection("selectionStart").start
   }
 
   set selectionStart(value: number | null) {
-    assignSelectionMember(this, "selectionStart", value)
+    assignSelectionMember(this, () => this.readSelection("selectionStart"), "selectionStart", value)
   }
 
   /** `<input>` and `<textarea>` only. */
   get selectionEnd(): number | null {
-    return this.mountedControl()
-      ? readTextControlSelection(this.textControl("selectionEnd")).end
-      : this.unmountedSelection("selectionEnd").read().end
+    return this.readSelection("selectionEnd").end
   }
 
   set selectionEnd(value: number | null) {
-    assignSelectionMember(this, "selectionEnd", value)
+    assignSelectionMember(this, () => this.readSelection("selectionEnd"), "selectionEnd", value)
   }
 
   /** `<input>` and `<textarea>` only. */
   get selectionDirection(): SelectionDirection | null {
-    return this.mountedControl()
-      ? readTextControlSelection(this.textControl("selectionDirection")).direction
-      : this.unmountedSelection("selectionDirection").read().direction
+    return this.readSelection("selectionDirection").direction
   }
 
   set selectionDirection(value: SelectionDirection | null) {
-    assignSelectionMember(this, "selectionDirection", value)
+    assignSelectionMember(this, () => this.readSelection("selectionDirection"), "selectionDirection", value)
   }
 
   /** `<webview>` only. See `WebviewMethods`. */
@@ -545,6 +540,12 @@ export class HostElement extends HTMLElement {
       },
       submitter,
     )
+  }
+
+  private readSelection(member: string): TextSelectionSnapshot {
+    return this.mountedControl()
+      ? readTextControlSelection(this.textControl(member))
+      : this.unmountedSelection(member).read()
   }
 
   private mountedControl(): boolean {
