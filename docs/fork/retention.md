@@ -146,7 +146,7 @@ A new selection reaches an element the same way: a `Record` keeps the selection 
 All of these:
 
 1. planning is on and it is not `all`;
-2. the element has a layout result of its own (`boxed`: a table column or column group does not; a row and a row group do, [below](#table-rows)) and is built in a plain context (no baseline probe, inline line, document host list, containing-height scope, atomic extraction); the root of a subtree that gpui asked to have built late is built, though elements below it may be skipped;
+2. the element has a layout result of its own (`boxed`: a table column or column group does not, nor does a row or row group of a table with collapsed borders; a row and a row group of a table with separate borders do, [below](#table-rows)) and is built in a plain context (no baseline probe, inline line, document host list, containing-height scope, atomic extraction); the root of a subtree that gpui asked to have built late is built, though elements below it may be skipped;
 3. nothing is excluded ([below](#eligibility-and-exclusions)), it is not on the spine and no scroller above it moved, except as a root that gpui moves with the scroller ([below](#roots-under-a-scroller-move-with-it));
 4. its last build left a record, the record says eligible, it is a root worth the replay, and the key it was entered with is equal to the key the record was entered with.
 

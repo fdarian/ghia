@@ -1484,8 +1484,9 @@ pub(crate) struct Entry<'a> {
     /// below it is made from it, and nothing above the element has it.
     pub container: Option<u64>,
     /// Whether the element has a layout result of its own for a retained element to be laid out as: a table row or row
-    /// group has one (the table pass writes it, and each paints its own background), a table column or column group
-    /// paints nothing and has none that anything replays.
+    /// group has one (the table pass writes it, and each paints its own background), except in a table with collapsed
+    /// borders (`Exclusion::CollapsedTable`); a table column or column group paints nothing and has none that anything
+    /// replays.
     pub boxed: bool,
     /// The key of a subtree that was deferred, which the frame that deferred it computed.
     pub prekeyed: Option<EnterKey>,

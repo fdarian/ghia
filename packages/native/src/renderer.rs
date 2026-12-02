@@ -11418,11 +11418,14 @@ fn build_element_in(
             && ctx.atomic_extracted.is_none()
             && !crate::text::atomic::is_collecting();
         // A row and a row group are nodes with a layout result of their own (the table pass writes it) and a gpui div that
-        // paints their background, so they are roots like any box. A column and a column group get layout and paint nothing.
-        let boxed = !matches!(
-            crate::layout::table::part(known),
-            Some(crate::layout::table::Part::Column | crate::layout::table::Part::ColumnGroup)
-        );
+        // paints their background, so they are roots like any box, unless the table collapses its borders (they are
+        // `Exclusion::CollapsedTable` and never recorded: building the envs of a root that is never one is waste).
+        // A column and a column group get layout and paint nothing.
+        let boxed = match crate::layout::table::part(known) {
+            Some(crate::layout::table::Part::Column | crate::layout::table::Part::ColumnGroup) => false,
+            Some(crate::layout::table::Part::RowGroup(_) | crate::layout::table::Part::Row) => !ctx.inherited.table.collapse,
+            _ => true,
+        };
         let patch_root =
             ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set, &ctx.control_styles);
         let box_root = ctx.retain.makes_box_roots() && crate::layout::box_root::is_candidate(ctx.tree, known);
