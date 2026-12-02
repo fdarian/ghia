@@ -1,8 +1,10 @@
 import type {} from "vitest/config"
 import { existsSync, readFileSync, realpathSync } from "node:fs"
-import { extname, join, resolve } from "node:path"
+import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createRunnableDevEnvironment, DevEnvironment, type Plugin, type ResolvedConfig } from "vite"
+import { cssPlugins } from "./css.js"
+import { inlineDevFontUrls } from "./font-urls.js"
 import { SERVER_PORT_SLOT_KEY } from "./protocol.js"
 import { createUiHotChannel, type UiHotChannel } from "./ui-channel.js"
 import { WorkerHotChannel } from "./worker-channel.js"
@@ -69,8 +71,6 @@ const APP_ID_IMPORT = `import ${JSON.stringify(APP_ID_MODULE)};`
 const APP_ID_SLOT_KEY = "@ghia/native/app-id"
 
 const FONT_FILE = /\.(?:ttf|otf|ttc|woff2?)$/i
-/** A `url()` of a font by a path from the Vite root, as the CSS of `?inline` text holds it in a JS string: its quotes may be escaped. */
-const DEV_FONT_URL = /url\(\s*(\\?["']?)(\/[^"'\\)\s?]+\.(?:ttf|otf|ttc|woff2?))\1\s*\)/gi
 
 const UI_CONDITIONS = ["browser", "import", "module", "default"]
 const NATIVE_PACKAGE = "@ghia/native"
@@ -86,8 +86,8 @@ const TEST_SETUP_FILE = fileURLToPath(new URL("./test-setup.js", import.meta.url
  * Under vitest there is no `ghia` environment: the test environment gets the same resolve
  * settings and inlines every dependency, and `@ghia/native/dom-globals` loads before every test file.
  */
-export function ghia(options: GhiaOptions = {}): [Plugin<GhiaPluginApi>, Plugin, Plugin] {
-  return [ghiaPlugin(options), workerPlugin([ENVIRONMENT_NAME, SERVER_ENVIRONMENT_NAME]), fontUrlPlugin()]
+export function ghia(options: GhiaOptions = {}): [Plugin<GhiaPluginApi>, Plugin, Plugin, ...ReturnType<typeof cssPlugins>] {
+  return [ghiaPlugin(options), workerPlugin([ENVIRONMENT_NAME, SERVER_ENVIRONMENT_NAME]), fontUrlPlugin(), ...cssPlugins(ENVIRONMENT_NAME)]
 }
 
 function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
@@ -318,12 +318,7 @@ function fontUrlPlugin(): Plugin {
       order: "post",
       filter: { id: /\.(?:css|pcss|postcss|sss|scss|sass|less|styl|stylus)(?:\?|$)/ },
       handler(code) {
-        if (!code.includes("url(")) return
-        const replaced = code.replace(DEV_FONT_URL, (match, quote: string, path: string) => {
-          const file = roots.map((root) => join(root, path)).find((candidate) => existsSync(candidate))
-          if (file === undefined) return match
-          return `url(${quote}data:font/${extname(file).slice(1).toLowerCase()};base64,${readFileSync(file).toString("base64")}${quote})`
-        })
+        const replaced = inlineDevFontUrls(code, roots)
         return replaced === code ? undefined : { code: replaced, map: null }
       },
     },
