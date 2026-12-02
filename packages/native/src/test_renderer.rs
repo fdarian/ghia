@@ -149,11 +149,6 @@ pub struct FrameWorkCounters {
     /// Draw orders worked out with a scene's bounds tree. A scene a patch makes again from the
     /// orders it had pays none, so the cost of a patched tick is not that of the page.
     pub bounds_inserts: f64,
-    /// Runs of recorded primitives a replay put into the scene in one pass.
-    pub bulk_runs: f64,
-    /// Primitives of those runs that were put into the scene: a subset of `replayed_primitives`
-    /// and `painted_primitives`.
-    pub bulk_primitives: f64,
     /// Glyphs rasterized because the atlas did not have them. A glyph of a patched root that the
     /// clip hides is not rasterized until it shows.
     pub rasterized_glyphs: f64,
@@ -1453,8 +1448,6 @@ impl TestGpuixRenderer {
                 painted_primitives: counters.painted_primitives as f64,
                 replayed_primitives: counters.replayed_primitives as f64,
                 bounds_inserts: counters.bounds_inserts as f64,
-                bulk_runs: counters.bulk_runs as f64,
-                bulk_primitives: counters.bulk_primitives as f64,
                 rasterized_glyphs: counters.rasterized_glyphs as f64,
                 dormant_ticks: crate::perf_counters::dormant_ticks() as f64,
             }
