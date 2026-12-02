@@ -137,7 +137,7 @@ pub(crate) fn parse_line(value: &str, parse_style: fn(&str) -> Option<LineStyle>
 
 /// Whether CSS keeps a `border` (or side) shorthand: the grammar holds and the colour resolves.
 pub(crate) fn is_valid_shorthand(value: &str, colors: &crate::color::ColorContext) -> bool {
-    parse_border(value).is_some_and(|side| colors.resolve(side.color).is_some())
+    parse_border(value).is_some_and(|side| colors.is_valid(side.color))
 }
 
 /// Whether CSS keeps a `border-color`: one to four colours that resolve.
@@ -254,14 +254,11 @@ fn shorthands(style: &StyleDesc) -> [(&Option<String>, &'static [Side]); 7] {
 }
 
 /// A shorthand that parses and whose colour resolves. An unresolvable colour
-/// invalidates the whole declaration, width and style included.
-fn valid_shorthand<'a>(
-    value: &'a Option<String>,
-    colors: &ColorContext,
-) -> Option<(BorderSide<'a>, gpui::Rgba)> {
+/// invalidates the whole declaration, width and style included. The colour is validated, not
+/// read: a shorthand with no colour is `currentColor`, which a `border-color` may override.
+fn valid_shorthand<'a>(value: &'a Option<String>, colors: &ColorContext) -> Option<BorderSide<'a>> {
     let parsed = parse_border(value.as_deref()?)?;
-    let color = colors.resolve(parsed.color)?;
-    Some((parsed, color))
+    colors.is_valid(parsed.color).then_some(parsed)
 }
 
 /// The outline `style` declares, or `None` when it paints nothing. As in CSS the style is
@@ -299,28 +296,29 @@ pub(crate) fn outline(style: &StyleDesc, colors: &ColorContext, lengths: &Length
 
 /// The colour of `border` and `borderTop/Right/Bottom/Left`, in that order so a side
 /// overrides the whole-element value, then `borderColor` (one to four values) and
-/// the per-side colours, which override the shorthands.
+/// the per-side colours, which override the shorthands. Only the colour that wins on a
+/// side is resolved, so only it is a read of the text colour: `border: 0 solid` with a
+/// `border-color` reads none.
 pub(crate) fn apply_colors<E: gpui::Styled>(
     mut el: E,
     style: &StyleDesc,
     colors: &ColorContext,
 ) -> E {
+    let mut winners: [Option<&str>; 4] = [None; 4];
     for (value, sides) in shorthands(style) {
-        let Some((_, color)) = valid_shorthand(value, colors) else {
+        let Some(parsed) = valid_shorthand(value, colors) else {
             continue;
         };
         for side in sides {
-            el = set_color(el, *side, color);
+            winners[*side as usize] = Some(parsed.color);
         }
     }
+    // One invalid colour invalidates the declaration, as in CSS.
     if let Some(sides) = style.border_color.as_deref().and_then(parse_color_sides) {
-        let resolved = sides.map(|color| colors.resolve(color));
-        // One invalid colour invalidates the declaration, as in CSS.
-        if let [Some(top), Some(right), Some(bottom), Some(left)] = resolved {
-            el = set_color(el, Side::Top, top);
-            el = set_color(el, Side::Right, right);
-            el = set_color(el, Side::Bottom, bottom);
-            el = set_color(el, Side::Left, left);
+        if sides.iter().all(|color| colors.is_valid(color)) {
+            for side in SIDES {
+                winners[side as usize] = Some(sides[side as usize]);
+            }
         }
     }
     for (value, side) in [
@@ -329,8 +327,14 @@ pub(crate) fn apply_colors<E: gpui::Styled>(
         (&style.border_bottom_color, Side::Bottom),
         (&style.border_left_color, Side::Left),
     ] {
-        if let Some(color) = value.as_deref().and_then(|value| colors.resolve(value)) {
-            el = set_color(el, side, color);
+        if let Some(color) = value.as_deref().filter(|value| colors.is_valid(value)) {
+            winners[side as usize] = Some(color);
+        }
+    }
+    for side in SIDES {
+        if let Some(color) = winners[side as usize] {
+            let resolved = colors.resolve(color).expect("validated above");
+            el = set_color(el, side, resolved);
         }
     }
     el
@@ -350,7 +354,7 @@ fn declare(style: &StyleDesc, colors: &ColorContext) -> Declared {
         styles: [None; 4],
     };
     for (value, sides) in shorthands(style) {
-        let Some((parsed, _)) = valid_shorthand(value, colors) else {
+        let Some(parsed) = valid_shorthand(value, colors) else {
             continue;
         };
         for side in sides {
@@ -682,6 +686,43 @@ mod tests {
             outline_of(r#"{"outline": "5px solid red", "outlineOffset": 3}"#, 16.0).unwrap().color,
             colors_of("red")
         );
+    }
+
+    /// Whether painting the colours of `json` reads the text colour.
+    fn colours_read_the_text_colour(json: &str) -> bool {
+        let style: StyleDesc = serde_json::from_str(json).unwrap();
+        let colors = ColorContext::root(crate::color::Scheme::Light);
+        let lengths = LengthContext::initial(800.0, 600.0);
+        colors.would_read(|| {
+            sides(&style, &colors, &lengths);
+        })
+    }
+
+    #[test]
+    fn only_the_colour_that_wins_on_a_side_reads_the_text_colour() {
+        for read in [
+            r#"{"border": "1px solid"}"#,
+            r#"{"borderBottom": "1px solid"}"#,
+            r#"{"border": "1px solid red", "borderBottom": "1px solid"}"#,
+            r#"{"border": "1px solid red", "borderColor": "currentColor"}"#,
+            r#"{"borderColor": "red red red", "borderLeftColor": "currentColor"}"#,
+        ] {
+            assert!(colours_read_the_text_colour(read), "{read}");
+        }
+        for own in [
+            r#"{"border": "0 solid", "borderColor": "red"}"#,
+            r#"{"border": "1px solid", "borderColor": "red"}"#,
+            r#"{"border": "1px solid", "borderBottomColor": "red", "borderTop": "1px solid red", "borderRight": "1px solid red", "borderLeft": "1px solid red"}"#,
+            r##"{"borderBottom": "1px solid", "borderBottomColor": "#e5e7eb"}"##,
+            r#"{"border": "1px solid", "borderTopColor": "red", "borderRightColor": "red", "borderBottomColor": "red", "borderLeftColor": "red"}"#,
+        ] {
+            assert!(!colours_read_the_text_colour(own), "{own}");
+        }
+    }
+
+    #[test]
+    fn a_border_colour_that_does_not_resolve_keeps_the_shorthand_and_the_read() {
+        assert!(colours_read_the_text_colour(r#"{"border": "1px solid", "borderColor": "not a colour"}"#));
     }
 
     fn colors_of(name: &str) -> gpui::Hsla {

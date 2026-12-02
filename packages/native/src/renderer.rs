@@ -36,11 +36,11 @@ use wasm_bindgen::JsCast as _;
 
 use crate::accessibility::{apply_a11y_click, apply_accessibility};
 use crate::batch::BatchOp;
-use crate::layout::collapsed_build::CollapsedTable;
 use crate::css::length::LengthContext;
 use crate::custom_elements::{CustomElementRegistry, CustomRenderContext};
-use crate::events::app_region::AppRegion;
 use crate::element_tree::EventPayload;
+use crate::events::app_region::AppRegion;
+use crate::layout::collapsed_build::CollapsedTable;
 use crate::retained_tree::{Dirty, InternedStyle, RetainedTree, StyleTable};
 use crate::style::StyleDesc;
 use crate::text::font_family::Fonts;
@@ -12473,7 +12473,7 @@ fn build_element_unpumped(
         );
         // The table paints the borders of its parts, which a patch of a part does not repaint: a run of one's colour is the
         // table's to draw, as a unit, and no part's.
-        let borders_are_the_tables = crate::layout::collapsed_build::borders_are_the_tables(ctx, element);
+        let borders_are_the_tables = crate::layout::collapsed_build::borders_are_the_tables(ctx, element, base_style);
         if paints_only && borders_are_the_tables {
             ctx.retain.borders_run();
         }

@@ -530,9 +530,6 @@ fn motion_description(tree: &crate::retained_tree::RetainedTree, id: u64) -> Opt
     tree.elements.get(&id)?.custom_props().get("motion")
 }
 
-/// The nearest ancestor whose `motion` hands variant names down (`controls`), which is where
-/// the gestures of a target that came from a variant label are read. Mirrors the React and Solid
-/// variant context, which nests the same way.
 /// Whether something runs on `id` that changes the colour of a border, which a collapsed table paints and no part repaints:
 /// a border colour, or the text colour when the borders of the part follow it (`follows_color`, asked only then).
 pub(crate) fn animates_border_colour(
@@ -550,6 +547,9 @@ pub(crate) fn animates_border_colour(
     (transitions.animates(id, text) || animations.animates(id, text) || states.get(&id).is_some_and(|state| state.animates(text))) && follows_color()
 }
 
+/// The nearest ancestor whose `motion` hands variant names down (`controls`), which is where
+/// the gestures of a target that came from a variant label are read. Mirrors the React and Solid
+/// variant context, which nests the same way.
 pub(crate) fn gesture_controller(tree: &crate::retained_tree::RetainedTree, id: u64) -> Option<u64> {
     let inherits = motion_description(tree, id)?
         .get("inherit")

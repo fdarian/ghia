@@ -160,29 +160,97 @@ pub(crate) fn record_part(ctx: &mut BuildCtx, element: &RetainedElement, folded:
 /// as of their last build: a change of `color` on `id` is a change of the borders the table paints. A part that was never
 /// built may.
 pub(crate) fn borders_follow_color(tree: &RetainedTree, id: u64) -> bool {
-    fn follows(tree: &RetainedTree, resolved: &ResolvedStyles, id: u64) -> bool {
-        let Some(own) = resolved.follows_color(id) else { return true };
-        if own {
-            return true;
-        }
-        let Some(element) = tree.elements.get(&id) else { return false };
-        matches!(crate::layout::table::part(element), Some(Part::RowGroup(_) | Part::Row | Part::ColumnGroup))
-            && crate::layout::order::children_in_order(tree, element).iter().any(|child| {
-                tree.elements
-                    .get(child)
-                    .is_some_and(|child| crate::layout::table::part(child).is_some() && !crate::layout::box_generation::is_display_none(child))
-                    && follows(tree, resolved, *child)
-            })
-    }
     follows(tree, &tree.resolved.borrow(), id)
 }
 
+fn follows(tree: &RetainedTree, resolved: &ResolvedStyles, id: u64) -> bool {
+    resolved.follows_color(id).is_none_or(|own| own) || below_follow(tree, resolved, id)
+}
+
+/// Whether a part below `id` follows the text colour, as of its last build.
+fn below_follow(tree: &RetainedTree, resolved: &ResolvedStyles, id: u64) -> bool {
+    let Some(element) = tree.elements.get(&id) else { return false };
+    matches!(crate::layout::table::part(element), Some(Part::RowGroup(_) | Part::Row | Part::ColumnGroup))
+        && crate::layout::order::children_in_order(tree, element).iter().any(|child| {
+            tree.elements
+                .get(child)
+                .is_some_and(|child| crate::layout::table::part(child).is_some() && !crate::layout::box_generation::is_display_none(child))
+                && follows(tree, resolved, *child)
+        })
+}
+
+/// Whether the borders of the part `id` follow the text colour, with `style` the style it is built with now: whether its own
+/// borders do is asked of that (its record is the last build's, and a commit may have changed it), and the parts below it are
+/// asked by their records, which this build has not reached.
+fn borders_follow_color_now(
+    tree: &RetainedTree,
+    id: u64,
+    style: Option<&StyleDesc>,
+    colors: &crate::color::ColorContext,
+    lengths: &crate::css::length::LengthContext,
+) -> bool {
+    colors.would_read(|| {
+        crate::css::border::sides(style.unwrap_or(&EMPTY_STYLE), colors, lengths);
+    }) || below_follow(tree, &tree.resolved.borrow(), id)
+}
+
 /// Whether what runs on the part `element` changes the borders the table paints: a border colour, or the text colour that
-/// the borders of the part follow. Such a run only paints, but not in the part: the table is the unit of it.
-pub(crate) fn borders_are_the_tables(ctx: &BuildCtx, element: &RetainedElement) -> bool {
+/// the borders of the part follow. Such a run only paints, but not in the part: the table is the unit of it. `style` is the
+/// style being built now.
+pub(crate) fn borders_are_the_tables(ctx: &BuildCtx, element: &RetainedElement, style: Option<&StyleDesc>) -> bool {
     ctx.inherited.table.collapse
         && crate::layout::table::part(element).is_some()
         && crate::motion::animates_border_colour(ctx.css_transitions, ctx.css_animations, ctx.motion_states, element.id, || {
-            borders_follow_color(ctx.tree, element.id)
+            borders_follow_color_now(ctx.tree, element.id, style, &ctx.inherited.colors, &ctx.inherited.lengths)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::{ColorContext, Scheme};
+
+    fn style(json: &str) -> StyleDesc {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// A row (1) with a cell (2) in it, with the borders each was last painted with: whether they followed the text colour.
+    fn row_and_cell(row_followed: bool, cell_followed: bool) -> RetainedTree {
+        let mut tree = RetainedTree::new();
+        tree.create_element(1, "div".to_string());
+        tree.create_element(2, "div".to_string());
+        tree.append_child(1, 2);
+        tree.set_root(1);
+        tree.set_style_desc(1, style(r#"{"display":"table-row"}"#));
+        tree.set_style_desc(2, style(r#"{"display":"table-cell"}"#));
+        let colors = ColorContext::root(Scheme::Light);
+        let lengths = crate::css::length::LengthContext::initial(0.0, 0.0);
+        let sides = crate::css::border::sides(&EMPTY_STYLE, &colors, &lengths);
+        tree.resolved.borrow_mut().record_borders(1, sides, row_followed);
+        tree.resolved.borrow_mut().record_borders(2, sides, cell_followed);
+        tree
+    }
+
+    fn follows_now(tree: &RetainedTree, row_style: &str) -> bool {
+        let colors = ColorContext::root(Scheme::Light);
+        let lengths = crate::css::length::LengthContext::initial(0.0, 0.0);
+        borders_follow_color_now(tree, 1, Some(&style(row_style)), &colors, &lengths)
+    }
+
+    #[test]
+    fn the_borders_a_part_has_now_decide_whether_they_follow_not_the_ones_of_its_last_build() {
+        let followed = row_and_cell(true, false);
+        assert!(!follows_now(&followed, r##"{"borderBottom":"1px solid #ccc"}"##), "a commit gave the borders a colour of their own");
+        let literal = row_and_cell(false, false);
+        assert!(follows_now(&literal, r##"{"borderBottom":"1px solid"}"##), "a commit made the borders the text colour");
+        assert!(!follows_now(&literal, r##"{"borderBottom":"1px solid #ccc"}"##));
+        assert!(!follows_now(&literal, "{}"), "no border is no border colour");
+    }
+
+    #[test]
+    fn the_parts_below_are_asked_by_their_records() {
+        let cell_follows = row_and_cell(false, true);
+        assert!(follows_now(&cell_follows, r##"{"borderBottom":"1px solid #ccc"}"##));
+        assert!(borders_follow_color(&cell_follows, 1), "as of the last build");
+    }
 }

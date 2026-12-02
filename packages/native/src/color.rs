@@ -166,6 +166,12 @@ impl ColorContext {
         (built, reads)
     }
 
+    /// Whether `build` reads the colour this context has, as a question about a style that is not
+    /// built from it: what it reads is not a read of the element being built.
+    pub(crate) fn would_read(&self, build: impl FnOnce()) -> bool {
+        reads::mute(build).1 != u64::MAX
+    }
+
     /// The text colour this element sets on gpui, which is not a read: it sets it.
     pub(crate) fn declared(&self) -> Option<gpui::Rgba> {
         self.declared
@@ -242,6 +248,15 @@ pub(crate) mod reads {
 
     pub(super) fn note(origin: u64) {
         LOWEST.set(LOWEST.get().min(origin));
+    }
+
+    /// Runs `build` and says the least place it noted (`u64::MAX` for none), which does not go on
+    /// to the element being built: the work is a question about the style, not a build of it.
+    pub(super) fn mute<R>(build: impl FnOnce() -> R) -> (R, u64) {
+        let outer = LOWEST.replace(u64::MAX);
+        let built = build();
+        let seen = LOWEST.replace(outer);
+        (built, seen)
     }
 
     /// Runs `build` and says the least place it noted (`u64::MAX` for none), which goes on to the
@@ -370,6 +385,12 @@ impl ColorContext {
 
     pub(crate) fn resolve(&self, value: &str) -> Option<gpui::Rgba> {
         resolve_color(value, self)
+    }
+
+    /// Whether `value` is a colour, which is no read of `current`: a declaration that another one
+    /// overrides is validated here, and only the colour that wins is resolved (and read).
+    pub(crate) fn is_valid(&self, value: &str) -> bool {
+        reads::mute(|| resolve_color(value, self)).0.is_some()
     }
 
     /// Whether every colour resolves the same in both. `resolve_unclamped` reads

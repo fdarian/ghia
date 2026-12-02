@@ -4138,7 +4138,7 @@ impl Retain {
 
     /// The table being built gave the parts `ids` other border widths than the ones they were laid out with. A part the
     /// frame replays keeps those of the build that made it, so these are changed like any element the frame found different:
-    /// they and the roots above them (up to the table) are built.
+    /// they and the roots above them (up to the document root, as for any change) are built.
     pub(crate) fn borders_moved(&mut self, tree: &crate::retained_tree::RetainedTree, ids: &[u64]) {
         if !self.open {
             return;
