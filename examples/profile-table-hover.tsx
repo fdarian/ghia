@@ -225,12 +225,18 @@ function sanity(variant: string) {
   session.root.unmount()
 }
 
-/** `LOOP=n`: n wheel steps on one page and nothing else, to `sample` the process (`sample <pid> 5` from another shell). */
+/** `LOOP=n`: n steps on one page and nothing else, to `sample` the process (`sample <pid> 5` from another shell); `LOOP_STEP=wheel|cross`. */
 const LOOP = Number(process.env.LOOP ?? '0')
 if (LOOP > 0) {
   const session = open(VARIANTS[0]!, ROWS)
   console.log(`looping pid ${process.pid}`)
-  for (let index = 0; index < LOOP; index++) session.tick(index % 2 === 0 ? 2 : -2)
+  const cross = process.env.LOOP_STEP === 'cross'
+  for (let index = 0; index < LOOP; index++) {
+    if (cross) {
+      session.move(1 + (index % 8))
+      session.tick()
+    } else session.tick(index % 2 === 0 ? 2 : -2)
+  }
   process.exit(0)
 }
 
