@@ -10695,6 +10695,8 @@ Each imported file is one `<style>` in the `<head>` of every window's document, 
 
 In `ghia dev`, a plugin that transforms CSS must come before `ghia()` in `plugins` (or be `enforce: "pre"`) for its output to reach the sheet; a build reads the final CSS asset, so its order does not matter.
 
+**vitest** has no `ghia` environment, so a bare CSS import applies nothing in a component test. A test that needs a sheet applies it itself: `updateStyle(id, css)` from `@ghia/native/imported-styles` (the call a build makes), with the text from `import css from './app.css?inline'`, and `clearImportedStyles()` when the test ends.
+
 StyleX works unchanged in a build when the app imports a CSS file: StyleX appends its rules to that file's CSS asset, as it does on the web, and the build turns the asset into code. Under `ghia dev`, StyleX's runtime fetches its CSS over HTTP from a dev origin that `ghia dev` does not have yet, so a dev app needs a bridge that hands the collected CSS over as a module (`stylexCss()` in `examples/vite.config.mts`, rendered in a `<style>` by `examples/solid/mailbox-stack/stack.tsx`).
 
 ### `CSSStyleSheet`
