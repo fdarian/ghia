@@ -71,6 +71,13 @@ cannot do without); the engine otherwise stays as upstream ships it, and upstrea
 needs the owner's explicit permission and an entry here: the decision, the considerations and the reasoning. A sync keeps
 each entry or applies it again.
 
+### A row or row group the table lays out holds a layout result (zed `third_party/taffy`: `LayoutTableContainer::set_plain_layout_done`, `Table::set_plain_layout`; zed `claude/table-row-roots`)
+
+- **Decision.** A layout-engine change for what Ghia needs (a table row must be a retained root and a hover patch root, slice T1 of "table rows are retained"), inside the vendored taffy. Always on. Owner OK'd 2026-12-02. Not upstream taffy behaviour.
+- **What it changes.** The table pass writes the box of a row group, row, column group and column with `set_unrounded_layout` and runs no algorithm for it, so the node's cache stayed empty (`TaffyTree::dirty` is `cache.is_empty()`). The table calls the optional trait method `set_plain_layout_done` with the size, and `TaffyView` stores a final-layout entry in the node's cache (an input that nobody reads again). A change below the node then clears it (`mark_dirty_chain` already walks up through table parts) and moves its `layout_generation` as for any node.
+- **Considerations.** gpui refuses to record a root whose layout node is dirty (`NonReusable::UnsettledLayout`, `window.layout_is_dirty(root)`), so every row of a table was built every frame and could not be a patch root. No algorithm asks a row for a layout (`perform_child_layout` is called on cells and captions only), so the stored entry is never a cache hit; the retained replay key and `layout_generation` still decide whether a recording holds.
+- **Reasoning.** The alternative, answering "not dirty" for table-role nodes in gpui's `is_dirty`, would leave the node's cache empty and its generation unmoved by a change below it.
+
 ### A scroll anchor picks a root a translate put in from the box the page had it at (zed `taffy.rs`: `TaffyLayoutEngine::unplaced`, `note_entered_origin`, `mark_computed_unplaced`, `anchor_facts`, `layout_bounds`; zed `claude/div-membership`)
 
 - **Decision.** A layout-engine change for what Ghia needs (a scroll that builds the children a commit put into a scroller's content must make the scroller anchor as it does after a frame built whole), in the patch mode that is opt-in per window (`Window::set_scroll_patch`); a window that does not turn it on is as before. Owner OK'd 2026-11-28 (the TanStack row-change work). Not upstream behaviour: upstream has no scroll patch.

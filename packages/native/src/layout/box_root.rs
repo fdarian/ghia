@@ -42,7 +42,9 @@ pub(crate) fn wrap_unrecorded(
 /// What is in it (an excluded element, something lifted, too many elements) and where it is built (a row of a virtual
 /// list, inside another root) are judged by `Retain`, which has the build.
 pub(crate) fn is_candidate(tree: &RetainedTree, element: &RetainedElement) -> bool {
-    if element.element_type != "div" {
+    // A table part is a node of the table's layout and not a box of its own: its box is decided by the table pass from
+    // its siblings, so a layout edit inside a row can move the rows after it, which a patch laid out at the row would not see.
+    if element.element_type != "div" || crate::layout::table::part(element).is_some() {
         return false;
     }
     let Some(style) = element.style.as_deref() else {
@@ -165,6 +167,14 @@ mod tests {
         assert!(candidate(r#"{"display": "block"}"#, r#"{"height": 56}"#));
         assert!(candidate(COLUMN, r#"{"minHeight": 40, "maxHeight": 40}"#), "min and max height agree");
         assert!(candidate(COLUMN, r#"{"alignSelf": "stretch", "height": 12}"#));
+    }
+
+    #[test]
+    fn a_table_part_is_not_a_box_root_whatever_its_size() {
+        for display in ["table-row", "table-row-group", "table-header-group", "table-footer-group", "table-cell"] {
+            let own = format!(r#"{{"display": "{display}", "height": 56, "width": 200}}"#);
+            assert!(!candidate(r#"{}"#, &own), "{display}: the table pass decides its box");
+        }
     }
 
     #[test]

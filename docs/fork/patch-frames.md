@@ -875,6 +875,13 @@ keeps what builds it again.
   next to the units of running animations and apart from them: nothing runs on it, so it is not a source for a time-driven change. An
   element the build excludes from every record (a scroller, below) is a reason to refuse it. A patch root is what gpui keeps a `PatchUnit` and the
   surroundings of for every frame, so the more roots there are, the more a frame built whole costs (measured below).
+- **A table row is a patch root** when its table has separate borders (`tr:hover { background-color }`, a `transition-colors` run on the row): a row
+  and a row group are boxes of the table's layout that gpui records like any other, and a hover is paint only, so the patch asks the table for no
+  layout ([retention.md](retention.md#table-rows)). A row is never a box root, so a commit that changes the layout of a cell (the text wraps to another
+  line) is not patched at the row: the rows after it move, and the frame is built whole (`table-row-retain.test.tsx`: pictures and boxes equal to retention off).
+  As for any row, the first hover after the row was built is a frame built whole (`Registrations`: the recording the frames that built the page made holds
+  its cells as roots of their own) and the hovers after it are patched. A table with collapsed borders is not: it is the unit of a motion on its parts
+  (`CollapsedTable`).
 - **What is built inside a patch root is built whole and recorded by no root of its own** (`Retain::patch_root_unit`, as in a unit:
   nothing inside is skipped, and no node inside is recorded), so that a patch, which builds the root as one piece, lays out,
   registers and paints what the recording of the root holds (a nested root is a `retained` element that registers dispatch nodes of

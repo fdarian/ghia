@@ -11417,14 +11417,11 @@ fn build_element_in(
             && ctx.containing_heights.is_empty()
             && ctx.atomic_extracted.is_none()
             && !crate::text::atomic::is_collecting();
+        // A row and a row group are nodes with a layout result of their own (the table pass writes it) and a gpui div that
+        // paints their background, so they are roots like any box. A column and a column group get layout and paint nothing.
         let boxed = !matches!(
             crate::layout::table::part(known),
-            Some(
-                crate::layout::table::Part::RowGroup(_)
-                    | crate::layout::table::Part::Row
-                    | crate::layout::table::Part::Column
-                    | crate::layout::table::Part::ColumnGroup
-            )
+            Some(crate::layout::table::Part::Column | crate::layout::table::Part::ColumnGroup)
         );
         let patch_root =
             ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set, &ctx.control_styles);
@@ -11467,8 +11464,9 @@ fn build_element_in(
         if unit.is_none() {
             let scrolls = known.style.as_deref().is_some_and(|style| crate::scroll::Axes::of(style).scrolls_for_user());
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
-            // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it.
-            if scrolls {
+            // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it. A table part is
+            // never one: the table algorithm decides its box, so an anchor's patch would lay it out on its own.
+            if scrolls && crate::layout::table::part(known).is_none() {
                 anchor_env = ctx.retain.begin_anchor(plain && boxed && prekeyed.is_none()).map(|enter| FrameEnv {
                     start: BuildStart::of(ctx),
                     enter,
