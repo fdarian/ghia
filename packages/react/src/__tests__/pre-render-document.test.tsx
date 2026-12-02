@@ -656,7 +656,11 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     style.textContent = "body { opacity: 0.5 }"
     document.head.appendChild(style)
     const failing = new TestRenderer({ width: 400, height: 300 })
-    failing.setWindowKeyEvents = () => {
+    const setWindowKeyEvents = failing.setWindowKeyEvents.bind(failing)
+    let refused = false
+    failing.setWindowKeyEvents = (...args) => {
+      if (refused) return setWindowKeyEvents(...args)
+      refused = true
       throw new Error("refused")
     }
     expect(() => createRoot(failing)).toThrow("refused")
@@ -692,6 +696,59 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
       expect(host.isConnected).toBe(true)
       expect(host.getBoundingClientRect().width).toBe(30)
       root.unmount()
+    } finally {
+      renderer.dispose()
+    }
+  })
+
+  it("keeps the original error when releasing a root that failed to start throws too", () => {
+    const renderer = new TestRenderer({ width: 400, height: 300 })
+    try {
+      let failed = false
+      const setWindowKeyEvents = renderer.setWindowKeyEvents.bind(renderer)
+      renderer.setWindowKeyEvents = (...args) => {
+        if (failed) return setWindowKeyEvents(...args)
+        failed = true
+        throw new Error("refused")
+      }
+      const applyBatch = renderer.applyBatch
+      vi.spyOn(renderer, "applyBatch").mockImplementation((...args) => {
+        if (failed) throw new Error("flush refused")
+        return applyBatch(...args)
+      })
+      document.head.appendChild(document.createElement("style"))
+      const error = (() => {
+        try {
+          createRoot(renderer)
+        } catch (thrown) {
+          return thrown
+        }
+        throw new Error("the root started")
+      })()
+
+      expect(error).toBeInstanceOf(AggregateError)
+      expect((error as AggregateError).errors.map((cause: Error) => cause.message)).toEqual(["refused", "flush refused"])
+    } finally {
+      renderer.dispose()
+    }
+  })
+
+  it("stops the window listeners of a root that failed to start after it turned them on", () => {
+    const renderer = new TestRenderer({ width: 400, height: 300 })
+    try {
+      const keyEvents: boolean[] = []
+      const setWindowKeyEvents = renderer.setWindowKeyEvents.bind(renderer)
+      renderer.setWindowKeyEvents = (...args) => {
+        keyEvents.push(args[0])
+        return setWindowKeyEvents(...args)
+      }
+      let appearanceCalls = 0
+      renderer.setWindowAppearanceChange = () => {
+        if (appearanceCalls++ === 0) throw new Error("refused")
+      }
+      expect(() => createRoot(renderer)).toThrow("refused")
+
+      expect(keyEvents).toEqual([true, false])
     } finally {
       renderer.dispose()
     }

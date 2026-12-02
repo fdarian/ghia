@@ -196,8 +196,13 @@ export function createRoot(
   // Detaching gives up the document's pre-render elements this root took: the next root gets the same ones, with what the entry
   // wrote, if this one had bound none, else new ones, since the document's are torn down with this root as an unmount does.
   const abandon = (error: unknown): never => {
-    runSteps([() => container.destroyDocumentElements(), () => mutations.flushMutations(), detach], "Releasing a root that failed to start failed")
-    throw error
+    return runThenAlways(
+      () => {
+        throw error
+      },
+      () => runSteps([() => container.destroyDocumentElements(), () => mutations.flushMutations(), detach], "Releasing a root that failed to start failed"),
+      "Releasing a root that failed to start failed"
+    )
   }
 
   const detach = () => {

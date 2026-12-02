@@ -481,7 +481,11 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
   it("gives the elements up when the root that bound them fails to start, and the next root has new ones", () => {
     const html = document.documentElement
     const failing = new TestRenderer({ width: 400, height: 300 })
-    failing.setWindowKeyEvents = () => {
+    const setWindowKeyEvents = failing.setWindowKeyEvents.bind(failing)
+    let refused = false
+    failing.setWindowKeyEvents = (...args) => {
+      if (refused) return setWindowKeyEvents(...args)
+      refused = true
       throw new Error("refused")
     }
     expect(() => createRoot(failing)).toThrow("refused")
@@ -491,6 +495,38 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     expect(fresh.parentNode).toBe(document)
     mount()
     expect(document.documentElement).toBe(fresh)
+  })
+
+  it("keeps the original error when releasing a root that failed to start throws too", () => {
+    const renderer = new TestRenderer({ width: 400, height: 300 })
+    try {
+      let failed = false
+      const setWindowKeyEvents = renderer.setWindowKeyEvents.bind(renderer)
+      renderer.setWindowKeyEvents = (...args) => {
+        if (failed) return setWindowKeyEvents(...args)
+        failed = true
+        throw new Error("refused")
+      }
+      const applyBatch = renderer.applyBatch
+      vi.spyOn(renderer, "applyBatch").mockImplementation((...args) => {
+        if (failed) throw new Error("flush refused")
+        return applyBatch(...args)
+      })
+      document.head.appendChild(document.createElement("style"))
+      const error = (() => {
+        try {
+          createRoot(renderer)
+        } catch (thrown) {
+          return thrown
+        }
+        throw new Error("the root started")
+      })()
+
+      expect(error).toBeInstanceOf(AggregateError)
+      expect((error as AggregateError).errors.map((cause: Error) => cause.message)).toEqual(["refused", "flush refused"])
+    } finally {
+      renderer.dispose()
+    }
   })
 
   it("tears the document down when the root fails after it bound the elements, so the next root draws what is appended", () => {

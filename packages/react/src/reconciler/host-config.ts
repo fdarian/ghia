@@ -26,6 +26,7 @@ import {
   readTextControlSelection,
   recordAttributeChanges,
   requestFormSubmit,
+  runThenAlways,
   selectTextControl,
   setTextControlSelectionRange,
   splitMotionStyle,
@@ -406,8 +407,13 @@ export function installDocumentElements(base: Omit<Container, "html" | "head" | 
     container.renderer.setRoot(html.nativeId)
   } catch (error) {
     // The elements are bound to this container now: a root that does not start must not leave nodes code holds bound to it.
-    destroyDocumentElements(container)
-    throw error
+    return runThenAlways(
+      () => {
+        throw error
+      },
+      () => destroyDocumentElements(container),
+      "Releasing the document elements of a root that failed to start failed"
+    )
   }
   return container
 }

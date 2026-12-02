@@ -12,6 +12,7 @@ import {
   registerWindowFactory,
   runAll,
   runSteps,
+  runThenAlways,
   syncWindowEventListeners,
   syncWindowSelectionChange,
 } from "@ghia/native/host"
@@ -228,8 +229,15 @@ function createWindowRoot(
   try {
     gpuixContainer = installDocumentElements(documentless)
   } catch (error) {
-    detachRoot(renderer, documentless as Container)
-    throw error
+    return runThenAlways(
+      () => {
+        throw error
+      },
+      () => {
+        detachRoot(renderer, documentless as Container)
+      },
+      "Releasing a root that failed to start failed"
+    )
   }
   // Sent on every root, so a remount without the option restores the default.
   batchedRenderer.setKeyboardFocusDim(rootEventHandlers.keyboardFocusDim !== false)
@@ -239,6 +247,16 @@ function createWindowRoot(
   let stopWindowEventListeners: (() => void) | undefined
   let stopSelectionChange: (() => void) | undefined
   let stopElementSource: (() => void) | undefined
+  const detachWindow = (): void => {
+    if (!detachRoot(renderer, gpuixContainer)) return
+    runSteps([
+      () => renderer.setWindowKeyEvents?.(false, false, windowKeyEventId),
+      () => stopWindowEventListeners?.(),
+      () => stopElementSource?.(),
+      () => stopSelectionChange?.(),
+      () => renderer.setWindowAppearanceChange?.(false, windowAppearanceEventId),
+    ], "Releasing the window listeners failed")
+  }
   try {
     renderer.setWindowKeyEvents?.(
       // Always on: the Tab and Escape defaults run on the key event, and
@@ -265,8 +283,13 @@ function createWindowRoot(
     )
   } catch (error) {
     // The elements are bound to this root: the next root of the window starts from new ones, as after an unmount.
-    runSteps([() => destroyDocumentElements(gpuixContainer), () => detachRoot(renderer, gpuixContainer)], "Releasing a root that failed to start failed")
-    throw error
+    return runThenAlways(
+      () => {
+        throw error
+      },
+      () => runSteps([() => destroyDocumentElements(gpuixContainer), detachWindow], "Releasing a root that failed to start failed"),
+      "Releasing a root that failed to start failed"
+    )
   }
 
   const unregister = registerRoot(() => cleanup())
@@ -296,16 +319,7 @@ function createWindowRoot(
       },
       () => releaseDetachedNodes(gpuixContainer, true),
       () => destroyDocumentElements(gpuixContainer),
-      () => {
-        if (!detachRoot(renderer, gpuixContainer)) return
-        runSteps([
-          () => renderer.setWindowKeyEvents?.(false, false, windowKeyEventId),
-          () => stopWindowEventListeners?.(),
-          () => stopElementSource?.(),
-          () => stopSelectionChange?.(),
-          () => renderer.setWindowAppearanceChange?.(false, windowAppearanceEventId),
-        ], "Releasing the window listeners failed")
-      },
+      detachWindow,
     ], "Unmounting failed")
   }
 
