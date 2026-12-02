@@ -8865,6 +8865,12 @@ pub(crate) struct Inherited {
     pub underline_offset: crate::css::text_underline_offset::TextUnderlineOffset,
     /// Computed `visibility` is hidden, which an unset one of a transition or motion starts from.
     pub visibility_hidden: bool,
+    /// An element above, or the one built, sets `visibility` (hidden or not) in the style it is built with or in any block that
+    /// can be laid over it, or can have it set by an animation (`layout::stacking::may_set_visibility`; Motion is added by the
+    /// build): a hidden element is a lift barrier for everything it holds, `visible` ones too, so what is below one is not lifted
+    /// into a context above it. Where this is set no element is made a context for what it lifts (`Retain::forms_pseudo_context`):
+    /// paint would differ from the build before it.
+    pub visibility_set: bool,
     /// The multiplier of the computed `line-height` when it is unitless, which an unset one of a
     /// transition or motion starts from.
     pub line_height: Option<f64>,
@@ -8991,6 +8997,7 @@ impl Inherited {
             font_weight: crate::motion::INITIAL_FONT_WEIGHT,
             underline_offset: Default::default(),
             visibility_hidden: false,
+            visibility_set: false,
             line_height: None,
             underline_reach: 0.0,
             above_root: true,
@@ -9085,6 +9092,7 @@ impl Inherited {
             Some("visible") => self.visibility_hidden = false,
             _ => {}
         }
+        self.visibility_set |= crate::layout::stacking::may_set_visibility(style);
         match &style.line_height {
             Some(crate::css::line_height::LineHeight::Multiplier(multiplier)) => self.line_height = Some(*multiplier),
             Some(_) => self.line_height = None,
@@ -10115,6 +10123,15 @@ impl GpuixView {
         })
     }
 
+    /// The elements that an animation or a transition gives a `z-index` or a `visibility` while it runs or fills, a script's
+    /// `Element.animate()` included: what no style says (`Sources::stacking_runs`).
+    fn stacking_runs(&self) -> Vec<(u64, u8)> {
+        let mut runs = Vec::new();
+        self.css_animations.stacking_runs(&mut runs);
+        self.css_transitions.stacking_runs(&mut runs);
+        runs
+    }
+
     /// Everything a sync of the motions reads but the clock: what a motion that is not moving does
     /// with a sync is the same while it is the same. None while a measurement waits for a frame to
     /// take it, which a motion reads.
@@ -10491,6 +10508,7 @@ impl GpuixView {
             measured: self.measurements.peek_changed(),
             links: crate::accessibility::links::peek_changed(tree.id()),
             commanded,
+            stacking_runs: self.stacking_runs(),
             relevance: tree.relevance.pending(),
             customs: self.custom_registry.retain_states(),
             motion: running_motion(&tree, &self.motion_states, moving, (&self.css_animations, &self.css_transitions), &self.keyframes, now),
@@ -11114,6 +11132,7 @@ impl gpui::Render for GpuixView {
             measured: self.measurements.take_changed(),
             links: crate::accessibility::links::take_changed(tree.id()),
             commanded,
+            stacking_runs: self.stacking_runs(),
             relevance: tree.relevance.pending(),
             customs: self.custom_registry.retain_states(),
             motion: running_motion(&tree, &self.motion_states, None, (&self.css_animations, &self.css_transitions), &self.keyframes, now),
@@ -11411,7 +11430,8 @@ fn build_element_in(
                     | crate::layout::table::Part::ColumnGroup
             )
         );
-        let patch_root = ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths);
+        let patch_root =
+            ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set);
         let box_root = ctx.retain.makes_box_roots() && crate::layout::box_root::is_candidate(ctx.tree, known);
         let skip = ctx.retain.enter(crate::retain::Entry {
             id,
@@ -12565,6 +12585,7 @@ fn build_element_unpumped(
         .inherited
         .clone()
         .descend_with_custom(descend_style.as_deref(), element.has_inert_prop(), own_custom);
+    descended.visibility_set |= crate::events::hover_paint::runs_motion(element);
     let atomic_overlaid = contents_overlay
         .filter(|_| atomic_root)
         .map(|overlay| style.unwrap_or(&EMPTY_STYLE).with_inherited_overlay(&overlay).into_owned());
@@ -12614,10 +12635,20 @@ fn build_element_unpumped(
         style.is_some_and(|style| style.animating_opacity)
             || transform_runs(element, ctx.css_animations, ctx.css_transitions, ctx.motion_states, ctx.motion_values, ctx.now),
     );
+    let pseudo_context = ctx.retain.forms_pseudo_context(
+        tree,
+        id,
+        &resolved,
+        stacking_item,
+        style,
+        stacking_root || lift_absorbed,
+        &ctx.inherited,
+    );
     ctx.retain.stacking(|| {
         (
             if lift_absorbed { None } else { crate::layout::stacking::lift_z(&resolved, stacking_item) },
             stacking_root
+                || pseudo_context
                 || focus_folded
                     .as_deref()
                     .is_some_and(|style| crate::layout::stacking::creates_context(&resolved, style.flex_or_grid_item)),
@@ -12710,7 +12741,7 @@ fn build_element_unpumped(
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 );
-                build_host_container(element, style, stacking_root, lift_absorbed, places_absolute, ctx, window, cx)
+                build_host_container(element, style, stacking_root || pseudo_context, lift_absorbed, places_absolute, ctx, window, cx)
             }
         }
         "virtual-list" => {
@@ -13195,7 +13226,7 @@ fn container_key(element: &crate::retained_tree::RetainedElement, ctx: &BuildCtx
 pub(crate) fn build_host_container(
     element: &crate::retained_tree::RetainedElement,
     style: Option<&StyleDesc>,
-    stacking_root: bool,
+    forced_context: bool,
     lift_absorbed: bool,
     places_absolute: bool,
     ctx: &mut BuildCtx,
@@ -13469,7 +13500,7 @@ pub(crate) fn build_host_container(
     });
     if crate::layout::stacking::forms_context(
         focus_folded.as_deref(),
-        stacking_root,
+        forced_context,
         &ctx.inherited.colors,
         &ctx.inherited.lengths,
     ) {
@@ -16485,12 +16516,18 @@ mod batch_tests {
             dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#223344","transition":"background-color 1s"}"##)),
             Dirty::PaintPatchable
         );
-        // So does an opacity that crosses 1, a transition that can run on more than a colour, and a group.
+        // So is a colour under a list that names more than colours: it starts a transition of the colour only.
+        dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#112233","transition":"all 1s"}"##));
+        assert_eq!(
+            dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#223344","transition":"all 1s"}"##)),
+            Dirty::PaintPatchable
+        );
+        // An opacity that crosses 1, an opacity that a list names, and a group are not.
         for (before, after) in [
             (r##"{"height":10,"backgroundColor":"#112233"}"##, r##"{"height":10,"backgroundColor":"#112233","opacity":0.5}"##),
             (
-                r##"{"height":10,"backgroundColor":"#112233","transition":"all 1s"}"##,
-                r##"{"height":10,"backgroundColor":"#223344","transition":"all 1s"}"##,
+                r##"{"height":10,"opacity":0.5,"transition":"all 1s"}"##,
+                r##"{"height":10,"opacity":0.8,"transition":"all 1s"}"##,
             ),
             (
                 r##"{"height":10,"backgroundColor":"#112233","group":true}"##,

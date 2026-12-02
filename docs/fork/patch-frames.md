@@ -723,14 +723,46 @@ Everything else is compared whole, so a property this module does not list is no
 `zIndex`, a gradient, a custom property, a `transition*` property the hover sets. `whileHover` is never paint-only, and neither is a
 style with `@container` rules.
 
-**A transition of colours is paint, any other is not** (`motion::transitions_only_colours`, one predicate for every site). A hover
-that paints starts a transition only on a property it changes, and when the element's `transition` names colours and nothing else
-(`background-color`, `color`, the border, outline and text-decoration colours, the paints `fill`, `stroke`, `stop-color` and `flood-color`, or none) the transition is one a patch runs: the
-patch builds the root, which starts it, and the ticks of the run build the root again. A list that can run on anything else is
-`Whole`: `all`, `opacity` (a run of an opacity or a transform starts as a frame that re-layers), a size, an SVG attribute that is
-not a paint (`stroke-width`, `r`, `d`), a `var()` in `transition` or `transition-property`. That is read of the element, of the refinement and, when `color` changes, of every element below
-(`Paints::UnlessTransitionBelow`), and an element whose list is colours only does not count as one a state restyles beyond a hover
-(`restyles_beyond_hover`, so it is no reason for a root to lift).
+**What a hover starts is what counts** (`motion::transitions_start_only_colours`, `hover_paint::transitions_stay_colours`, one predicate for
+every site: `paints_only`, `vars_paint_only`, the commit's `restyle_paints_of`, and so the candidacy of `paint_hover_of`). A transition starts
+only for a property whose computed value changed and which the element's list names (CSS Transitions, 3), so the question is not what the
+list names but whether anything it names that the hover changes is more than a colour. The properties a hover that paints can change
+and that are not colours are two, `opacity` (within one side of 1) and `box-shadow` (the colour of a shadow, or a shadow that a `var()`
+gives, whose declaration differs: `changed_non_colours`); a changed colour is never a reason. So the list may be anything: Tailwind's bare
+`transition` (colours and `opacity`, `box-shadow`, `transform`, `filter`...) and `all` under a hover of a background or a text colour start a
+transition of that colour and nothing else (as in a browser, which fires `transitionrun` for `background-color` only), which a patch runs.
+A hover is `Whole` when it changes an opacity or a shadow that a list of the element names (`all` included), since a run of an opacity or
+a transform starts as a frame that re-layers and a run of a shadow paints an operation more; and a hover that changes a colour under a list
+that names none of what it changes starts nothing, and is patched with no ticks after it. A list that is not known yet (a `var()` in
+`transition` or `transition-property`, or a `var()` in another `transition*` property with no list written, which leaves `all`) and one that
+does not parse names everything, and the element's state styles' lists count too. What the hover changes is read of the element and its
+refinement alone: an element below that inherits a changed `color` starts no transition of its own for it (a parent's new colour is not a
+change of an unset `color`, `css_transition.rs` `a_parents_new_colour_is_not_a_change_of_an_unset_color`, and a browser would start a run of
+`color` there, which is a colour), so no element below is asked.
+
+**A list lifts nothing; a run does.** A transition list that names an opacity, a transform or a filter (Tailwind's bare `transition`, `all`) does not make an
+element one that may lift: `restyles_beyond_hover` does not ask of the list (nor of a `var()` in the duration, the timing function, the delay or the behavior, which
+Tailwind's `transition` holds and which say how a run goes and not on what: `TIMING_KEYS`; one in `transition` or `transition-property` is a list not known and is still a
+reason), so a row whose hover paints is a patch root with such a child in it, as nearly
+every row of a Tailwind UI has (the `hover-row-transition-child` scenario of the perf gate). What lifts is a *run* of an opacity, a transform or a filter that
+is current, which a commit starts (a `hover` that is declared and changes an opacity or a transform is no paint hover and refuses the root as ever). The
+scan keeps whether a list in the subtree could run one (`PatchRootScan::can_run_a_lift`, `hover_paint::can_run_a_lift`, once per revision), and
+`Retain::can_be_patch_root` then asks of what runs now: `Retain::lift_runs`, the elements that run (`dynamic`) whose record says the last build lifted them
+(`lift_z` or `lift_run`) with no lift in their declared style (`hover_paint::may_lift`), taken when a draw's first pass begins like `quiet`, so the passes of
+a draw and the one that is compared judge a root alike. A root that holds one is no patch root (`Retain::runs_a_lift_in`), for what is built in a patch root has no
+unit of its own (`begin_unit`): the child would be built whole by every tick of its run, where outside one it is a unit and the ticks are patches of it (#81).
+The frame in which a run starts is built whole whatever (it is no paint), and the root is judged again by the frame after it, which is how the run leaves
+the patch root: the commit's frame builds the root as a patch root (the run was not known when it was entered) that is recorded as none (`Below::busy`), the
+next tick is built whole too, and the child is a unit from the tick after (`hover-transition-child-patch.test.tsx`: start and first tick whole, then a patch
+for each tick, 11 of the 12; the row's hover in the run is whole). When the run ends, the frame that ends it is built whole (the lift flips), and the next hover of the row
+is a patch again once the frame that records the root has been built. What a commit leaves declared (an opacity below 1, a transform) lifts for good, and the root is
+refused as it was. `motion::transitions_only_colours` is the question of the list alone, which only the scan's flag asks.
+
+What it costs a row that carries the list itself: a row with `transition-all` or Tailwind's `transition` lifted nothing that mattered, but it was refused for the
+elements above it, so each row was the root a hover patched. It is no longer refused, and the outermost root is the one above the rows when that holds at most 64
+elements, as for a row with no list at all: a hover patches the 12 rows and the section (25 elements) where it patched a row and its swatch (`hover-transition-default` and
+`hover-transition-all`: 144 elements built for the 20 crossings and 72 patched units, which were the crossings and the ticks of the runs on the rows, to 500 elements built
+and 20 units, one for a patch of the section that draws the ticks of every run in it, the numbers of `hover-idiom-baseline`).
 
 **Tailwind's `transition-colors`** (v4: `color, background-color, border-color, outline-color, text-decoration-color, fill, stroke,
 --tw-gradient-from, --tw-gradient-via, --tw-gradient-to`, with `transition-duration: var(--tw-duration, var(--default-transition-duration))`
@@ -749,21 +781,22 @@ and a `var()` timing function; v3 the colours, `fill` and `stroke` with literal 
   a browser with the `@property` registration fades the stops, Ghia swaps them).
 - **A `var()` in the duration, the timing function, the delay or the behavior says how a transition runs, not on what.** Only a
   `var()` in `transition` or `transition-property` leaves the list unknown (`var_substitution::holds_key`). With no list written
-  (`transition-duration: var(--d)` alone) the properties are `all`, so that is not colours.
+  (`transition-duration: var(--d)` alone) the properties are `all`. An unknown list names every property, which only matters to a hover that
+  changes an opacity or a shadow.
 - **A colour that a `var()` gives is paint, when it resolves to a pair that paints** (`events/hover_vars.rs`, `hover_paint::vars_paint_only`;
   v4's own `background-color: var(--color-blue-500)` inside `:hover` and `@media (hover: hover)`). The style holds the text until the element
   is built, so two things are read. Statically (`paints_only`, memoized by style, no tree): the held declarations of the two states differ
   only in the keys of `PAINT_KEYS` (colours and what draws one), and a hover that sets a custom property is not paint-only
   (`custom_properties` is compared whole), so every other `var()` reads the same value in both. Such an element is not one that
   `restyles_beyond_hover`, which only a `var()` outside those keys is (`holds_var_declarations_beyond`), so its root is recorded; a
-  `var()` that differs in a colour counts as a changed colour (`UnlessTransitionBelow`: the text below may inherit it). At the hover
+  `var()` that differs in `boxShadow` is a changed shadow, and in any other key a changed colour. At the hover
   (`hover_paints_only`, which has the tree): the custom properties of the element are worked out from the elements above it (a walk of
   the ancestors, none of the subtree), both states are resolved against them (`var_substitution::resolve`) and the pair passes the
   rules of a literal pair (`differs_by_paint_only`), so a text, border or shadow that resolves to transparent adds or takes away an
   operation and the hover is whole; a background keeps its quad (`keeps_background_quad` sees a held `backgroundColor`), so one that
   turns transparent is written over it. A value that does not resolve (a missing name, a text that is not a value of its property), a
   `background` that resolves to a gradient and any element on the path that declares a custom property under a state or an
-  `@container` block (it may be in that state, which the tree does not say) are whole, as is a state that declares or changes a `var()` in a property that is not a colour; a `var()` that reads the same in both states is patched as it was. A
+  `@container` block (it may be in that state, which the tree does not say) are whole, as is a state that declares or changes a `var()` in a property that is not a colour; a `var()` that reads the same in both states is patched as it was. A state whose only held declarations are of the duration, timing function, delay or behavior of a transition (Tailwind's `transition`) is judged as held, with no resolved copy (`var_substitution::resolves_only`) when both the state without the hover and the one with it are such; a colour `var()` in either (`transition-colors hover:bg-gray-100`, a ghost button) resolves both, since a style as held is not compared with a resolved one; the build still resolves them for every element it builds that holds one (`build_element`, and `motion::resolve_vars` for the declared style), which is where `hover-transition-default` spends its `styleDescClones`. A
   commit that changes such a colour (`restyle_paints_of`) is still whole.
 
 **The ticks of the run.** The build of a patch's unit records nothing (`Retain::suspend`), so what it found running on each element
@@ -809,8 +842,10 @@ A scroll does not ask whether a hover would paint or restyle: the hover under a 
 (`restyle` true: a press that changes `:active`, a hover that is not paint-only), since a frame built whole draws them, and keeps
 them in `PointerState::paint_pending` for the tick. The four places that deliver an input (the deferred move through `submit`,
 a press, a release and a file drag in `events/listeners.rs`) ask the window for a tick, `Window::request_tick`, where they used
-to notify the view. A hover whose boundary events have a listener (on the path of the element, or on `window`) is `Whole`: the
-script may answer it, and the frame it asks for is built whole as before.
+to notify the view. A listener for the boundary events (`mouseenter`, `mouseover`, `pointerenter`, on the path of the element or on
+`window`) does not make the hover `Whole`: the frame never waits for the handler (the view is notified, and the events go to JS
+without blocking), so what the handler writes arrives as any commit does, as a commit patch when it only paints and a frame built whole
+when it lays out (see [Commit patches](#commit-patches)).
 
 The tick is drawn by a patch frame if the patcher takes it and by a frame built whole in the same draw if it does not (the
 window is dirty and the view renders, as for any tick), so a decline for any reason still shows the hover: the frame takes the
@@ -826,7 +861,7 @@ keeps what builds it again.
 - **Which roots.** `Retain::can_be_patch_root` says, per subtree revision, whether an element is a candidate, and the subtree holds
   at most `PATCH_ROOT_MAX_ELEMENTS` (64) elements (a row, a card or a small control, not a page of cards) and has no size an
   intrinsic keyword gives and declares or follows no group. It is a candidate when one of:
-  1. it, or something below it, declares a hover that only paints (`hover_paint::declares_paint_hover`: all it declares of `hover`
+  1. it, or something below it, declares a hover that only paints (`hover_paint::paint_hover_of`: all it declares of `hover`
      and `hasHover` paints only, it has no `@container` rule), and nothing is lifted out of it (the element's own lift is not that: see
      below);
   2. it is a row of a virtual list, whatever its style (a commit restyles rows that declare no hover: the selection). What a
@@ -871,6 +906,14 @@ keeps what builds it again.
     element is a flex or grid item, one whose `z-index` alone forms a context is judged as forming none), and an element **lifts itself** when
     `may_lift` says so, when it forms a context as declared (a `transform-style: preserve-3d`, a Motion transform key or a mask border forms one and
     lifts at `z-index` 0 without `may_lift` naming it) or when something other than a hover that paints only might restyle it (`hover_paint::may_lift_in_any_state`).
+    A `position: relative` or `absolute` root at `z-index: auto` (a Tailwind card with an `absolute` badge, a `relative` row with a `relative` dot) that declares the hover itself is taken as a context too when nothing it holds can have a `z-index` other than 0 (`PatchRootScan::pseudo_context`, `stacking::may_form_context_alone`,
+    `stacking::may_leave_z_zero`, one pass of the same scan: `PatchRootScan::z_escapes` is whether something in the context of the element may sit at another
+    `z-index`, and `z_escapes_as_item` what only an item of a flex or grid container can (the container counts it, so the cached scan of a subtree reads nothing
+    outside it); the argument and what it refuses are in [layout.md](layout.md#stacking-contexts-and-zindex-c3)): the build flags it for gpui and for its record by
+    `Retain::forms_pseudo_context`, and `can_be_patch_root` takes the root unless an element above sets `visibility` (`hides_above`) or the frame began with a run
+    on a `z-index` or a `visibility` that no style of the subtree says, a script's `element.animate()` (`Retain::stacking_runs`, taken from the animation and transition stores
+    when the first pass of a draw begins, as the runs that lift are). A static root
+    that holds a `relative` descendant is not this (the descendant lifts out of it): that is the `hover-positioned-child-static-row` scenario, whole.
     A root is refused too often, never too seldom; the build re-decides with the real flags. `Recording::patch_root` and `Record::patch_root` then ask `Node::hands_lifts_out` (`!forms_context && below.lifts`),
     the clause that a relocation does not share (`Node::blocks_move` is the one a relocation asks: the relevance watch, and a hole among what the root hands out; a
     recording that is moved takes plain boxes along): a patch prepaints the watch itself. A lifted row that forms no context and holds a lifted child, and an element above a lifted row, are not patch roots;
@@ -889,7 +932,11 @@ keeps what builds it again.
   whether anything needs to be repainted): `compute_deltas(preview)`. Each element is mapped to the innermost unit or patch root
   that holds it in the last frame built whole, walking up the tree; an element no root of the frame holds (the frame skipped the
   root above it, so it never visited it, or the root is not a patch root) is `Unpatchable::Hover(id)` and the frame is built whole:
-  that frame visits the roots, and the hover after it is patched. A root the frame has elsewhere than it was recorded that gpui cannot paint
+  that frame visits the roots, and the hover after it is patched. A card that is a pseudo context is such a root below a box that is none (the box that
+  holds the cards lifts them): a frame that replays the box visits no card, so the next hover is built whole once. `hover-positioned-patch.test.tsx` counts
+  it without warming the cards, and the perf gate's `hover-positioned-child` has its one painted frame there: the first crossing, after the idle frames of
+  its preparation replayed the section that holds the twelve rows, so the plan held the six sections that are roots and no row. The rule is every patch
+  root's below a box that is none, not the pseudo context's. A root the frame has elsewhere than it was recorded that gpui cannot paint
   in its region (a mask that differs from the one it recorded under, a culled or direct recording, a scroller in the row that the user scrolls or that has a non-zero offset) is asked of gpui before it is built
   (`Window::patch_blocker`), and counted as `Hover:Relocated`. A row a translate moved is not one, and neither is a row a frame built whole
   replayed from a recording made elsewhere (a list or a scroller scrolled since): both keep a unit, and a patch of either paints in its region
@@ -969,9 +1016,9 @@ they paint over the frame shown, where it used to be a frame built whole and, fo
 
 - **Classification, in the tree** (`RetainedTree::settle_style_change`). A style change that only paints
   (`StyleDesc::differs_only_in_paint`) is also *strict* when a hover of the same change would be a patch:
-  `hover_paint::restyle_paints_strictly` compares the style the element resolves to before and after with `differs_by_paint_only`, with no
-  state and with each state either style declares, and wants `keeps_background_quad` the same before and after, no transition on
-  either (nor below the element when its `color` changed), no group and no `@container` rule. A state style (`hover`, `hasHover`,
+  `hover_paint::restyle_paints_of` compares the style the element resolves to before and after with `differs_by_paint_only`, with no
+  state and with each state either style declares, and wants `keeps_background_quad` the same before and after, no transition that
+  the change starts on more than a colour (what the lists name that the change does not touch is no reason), no group and no `@container` rule. A state style (`hover`, `hasHover`,
   `focusVisible`, ...) that both styles declare and that differs in paint alone is a paint change for `differs_only_in_paint` too (it
   compared the state styles whole, so `rowStyle` to `selectedRowStyle`, which changes `backgroundColor` and `hover.backgroundColor`, was
   `Dirty::Layout`); one that only one style declares is still layout. A strict restyle takes the revision as any, and is noted in
@@ -1791,13 +1838,13 @@ A wheel over a list moves the rows under a pointer that stays, so the row under 
 that: a scroll marks it dirty and it is recomputed when the scroll ends (500 ms after the last tick of a mouse wheel, 100 ms after a
 trackpad lift) or after a build that changed the page, as in Chrome ([scroll.md](scroll.md#the-hover-under-a-still-pointer)). So `Hover`
 holds a translate only for a pointer that moved, and a wheel under a still pointer is a translate whatever the rows have for a hover (a
-paint, a layout, a listener); the rows' hover is not asked of the owner.
+paint, a layout); the rows' hover is not asked of the owner.
 
 - **Who paints the hover.** The frame that translates the rows has the hover of the frame before. When the scroll ends the window follows the
   hover (`events/hover_after_scroll.rs`): it finds the row the pointer is over now and asks for a tick, which the draw after takes as any
   hover that paints: `Retain::preview` names the row that lost the hover and the row that got it, `Window::patch_blocker` accepts them (a
   row a translate moved keeps its unit, and a patch of it is painted in its region and rewrites its recording), and gpui writes the two
-  rows' primitives where the translate left them. A hover a listener hears, or one that restyles by more than paint, is a frame built whole
+  rows' primitives where the translate left them. A hover that restyles by more than paint is a frame built whole
   then. `scroll-patch-hover.test.tsx` ends each scroll with `advanceTime(500)` and the frames it asks for.
 - **`Hover:Relocated` is a row gpui cannot paint in its region.** A frame built whole after a scroll replays the rows from the recordings
   made where they were, with a delta. Such a row is a patch unit where it stands, as a row a translate moved is: the patch of it paints in its
@@ -1883,13 +1930,11 @@ A profile of a navigate key (a restyle of two rows, a swap of the detail and a s
 patch changes, and three pieces of it were the same question asked again of the same answer:
 
 - **A restyle that only paints is judged once for its styles.** `RetainedTree::set_style` asks whether a restyle is one a patch can follow
-  (`hover_paint::restyle_paints_strictly`): it resolves each style under every state either declares and compares the two, and the compare
-  parses the border shorthands of every side again. The answer is a function of the two styles and of one thing below the element (a colour
-  that changes is inherited, and a transition below that can run on more than a colour would start from the old one), so `restyle_paints_of` says what the styles say (`Paints`:
-  no, yes, or yes if no element below declares a transition that is not colours only) and `StyleMemo` (`style_memo.rs`) keeps that by the addresses of the two interned
+  (`hover_paint::restyle_paints_of`): it resolves each style under every state either declares and compares the two, and the compare
+  parses the border shorthands of every side again. The answer is a function of the two styles, which `StyleMemo` (`style_memo.rs`) keeps by the addresses of the two interned
   styles. The address names the content because a shared style is not changed; the memo holds `Weak` references so the address is not given to
   another style while the entry lives and `StyleTable::sweep` still frees the styles, and it has 512 entries. The tree part is asked each time.
-- **The scan of a subtree for a patch root** (`Retain::scan_patch_root`, once per revision of a subtree) asked `declares_paint_hover` of every
+- **The scan of a subtree for a patch root** (`Retain::scan_patch_root`, once per revision of a subtree) asked `paint_hover_of` of every
   element in it, which is the same two resolutions and border parses: `paint_hover_of` is the style part, kept the same way
   (`Retain::hover_scans`).
 - **`TapeStore::same_as_recorded`** (every patch of a row asks it, to know the patch only repainted) rendered every write of both tapes through
@@ -1916,7 +1961,7 @@ that commit alone): a patch of a row asks `same_as_recorded` for each row it rep
 4.343M against 4.345M and 4.336M, mean 5.479M and 5.465M against 5.515M and 5.516M: nothing in the slice is on the path of a translate.
 
 **Pinned** by `hover_paint.rs` (the memo's answers for twelve styles against each other, above a child with and without a transition, twice, equal
-those of `restyle_paints_strictly` and `declares_paint_hover`), `style_memo.rs` (an answer is computed once for a style and for an ordered pair, a
+those of `restyle_paints_of` and `paint_hover_of`), `style_memo.rs` (an answer is computed once for a style and for an ordered pair, a
 memo that is full lets go of the styles nothing holds) and `tape.rs` (nine variants of a root compared by what they hold and by their words, at
 two moves of the text layout, give the same answer for every pair).
 
@@ -2150,12 +2195,13 @@ come at the frames a per-frame tick gives them, and `getAnimations()` reads the 
   `cargo test -p gpui --lib --features test-support scene:: patch`: 92 passed.
 - `events/hover_paint.rs` unit tests: a colour, a shadow colour, an opacity that stays a layer, every border colour spelling and
   a background are paint; a border width or style, a layout property, a font, a transform, a cursor, a gradient, a custom
-  property, a shadow that moves or appears, an opacity that crosses 1, a transition that can run on more than a colour (`all`, `opacity`, a
-  size, a `var()`) and a `transition*` property the hover sets are not, and a transition of colours is; a colour that appears or goes is not
-  (a background, a text, a border, a shadow, an outline); a colour a transition below inherits (colours only or not); what might lift
-  (a list of colours does not, any other transition does); `motion::transitions_only_colours` and `Retain::land_patch` (what a patch found running
+  property, a shadow that moves or appears, an opacity that crosses 1, a change of an opacity or of a shadow that a list names (`all`,
+  `opacity`, `box-shadow`, a `var()` list) and a `transition*` property the hover sets are not, and a hover of colours is under any list (a
+  list of colours, `all`, Tailwind's bare `transition`, one that names none of what changes, an unknown one); a colour that appears or goes is not
+  (a background, a text, a border, a shadow, an outline); a colour a transition below inherits (any list below);
+  what might lift (no transition list does: `can_run_a_lift` says a list could run an opacity or a transform, and `Retain` asks of what runs); `motion::transitions_start_only_colours` (per list and per changed property) and `motion::transitions_only_colours` and `Retain::land_patch` (what a patch found running
   is what ticks build again, and only the transition bit is taken). `events/dispatcher.rs`:
-  what a hover change names (a colour, an entered parent, `whileHover`, a group, `hasHover`), and what `dispatch` hands out as `paint` and as `restyle` (a listener, a layout hover, a press beside a paint one, an inline span).
+  what a hover change names (a colour, an entered parent, `whileHover`, a group, `hasHover`), and what `dispatch` hands out as `paint` and as `restyle` (a layout hover, a press beside a paint one, an inline span).
 - react `hover-transition-patch.test.tsx`: a row with `transition: background-color 200ms` (and one with `color` and `background-color`) and a
   hover background is a patched frame, none built whole and `sceneRebuilds` 0 (the test window draws the first tick of the run in the
   step of the hover, so the hover is 1 or 2), 12 patched ticks for the 192 ms before the end, one for the tick that ends it, none after, and
@@ -2171,10 +2217,17 @@ come at the frames a per-frame tick gives them, and `getAnimations()` reads the 
   mismatches); v4's compiled stylesheet (`@layer theme` on `:root, :host`, `var()` colours, `&:hover` in `@media (hover: hover)`, `var(--tw-duration, ...)`)
   is a patched hover with patched ticks; a gradient whose `--tw-gradient-from` the hover changes, a list with `all`, a hover that sets
   `--x` and a colour that resolves to transparent are frames built whole that show the same.
+- react `hover-transition-child-patch.test.tsx`: a row with a paint hover that holds a child with Tailwind's bare `transition` is a patched hover and leave (also
+  onto the child), none built whole; a commit that starts a run of an opacity, or of a transform, on the child is a frame built whole, the tick after it too, and
+  then each tick of the run is a patch (the child is a unit); the picture at each instant of the run, of a hover of the row in it and of the commit that takes
+  it back is what patching off draws (also under the verifier, with 0 mismatches), and the row's hover after the run is a patch. `retain.rs`:
+  `a_root_is_no_patch_root_while_a_run_that_lifts_is_current_in_it` (a run that lifts refuses the root from the frame after the one that built it until the frame after the one
+  that ends it; a run of a colour does not), and the scan's `can_run_a_lift`.
+- react `hover-positioned-patch.test.tsx`: a `relative` card with an `absolute` badge (and variants: `zIndex: 0`, a colour transition, a nested context holding a `z-index: 5` box) is a patched frame for every hover, leave and overlap of the walk, and its pictures are those of patching off, of the same cards at `z-index: 0`, and of the build before it (`GHIA_SHOT_HASHES`); a badge at `z-index` 1 or -1, one with a hover, focus or `transition: all` that can give it one, and a card with a focus `z-index` are refused and show the same pictures.
 - react `hover-patch.test.tsx`: a paint-only hover, one that changes the padding and one that a `pointerenter` listener hears,
   over a virtual list and a plain column, cross the rows and back: the picture, the boxes, what is under the pointer and the cursor
-  are what patching off draws (also under the verifier, with 0 mismatches), a tick is asked for only by the first, and the listener
-  hears the same events; the paint hover is a patched frame for each crossing in a column and a list, none built whole, with
+  are what patching off draws (also under the verifier, with 0 mismatches), a tick is asked for by the first and the third (the
+  listener hears the same events as with patching off), and not by the padding hover; the paint hover is a patched frame for each crossing in a column and a list, none built whole, with
   `sceneRebuilds` at most 1 and `inPlacePrimitives` above 0; a `:has(:hover)` ancestor too big to be a root is `Hover` and a frame
   built whole, in a root it is patched; a group is a frame built whole, however small.
 - gpui `window/hover_patch_tests.rs`: a row recorded to be put elsewhere is patched where it was recorded and paints what the frame
