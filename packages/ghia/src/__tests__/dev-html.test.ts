@@ -45,7 +45,7 @@ describe("the tags a plugin injects with transformIndexHtml, in ghia dev", () =>
         }
       }
 
-      const order = 'HTML_ORDER ["classic-inline","classic-src","module-src","module-inline","entry"]'
+      const order = 'HTML_ORDER ["classic-inline","classic-src","module-src","module-inline","module-inline","entry"]'
       const styles =
         'HTML_STYLES [{"id":"html:style:0","css":".style-sheet { color: red }"},{"id":"html:link:/injected.css","css":".link-sheet { color: blue }"}]'
       await waitForRuns(1)
@@ -136,6 +136,20 @@ describe("the walk over the injected tags", () => {
   test("runs an inline module as a module of its own", async () => {
     await run('<head><script type="module">export {}</script></head>')
     expect(imported.filter((id) => id.startsWith("virtual:ghia/html-inline/"))).toHaveLength(1)
+  })
+
+  test("names an inline module by its text, and gives the same text twice two modules", async () => {
+    const html = '<head><script type="module">export const a = 1</script><script type="module">export const a = 1</script><script type="module">export const b = 2</script></head>'
+    const start = createHtmlStart()
+    await start.start(options(html))
+    const first = imported.filter((id) => id.startsWith("virtual:ghia/html-inline/"))
+    imported.length = 0
+    await start.start(options(html))
+    expect(imported.filter((id) => id.startsWith("virtual:ghia/html-inline/"))).toEqual(first)
+    expect(first).toHaveLength(3)
+    expect(first[0]).toMatch(/^virtual:ghia\/html-inline\/[0-9a-f]{16}\.js$/)
+    expect(first[1]).toBe(`${first[0]}?n=1`)
+    expect(first[2]).not.toContain("?")
   })
 
   test("ignores a script of another type", async () => {

@@ -28,6 +28,7 @@ export default defineConfig({
         return [
           { tag: "script", attrs: { type: "module", src: `/@id/${VIRTUAL}` }, injectTo: "head" },
           { tag: "script", attrs: { type: "module" }, children: 'globalThis.__order.push("module-inline")', injectTo: "head" },
+          { tag: "script", attrs: { type: "module" }, children: 'globalThis.__order.push("module-inline")', injectTo: "head" },
           { tag: "script", children: 'globalThis.__order = ["classic-inline"]', injectTo: "head-prepend" },
           { tag: "script", attrs: { src: "/classic.js" }, injectTo: "head" },
           { tag: "style", children: ".style-sheet { color: red }", injectTo: "head" },

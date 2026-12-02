@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { posix } from "node:path"
 import type { Plugin } from "vite"
 import { parse, type DefaultTreeAdapterMap } from "parse5"
@@ -40,7 +41,6 @@ type Step =
 export function createHtmlStart(): HtmlStart {
   const warned = new Set<string>()
   const inlineModules = new Map<string, string>()
-  let starts = 0
   const plugin: Plugin = {
     name: "ghia:html-inline-modules",
     apply: "serve",
@@ -53,7 +53,8 @@ export function createHtmlStart(): HtmlStart {
       },
     },
     load(id) {
-      if (id.startsWith(RESOLVED_PREFIX + INLINE_MODULE_PREFIX)) return inlineModules.get(id.slice(RESOLVED_PREFIX.length))
+      if (!id.startsWith(RESOLVED_PREFIX + INLINE_MODULE_PREFIX)) return
+      return inlineModules.get(id.slice(RESOLVED_PREFIX.length).split("?")[0])
     },
   }
   return {
@@ -72,16 +73,17 @@ export function createHtmlStart(): HtmlStart {
       await applySheets(steps)
       // A browser runs a classic script as the parser meets it and defers modules until the document is parsed.
       for (const step of steps) if (step.kind === "classic") await runClassic(step.element)
-      starts += 1
-      let inline = 0
+      const seen = new Map<string, number>()
       for (const step of steps) {
         if (step.kind !== "deferred") continue
         await runDeferred(step.element, options.runner(), (code) => {
-          // A new id per start: the module graph keeps what a module id loaded, and the text of an inline script may differ after a reload.
-          const id = `${INLINE_MODULE_PREFIX}${starts}-${inline}.js`
-          inline += 1
+          // Named by its text, so a reload reuses the entries and the map and the module graph stay as large as the distinct scripts; the
+          // same text twice in one page is two scripts, and the query makes the second a module of its own.
+          const id = `${INLINE_MODULE_PREFIX}${createHash("sha1").update(code).digest("hex").slice(0, 16)}.js`
+          const repeats = seen.get(id) ?? 0
+          seen.set(id, repeats + 1)
           inlineModules.set(id, code)
-          return id
+          return repeats === 0 ? id : `${id}?n=${repeats}`
         })
       }
     },
