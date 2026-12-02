@@ -199,6 +199,7 @@ function createWindowRoot(
     motionReleases: [],
     instances: new Map(),
     elementRoots: new Set(),
+    closed: false,
     windowKeyEventHandlers: rootEventHandlers,
     windowKeyEventId: 0,
     windowSelectionEventId: 0,
@@ -292,6 +293,7 @@ function createWindowRoot(
           reconciler.updateContainer(null, activeContainer, null, () => {})
         })
       },
+      () => releaseDetachedNodes(gpuixContainer),
       () => destroyDocumentElements(gpuixContainer),
       () => {
         if (!detachRoot(renderer, gpuixContainer)) return

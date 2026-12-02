@@ -5,6 +5,7 @@
 
 import {
   blurHostElement,
+  clickWithoutNativeElement,
   createElementMethods,
   defineDomMembers,
   copyPrototypeMembers,
@@ -206,11 +207,12 @@ class ReactHostElement extends HTMLElement implements Instance {
   }
 
   hasPointerCapture(pointerId: number): boolean {
-    return methodsOf(this).hasPointerCapture(pointerId)
+    return stateFor(this).mounted && methodsOf(this).hasPointerCapture(pointerId)
   }
 
   click(): void {
-    methodsOf(this).click()
+    if (stateFor(this).mounted) methodsOf(this).click()
+    else clickWithoutNativeElement(this)
   }
 
   requestPointerLock(): void {
@@ -218,6 +220,7 @@ class ReactHostElement extends HTMLElement implements Instance {
   }
 
   getAnimations(options?: GetAnimationsOptions) {
+    if (!stateFor(this).mounted || !isConnected(this)) return []
     return methodsOf(this).getAnimations.call(this, options)
   }
 
@@ -284,6 +287,15 @@ export function isInTree(node: HostNode): boolean {
     current = state.parent
   }
   return false
+}
+
+/** The document whose pre-render `<html>` the node is in the tree of, or `null` for a node in no pre-render tree. */
+export function preRenderDocumentOf(node: HostNode | HostFragment): Document | null {
+  for (let current: HostParent | HostNode | null = node; current !== null; current = stateFor(current).parent) {
+    const document = stateFor(current).preRenderDocument
+    if (document !== null) return document
+  }
+  return null
 }
 
 /**

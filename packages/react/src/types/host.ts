@@ -264,6 +264,8 @@ export interface Container {
   body: Instance
   /** Unmounts the roots `createRoot(element)` made in this window, which its own root unmounting takes along. Shared by a portal container. */
   elementRoots: Set<() => void>
+  /** The window's root unmounted: nodes that still name this container are in no window. A portal container reads its root's. */
+  closed: boolean
   windowKeyEventHandlers: WindowKeyEventHandlers
   windowKeyEventId: number
   windowSelectionEventId: number

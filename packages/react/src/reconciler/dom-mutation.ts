@@ -8,6 +8,7 @@ import {
   DocumentFragment,
   bumpTreeVersion,
   crossRootError,
+  documentOf,
   forwardsCustomProp,
   hasMutationObservers,
   queueCharacterDataMutation,
@@ -15,10 +16,10 @@ import {
   runAll,
   serializeCustomProp,
 } from "@ghia/native/host"
-import type { DomNodeFactory, StyleDesc, Text } from "@ghia/native/host"
+import type { Document, DomNodeFactory, StyleDesc, Text } from "@ghia/native/host"
 import type { Container, ElementType, Instance, TextInstance } from "../types/host.js"
 import { adopt, assertPlacement, markUnmounted, materialize, sendLiveStyle } from "./host-config.js"
-import { bindSubtree, idIn } from "./container-binding.js"
+import { bindSubtree, idIn, liveContainerOf } from "./container-binding.js"
 import {
   boundContainer,
   containerOf,
@@ -27,6 +28,7 @@ import {
   createHostText,
   isInTree,
   linkChild,
+  preRenderDocumentOf,
   propOf,
   stateFor,
   unlinkChild,
@@ -71,12 +73,29 @@ export function createDomText(container: Container | null, data: string): TextIn
   return createHostText(idIn(container), data, container)
 }
 
-/** A node that has no window yet fits any window: it belongs to the first one it is placed in. */
+/**
+ * A node that has no window yet fits any window: it belongs to the first one it is placed in. A parent in the
+ * pre-render tree of a document is already that window's: it refuses a node, or a node under it, of another.
+ */
 export function assertSameWindow(parent: HostParent, child: HostNode): void {
   const parentContainer = containerOf(parent)
-  const childContainer = containerOf(child)
-  if (parentContainer === null || childContainer === null) return
+  if (parentContainer === null) {
+    const document = preRenderDocumentOf(parent)
+    if (document !== null) assertInDocument(document, child)
+    return
+  }
+  const childContainer = liveContainerOf(child)
+  if (childContainer === null) return
   if (childContainer.nativeRenderer !== parentContainer.nativeRenderer) throw crossRootError()
+}
+
+function assertInDocument(document: Document, node: HostNode): void {
+  const owner = liveContainerOf(node)
+  if (owner !== null) {
+    if (documentOf(owner.nativeRenderer) !== document) throw crossRootError()
+    return
+  }
+  for (const child of stateFor(node).children) assertInDocument(document, child)
 }
 
 /**

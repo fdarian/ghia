@@ -19,6 +19,7 @@ import {
   type ListenerSink,
   EVENT_PROP_NAMES,
   blurHostElement,
+  clickWithoutNativeElement,
   eventTypesWithOverrides,
   focusHostElement,
   attributeText,
@@ -157,6 +158,8 @@ export class HostRoot implements MotionBindingHost {
   /** The `<body>` in `html`, where the app's top-level nodes are. */
   body!: HostElement
   private hasDocumentElements = false
+  /** The root tore its document down: a node that still names it, kept by code, is in no root and mounts in any. `ensureDocumentElements` clears it. */
+  closed = false
 
   constructor(options: {
     mutations: MutationRenderer
@@ -188,6 +191,7 @@ export class HostRoot implements MotionBindingHost {
   ensureDocumentElements(): void {
     if (this.hasDocumentElements && this.html.mounted) return
     this.hasDocumentElements = true
+    this.closed = false
     const elements = this.mountDocumentElements()
     this.html = elements.html
     this.head = elements.head
@@ -197,35 +201,50 @@ export class HostRoot implements MotionBindingHost {
   /** Destroys `<html>` and, with it, `<head>` and `<body>`, once the app's nodes are out of them. Releases both even when one throws. */
   destroyDocumentElements(): void {
     runSteps([
-      () => this.finishRemovals(),
+      () => this.finishRemovals(true),
       () => this.destroyHtml(),
     ], "Tearing down the document failed")
   }
 
   private destroyHtml(): void {
+    this.closed = true
     if (!this.html.mounted) return
+    const id = this.html.nativeId
     // If markUnmounted throws partway, the descendants it did not reach keep `mounted = true` while
     // their native elements are destroyed: accepted, the alternative is leaking the native tree.
     try {
       markUnmounted(this.html)
     } finally {
       this.html.parent = null
-      this.mutations.destroyElement(this.html.nativeId)
+      try {
+        this.mutations.destroyElement(id)
+      } finally {
+        // What code put in the document and still holds (a portal host in `body`) mounts in the next root as a new node does.
+        unbindSubtree(this.html)
+      }
     }
   }
 
-  /** Destroys the removed nodes that stayed out of the tree, each one even when another throws. Call before each flush. */
-  finishRemovals(): void {
+  /**
+   * Destroys the removed nodes that stayed out of the tree, each one even when another throws. Call before each flush.
+   * `leaving`: the root is being torn down, so what code kept of them is in no root afterwards.
+   */
+  finishRemovals(leaving = false): void {
     const removed = [...this.removals]
     this.removals.clear()
     runAll(removed, (node) => {
       if (!node.mounted || isConnected(node)) return
+      const id = node.nativeId
       // A throw while marking a subtree unmounted must not keep its native elements alive. The
       // descendants it did not reach keep `mounted = true` while their native element is destroyed: accepted.
       try {
         markUnmounted(node)
       } finally {
-        this.mutations.destroyElement(node.nativeId)
+        try {
+          this.mutations.destroyElement(id)
+        } finally {
+          if (leaving) unbindSubtree(node)
+        }
       }
     }, "Releasing removed nodes failed")
   }
@@ -369,11 +388,12 @@ export class HostElement extends HTMLElement {
   }
 
   hasPointerCapture(pointerId: number): boolean {
-    return this.methods().hasPointerCapture(pointerId)
+    return this.mounted && this.methods().hasPointerCapture(pointerId)
   }
 
   click(): void {
-    this.methods().click()
+    if (this.mounted) this.methods().click()
+    else clickWithoutNativeElement(this)
   }
 
   requestPointerLock(): void {
@@ -1052,7 +1072,9 @@ function syncNativeviewProps(root: HostRoot, node: HostElement): void {
 
 function mount(root: HostRoot, node: HostNode): void {
   if (node.root && node.root !== root) {
-    throw new Error("Cannot move a GPUIX host node between roots")
+    if (!node.root.closed) throw new Error("Cannot move a GPUIX host node between roots")
+    // Its id is the closed root's window's: another window may have an element of that id.
+    node.nativeId = 0
   }
   node.root = root
   if (!node.nativeId) node.nativeId = root.allocateId()
@@ -1140,6 +1162,12 @@ export function insertHostNode(
   else root.mutations.appendChild(parent.nativeId, node.nativeId)
 }
 
+function unbindSubtree(node: HostNode): void {
+  node.root = null
+  node.nativeId = 0
+  for (const child of node.childList) unbindSubtree(child)
+}
+
 function markUnmounted(node: HostNode): void {
   node.mounted = false
   if (node.root) {
@@ -1189,7 +1217,7 @@ function retireNode(node: HostNode): void {
  * would throw after the tree was changed. A mounted node's subtree is in its own root already.
  */
 function belongsToOtherRoot(node: HostNode, target: HostRoot | HostPreRenderRoot): boolean {
-  if (node.root !== null && node.root !== target) return true
+  if (node.root !== null && node.root !== target && !node.root.closed) return true
   if (node.mounted || node.kind !== "element") return false
   return node.childList.some((child) => belongsToOtherRoot(child, target))
 }

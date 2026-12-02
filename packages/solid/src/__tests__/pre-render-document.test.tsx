@@ -9,7 +9,7 @@ import { document, documentOf, getComputedStyle, registerNodeFactory } from "@gh
 import { clearImportedStyles, updateStyle } from "@ghia/native/imported-styles"
 import { SOLID_ADAPTER } from "../host.js"
 import { solidNodeFactory } from "../pre-render-document.js"
-import { createRoot } from "../root.js"
+import { createRoot, type Root } from "../root.js"
 import { createTestRoot, hasNativeTestRenderer, TestRenderer, type TestRoot } from "../testing.js"
 
 describe.skipIf(!hasNativeTestRenderer)("the document written before the first root, in Solid", () => {
@@ -295,6 +295,172 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     mount()
     expect(document.documentElement).toBe(second)
     expect(document.documentElement.getAttribute("class")).toBe("light")
+  })
+
+  it("refuses, before it changes anything, a node of another window put in a window's tree before its root", () => {
+    mount()
+    const inner = document.createElement("div")
+    document.body.appendChild(inner)
+    const outer = document.createElement("section")
+    outer.appendChild(inner)
+    const preRender = new TestRenderer({ width: 400, height: 300 })
+    try {
+      const body = documentOf(preRender).body
+      expect(() => body.appendChild(inner)).toThrow()
+      expect(() => body.appendChild(outer)).toThrow()
+      expect(inner.parentNode).toBe(outer)
+      expect(outer.parentNode).toBeNull()
+      expect(body.children.length).toBe(0)
+      const own = documentOf(preRender).createElement("div")
+      body.appendChild(own)
+      expect(body.children.length).toBe(1)
+      const app = createRoot(preRender)
+      app.render(() => <div style={{ width: 40, height: 20 }} />)
+      preRender.flush()
+      expect(own.isConnected).toBe(true)
+      app.unmount()
+    } finally {
+      preRender.dispose()
+    }
+  })
+
+  describe("a node that outlives the root of its window", () => {
+    const size = { width: 400, height: 300 }
+
+    function render(app: Root, renderer: TestRenderer): void {
+      app.render(() => <div style={{ width: 40, height: 20 }} />)
+      renderer.flush()
+    }
+
+    function portalHost(renderer: TestRenderer): HTMLElement {
+      const host = documentOf(renderer).createElement("div")
+      host.style.width = "30px"
+      host.style.height = "10px"
+      return host
+    }
+
+    function nativeIdOf(node: object): number {
+      return (node as { nativeId: number }).nativeId
+    }
+
+    it("is released with the root and appended again before the next render", () => {
+      const renderer = new TestRenderer(size)
+      try {
+        const first = createRoot(renderer)
+        render(first, renderer)
+        const host = portalHost(renderer)
+        documentOf(renderer).body.appendChild(host)
+        expect(nativeIdOf(host)).toBeGreaterThan(0)
+        first.unmount()
+        renderer.flush()
+        expect(host.isConnected).toBe(false)
+        expect(nativeIdOf(host)).toBe(0)
+        documentOf(renderer).body.appendChild(host)
+        expect(host.isConnected).toBe(true)
+        const second = createRoot(renderer)
+        render(second, renderer)
+        expect(host.isConnected).toBe(true)
+        expect(nativeIdOf(host)).toBeGreaterThan(0)
+        expect(host.getBoundingClientRect().width).toBe(30)
+        second.unmount()
+      } finally {
+        renderer.dispose()
+      }
+    })
+
+    it("is appended again after the next render and drawn", () => {
+      const renderer = new TestRenderer(size)
+      try {
+        const first = createRoot(renderer)
+        render(first, renderer)
+        const host = portalHost(renderer)
+        documentOf(renderer).body.appendChild(host)
+        first.unmount()
+        renderer.flush()
+        const second = createRoot(renderer)
+        render(second, renderer)
+        documentOf(renderer).body.appendChild(host)
+        renderer.flush()
+        expect(host.isConnected).toBe(true)
+        expect(nativeIdOf(host)).toBeGreaterThan(0)
+        expect(host.getBoundingClientRect().width).toBe(30)
+        expect(documentOf(renderer).elementFromPoint(5, 25)).toBe(host)
+        second.unmount()
+      } finally {
+        renderer.dispose()
+      }
+    })
+
+    it("is placed again after it was taken out of the document before the root unmounted", () => {
+      const renderer = new TestRenderer(size)
+      try {
+        const first = createRoot(renderer)
+        render(first, renderer)
+        const host = portalHost(renderer)
+        documentOf(renderer).body.appendChild(host)
+        renderer.flush()
+        host.remove()
+        renderer.flush()
+        first.unmount()
+        renderer.flush()
+        const second = createRoot(renderer)
+        render(second, renderer)
+        documentOf(renderer).body.appendChild(host)
+        renderer.flush()
+        expect(host.isConnected).toBe(true)
+        expect(host.getBoundingClientRect().width).toBe(30)
+        second.unmount()
+      } finally {
+        renderer.dispose()
+      }
+    })
+
+    it("is placed in the tree of a second window", () => {
+      const renderer = new TestRenderer(size)
+      const other = mount()
+      try {
+        const first = createRoot(renderer)
+        render(first, renderer)
+        const host = portalHost(renderer)
+        const label = documentOf(renderer).createTextNode("kept")
+        host.appendChild(label)
+        documentOf(renderer).body.appendChild(host)
+        first.unmount()
+        renderer.flush()
+        documentOf(other.renderer).body.appendChild(host)
+        other.renderer.flush()
+        expect(host.isConnected).toBe(true)
+        expect(host.textContent).toBe("kept")
+        expect(host.getBoundingClientRect().width).toBe(30)
+        expect(documentOf(other.renderer).elementFromPoint(5, 25)).toBe(host)
+      } finally {
+        renderer.dispose()
+      }
+    })
+  })
+
+  describe("a node in no window", () => {
+    it("has no animations and no pointer capture", () => {
+      const div = document.createElement("div")
+      expect(div.getAnimations()).toEqual([])
+      expect(div.hasPointerCapture(1)).toBe(false)
+    })
+
+    it("delivers click() to its listeners and its ancestors', as a browser's detached element does", () => {
+      const outer = document.createElement("section")
+      const div = document.createElement("div")
+      outer.appendChild(div)
+      const onInner = vi.fn()
+      const onOuter = vi.fn()
+      div.addEventListener("click", onInner)
+      outer.addEventListener("click", onOuter)
+      div.click()
+      expect(onInner).toHaveBeenCalledTimes(1)
+      expect(onOuter).toHaveBeenCalledTimes(1)
+      const event = onInner.mock.calls[0][0] as MouseEvent
+      expect(event.type).toBe("click")
+      expect(event.target).toBe(div)
+    })
   })
 
   it("gives the elements up when the root that bound them fails to start, and the next root has new ones", () => {

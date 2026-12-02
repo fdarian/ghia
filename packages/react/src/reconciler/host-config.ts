@@ -75,7 +75,7 @@ import type {
 } from "../types/host.js"
 import { syncMotionBindings } from "./motion-bindings.js"
 import { listenersOf, unregisterEventHandlers } from "./event-registry.js"
-import { bindSubtree, createDocumentElements } from "./container-binding.js"
+import { bindSubtree, createDocumentElements, unbindSubtree } from "./container-binding.js"
 import { insertDomNode } from "./dom-mutation.js"
 import { REACT_ADAPTER } from "./pre-render-document.js"
 import {
@@ -102,42 +102,44 @@ let currentUpdatePriority = NoEventPriority
 function attachHostMethods(instance: Instance): PublicInstance {
   const state = stateFor(instance)
   if (!state.typeMembersAttached) {
-    attachTypeMembers(instance, boundContainer(state))
+    attachTypeMembers(instance)
     state.typeMembersAttached = true
   }
   return instance as PublicInstance
 }
 
-function attachTypeMembers(instance: Instance, container: Container): void {
+/**
+ * What the members of an element's type call native with. Read when called: a node that left its window
+ * with the root and was placed in another has a new id and a new window.
+ */
+function hostOf(instance: Instance) {
+  return {
+    get id() {
+      return instance.nativeId
+    },
+    get nativeRenderer() {
+      return containerFor(instance).nativeRenderer
+    },
+    flushMutations: () => containerFor(instance).renderer.flushMutations(),
+    inputType: () => propOf(instance, "type"),
+  }
+}
+
+function attachTypeMembers(instance: Instance): void {
   if (instance.elementType === "input" || instance.elementType === "textarea") {
-    attachTextControlMethods(instance as TextControlInstance, container)
+    attachTextControlMethods(instance as TextControlInstance)
   } else if (instance.elementType === "form") {
     const form = instance as FormInstance
-    form.requestSubmit = (submitter) =>
-      requestFormSubmit(
-        {
-          id: form.nativeId,
-          nativeRenderer: container.nativeRenderer,
-          flushMutations: () => container.renderer.flushMutations(),
-        },
-        submitter,
-      )
+    form.requestSubmit = (submitter) => requestFormSubmit(hostOf(form), submitter)
   } else if (instance.elementType === "webview") {
-    Object.assign(
-      instance as WebviewInstance,
-      createWebviewMethods({
-        id: instance.nativeId,
-        nativeRenderer: container.nativeRenderer,
-        flushMutations: () => container.renderer.flushMutations(),
-      }),
-    )
+    Object.assign(instance as WebviewInstance, createWebviewMethods(hostOf(instance)))
   } else if (instance.elementType === "img") {
     const img = instance as ImgInstance
     img.setImage = (bytes) => {
-      container.nativeRenderer.setImage?.(img.nativeId, bytes as Buffer)
+      containerFor(img).nativeRenderer.setImage?.(img.nativeId, bytes as Buffer)
     }
     img.setImagePixels = (width, height, pixels, options) => {
-      container.nativeRenderer.setImagePixels?.(
+      containerFor(img).nativeRenderer.setImagePixels?.(
         img.nativeId,
         width,
         height,
@@ -148,20 +150,15 @@ function attachTypeMembers(instance: Instance, container: Container): void {
   }
 }
 
-function attachTextControlMethods(control: TextControlInstance, container: Container): void {
-  const host = {
-    id: control.nativeId,
-    nativeRenderer: container.nativeRenderer,
-    flushMutations: () => container.renderer.flushMutations(),
-    inputType: () => propOf(control, "type"),
-  }
-  control.select = () => selectTextControl(host)
+function attachTextControlMethods(control: TextControlInstance): void {
+  const textHost = hostOf(control)
+  control.select = () => selectTextControl(textHost)
   control.setSelectionRange = (start, end, direction) =>
-    setTextControlSelectionRange(host, start, end, direction)
+    setTextControlSelectionRange(textHost, start, end, direction)
   Object.defineProperties(control, {
-    selectionStart: { get: () => readTextControlSelection(host).start },
-    selectionEnd: { get: () => readTextControlSelection(host).end },
-    selectionDirection: { get: () => readTextControlSelection(host).direction },
+    selectionStart: { get: () => readTextControlSelection(textHost).start },
+    selectionEnd: { get: () => readTextControlSelection(textHost).end },
+    selectionDirection: { get: () => readTextControlSelection(textHost).direction },
   })
 }
 
@@ -415,11 +412,19 @@ function hostDocumentElements(elements: { html: object; head: object; body: obje
   return { html: elements.html, head: elements.head, body: elements.body }
 }
 
-/** Destroys `<html>` and, with it, `<head>` and `<body>`, once the app's nodes are out of them. */
+/**
+ * Destroys `<html>` and, with it, `<head>` and `<body>`, once the app's nodes are out of them. What code
+ * put in them and still holds (a portal host in `body`) is released with the window, so it can be placed in the next root.
+ */
 export function destroyDocumentElements(container: Container): void {
-  if (container.instances.get(container.html.nativeId) !== container.html) return
-  container.renderer.destroyElement(container.html.nativeId)
-  container.renderer.flushMutations()
+  try {
+    if (container.instances.get(container.html.nativeId) !== container.html) return
+    container.renderer.destroyElement(container.html.nativeId)
+    container.renderer.flushMutations()
+  } finally {
+    container.closed = true
+    unbindSubtree(container.html)
+  }
 }
 
 const portalContainers = new WeakMap<Instance, Container>()

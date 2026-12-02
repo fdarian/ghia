@@ -26,13 +26,39 @@ export function idIn(container: Container | null): number {
  */
 export function bindSubtree(container: Container, node: HostNode | HostFragment): void {
   // A node of a window holds only nodes of that window: placing a node in one binds it.
-  if (containerOf(node) !== null) return
+  if (liveContainerOf(node) !== null) return
   assertBindable(container, node)
   assign(container, node)
 }
 
+/**
+ * Gives the nodes of a torn-down tree that survive in JS back the state of a node no root mounted, so
+ * a window's next root, or another window, adopts them as it adopts a node code just made. The window's
+ * native elements are already destroyed. What code wrote to a node (props, style, listeners) is kept.
+ */
+export function unbindSubtree(node: HostNode | HostFragment): void {
+  const state = stateFor(node)
+  state.container = null
+  state.mounted = false
+  state.sent.reset()
+  node.nativeId = UNBOUND_NATIVE_ID
+  for (const child of state.children) {
+    unbindSubtree(child)
+    if ("elementType" in child) delete child.parentId
+  }
+}
+
+/**
+ * The window a node is in, or `null` when it has none or its window's root unmounted: a node code kept
+ * past that (it had been taken out of the document before, so the unmount did not reach it) is as free as a new one.
+ */
+export function liveContainerOf(node: HostNode | HostFragment): Container | null {
+  const container = containerOf(node)
+  return container !== null && container.closed ? null : container
+}
+
 function assertBindable(container: Container, node: HostNode | HostFragment): void {
-  const owner = containerOf(node)
+  const owner = liveContainerOf(node)
   if (owner !== null) {
     if (owner.nativeRenderer !== container.nativeRenderer) throw crossRootError()
     return
@@ -46,7 +72,7 @@ function assign(container: Container, node: HostNode | HostFragment): void {
   state.preRenderDocument = null
   node.nativeId = nextId(container)
   for (const child of state.children) {
-    if (containerOf(child) === null) assign(container, child)
+    if (liveContainerOf(child) === null) assign(container, child)
     if ("elementType" in node && "elementType" in child) child.parentId = node.nativeId
   }
 }
