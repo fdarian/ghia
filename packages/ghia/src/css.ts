@@ -21,8 +21,9 @@ function isImportedStyle(id: string): boolean {
 /**
  * Makes a bare `import "./x.css"` (any CSS language Vite handles, CSS modules too) apply as a stylesheet
  * in the `ghia` environment, through `updateStyle` of `@ghia/native/imported-styles`: in dev from a module
- * that updates the sheet on HMR, in a build from a call at the top of each chunk, so that `ghia build`
- * still emits JavaScript only.
+ * that updates the sheet on HMR, in a build from a call at the top of each chunk. The CSS becomes code, so no `.css`
+ * file is written; the other assets a build emits that are not inlined are written to `dist/assets`, though nothing in
+ * Ghia serves their `/assets/...` URLs.
  */
 export function cssPlugins(environmentName: string): [Plugin, Plugin, Plugin] {
   const compiled = new Map<string, string>()
