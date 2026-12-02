@@ -192,7 +192,7 @@ impl ScrollGate {
             return true;
         };
         let view = view.read(cx);
-        view.retain.runs_outside_rows(&tree, |id| view.css_transitions.runs(id))
+        view.retain.runs_outside_rows(&tree, |id| view.css_transitions.moves(id))
     }
 
     /// What a frame that moves the content of a scroller does for the children `removed` and `added` (each with its parent), or

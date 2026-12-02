@@ -2661,11 +2661,12 @@ impl Retain {
         colors: &crate::color::ColorContext,
         lengths: &crate::css::length::LengthContext,
         hides_above: bool,
+        controls: &crate::retained_tree::ControlStyles,
     ) -> bool {
         if !self.open || !self.planning || !self.makes_patch_roots {
             return false;
         }
-        let scan = self.scan_patch_root(tree, id, colors, lengths);
+        let scan = self.scan_patch_root(tree, id, colors, lengths, controls);
         if scan.unfit || scan.size > PATCH_ROOT_MAX_ELEMENTS {
             return false;
         }
@@ -2712,12 +2713,13 @@ impl Retain {
         style: Option<&crate::style::StyleDesc>,
         context_already: bool,
         inherited: &crate::renderer::Inherited,
+        controls: &crate::retained_tree::ControlStyles,
     ) -> bool {
         !context_already
             && !inherited.visibility_set
             && style.is_some_and(|style| style.visibility.is_none())
             && crate::layout::stacking::is_context_candidate(resolved, item)
-            && self.scan_patch_root(tree, id, &inherited.colors, &inherited.lengths).pseudo_context
+            && self.scan_patch_root(tree, id, &inherited.colors, &inherited.lengths, controls).pseudo_context
             && !self.stacking_run_near(tree, id)
     }
 
@@ -2795,6 +2797,7 @@ impl Retain {
         id: u64,
         colors: &crate::color::ColorContext,
         lengths: &crate::css::length::LengthContext,
+        controls: &crate::retained_tree::ControlStyles,
     ) -> PatchRootScan {
         let Some(element) = tree.elements.get(&id) else {
             return PatchRootScan::default();
@@ -2810,7 +2813,7 @@ impl Retain {
             .map(|style| self.hover_scans.of_one(style, crate::events::hover_paint::paint_hover_of));
         let hovers_itself = hover_paints == Some(true);
         let mut hovers = hovers_itself;
-        let lifts_itself = crate::events::hover_paint::may_lift_in_any_state(tree, element, hover_paints, colors, lengths);
+        let lifts_itself = crate::events::hover_paint::may_lift_in_any_state(tree, element, hover_paints, colors, lengths, controls);
         let mut lifted_below = false;
         let mut unfit = element
             .style
@@ -2831,7 +2834,7 @@ impl Retain {
         let mut can_run_a_lift = element.style.as_deref().is_some_and(crate::events::hover_paint::can_run_a_lift);
         let mut size = 1;
         for child in crate::layout::generated::layout_children(tree, element).iter() {
-            let below = self.scan_patch_root(tree, *child, colors, lengths);
+            let below = self.scan_patch_root(tree, *child, colors, lengths, controls);
             hovers |= below.hovers;
             can_run_a_lift |= below.can_run_a_lift;
             lifted_below |= below.lifts;
@@ -2854,7 +2857,7 @@ impl Retain {
         }
         // Something that lifts is in the context of the element if it forms one: certain only if it does in every
         // state it is built in, so an element that might form one is judged as one that does not.
-        let context_in_every_state = crate::events::hover_paint::forms_context_in_every_state(tree, element, hover_paints, colors, lengths);
+        let context_in_every_state = crate::events::hover_paint::forms_context_in_every_state(tree, element, hover_paints, colors, lengths, controls);
         let forms_context = lifted_below && context_in_every_state;
         // A `position` with `z-index: auto` is painted as a context at 0 when nothing it holds can have another `z-index`: what
         // is below it is in its context and not in the one around it, and is no more lifted out of it. Only for the element that
@@ -3044,7 +3047,9 @@ impl Retain {
     /// one that is no row of a list (`Self::running_rows` is the rows). `ClockAsked` does not say it for a root a scroll took wholly
     /// out of its clip: the run is culled with the root and asks for no frames, but it goes on, so the recording of the root is of an
     /// instant before the translate that brings it back into view. The elements asked are the ones that were found to run
-    /// (`Self::dynamic`, or `Self::dormant` for one asleep), since `drives` alone says nothing of where they are.
+    /// (`Self::dynamic`, or `Self::dormant` for one asleep), since `drives` alone says nothing of where they are. `drives` is asked
+    /// of the shapes of an `<svg>` too: a shape's run is a bit on its host, and its state is under the shape's id. It is true only for
+    /// a time that moves, since a paused transition holds its value and the recording of it is right at any later instant.
     pub(crate) fn runs_outside_rows(&self, tree: &crate::retained_tree::RetainedTree, drives: impl Fn(u64) -> bool) -> bool {
         let in_a_row = |id: u64| {
             self.root_holding(tree, id).is_some_and(|root| {
@@ -3052,11 +3057,18 @@ impl Retain {
                     && tree.elements.get(&root).is_some_and(|element| crate::layout::stacking::is_virtual_row(tree, element))
             })
         };
+        let moves = |id: u64| {
+            drives(id)
+                || tree
+                    .elements
+                    .get(&id)
+                    .is_some_and(|element| crate::custom_elements::svg_tree::shapes(tree, element).any(|shape| drives(shape.id)))
+        };
         let asleep = self.dormant.iter().filter(|(id, _)| !self.woken.contains(id));
         self.dynamic
             .iter()
             .chain(asleep)
-            .any(|(&id, &bits)| bits & Dynamic::Transition as u8 != 0 && drives(id) && !in_a_row(id))
+            .any(|(&id, &bits)| bits & Dynamic::Transition as u8 != 0 && moves(id) && !in_a_row(id))
     }
 
     /// Whether an element that runs (a transition, a keyframe, a clock) is in the patch root or unit `root` of the last frame built whole.
@@ -7805,6 +7817,17 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_run_in_an_svg_of_a_root_that_is_no_row_holds_what_a_translate_would_move() {
+        // 1 > 2 (a div scroller) > 3 (a root of it) > 4 (svg) > 5 (circle)
+        let tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), "div", None), (4, Some(3), "svg", None), (5, Some(4), "circle", None)]);
+        let mut retain = Retain::new();
+        retain.plan.patch_root_ids.insert(3);
+        retain.dynamic.insert(4, Dynamic::Transition as u8);
+        assert!(retain.runs_outside_rows(&tree, |id| id == 5), "the state is under the shape, the bit on the svg");
+        assert!(!retain.runs_outside_rows(&tree, |id| id == 3), "a time that moves elsewhere is no run of the svg");
+    }
+
+    #[test]
     fn a_run_in_a_patch_root_of_a_div_scroller_is_no_row_of_a_list_and_is_not_built_again_by_a_translate() {
         const TRANSITION: u8 = Dynamic::Transition as u8;
         // 1 > [2 (a div scroller) > 3 (a root of it) > 4, 5 (virtual-list) > 6 (a row) > 7]
@@ -8337,7 +8360,7 @@ mod tests {
         for (id, style) in styles {
             page.tree.set_style_arc(id, Arc::new(style));
         }
-        page.retain.scan_patch_root(&page.tree, root, &page.inherited.colors, &page.inherited.lengths)
+        page.retain.scan_patch_root(&page.tree, root, &page.inherited.colors, &page.inherited.lengths, &Default::default())
     }
 
     fn style_of(json: &str) -> crate::style::StyleDesc {
@@ -8352,7 +8375,7 @@ mod tests {
             for (id, style) in styles {
                 page.tree.set_style_arc(id, Arc::new(style));
             }
-            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).excludes
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).excludes
         };
         for (what, json) in [
             ("a scroller", r#"{"overflow":"auto"}"#),
@@ -8387,7 +8410,7 @@ mod tests {
             page.tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), kind, None), (4, Some(3), "div", None), (5, Some(1), "div", None)]);
             page.tree.set_style_arc(3, Arc::new(style_of(hidden)));
             page.tree.set_style_arc(4, Arc::new(style_of(below)));
-            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).excludes
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).excludes
         };
         let shown = r#"{"display":"block"}"#;
         for (what, json) in [
@@ -8443,7 +8466,7 @@ mod tests {
             if scroll_listener {
                 page.tree.set_event_listener(3, "scroll".to_owned(), true);
             }
-            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).excludes
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).excludes
         };
         // Only a host element has a scroll handle, and a `display: contents` one is built apart from it.
         for kind in ["div", "section", "ul"] {
@@ -8461,7 +8484,7 @@ mod tests {
 
     #[test]
     fn a_patch_root_scan_holds_the_props_listeners_and_kinds_the_build_excludes() {
-        let scan = |page: &mut Units| page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).excludes;
+        let scan = |page: &mut Units| page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).excludes;
         for key in ["highlight", "layout"] {
             let mut page = Units::new();
             assert!(!scan(&mut page));
@@ -8658,9 +8681,9 @@ mod tests {
         page.tree.set_style_arc(4, Arc::new(plain()));
         let colors = page.inherited.colors.clone();
         let lengths = page.inherited.lengths.clone();
-        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths).pseudo_context);
+        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default()).pseudo_context);
         page.tree.set_custom_prop(3, "motion".to_string(), serde_json::json!({"animate": {"x": 1}}));
-        let scan = page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths);
+        let scan = page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default());
         assert!(!scan.pseudo_context && scan.lifts_out, "motion on the badge");
     }
 
@@ -8716,7 +8739,7 @@ mod tests {
             for (id, style) in [(2, style_of(POSITIONED_CARD)), (3, style_of(inner)), (4, plain()), (6, badge(z))] {
                 page.tree.set_style_arc(id, Arc::new(style));
             }
-            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths).pseudo_context
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).pseudo_context
         };
         // The badge sorts in the context that 3 forms, in every state it is built in.
         assert!(held(r#"{"opacity":0.5}"#, 5));
@@ -8742,7 +8765,7 @@ mod tests {
         let resolved = crate::resolved_style::Resolved::of_style(&style, &page.inherited.colors, &page.inherited.lengths);
         let mut inherited = page.inherited.clone();
         inherited.visibility_set = hides_above;
-        page.retain.forms_pseudo_context(&page.tree, 2, &resolved, false, Some(&style), false, &inherited)
+        page.retain.forms_pseudo_context(&page.tree, 2, &resolved, false, Some(&style), false, &inherited, &Default::default())
     }
 
     #[test]
@@ -8755,16 +8778,16 @@ mod tests {
         page.tree.set_style_arc(3, Arc::new(style_of(r#"{"transition":"all 1s"}"#)));
         page.tree.set_style_arc(4, Arc::new(style_of(r#"{"position":"absolute"}"#)));
         page.tree.set_style_arc(2, Arc::new(card("block")));
-        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths).pseudo_context, "in flow, a z-index does not apply to it");
-        let child = page.retain.scan_patch_root(&page.tree, 3, &colors, &lengths);
+        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default()).pseudo_context, "in flow, a z-index does not apply to it");
+        let child = page.retain.scan_patch_root(&page.tree, 3, &colors, &lengths, &Default::default());
         assert!(!child.z_escapes && child.z_escapes_as_item, "what the subtree of 3 says does not depend on what it is in");
         // The container's style changes and the child's subtree does not: what the child said is read again by the container.
         for display in ["flex", "grid"] {
             page.tree.set_style_arc(2, Arc::new(card(display)));
-            assert!(!page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths).pseudo_context, "an item of a {display} container");
+            assert!(!page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default()).pseudo_context, "an item of a {display} container");
         }
         page.tree.set_style_arc(2, Arc::new(card("block")));
-        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths).pseudo_context);
+        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default()).pseudo_context);
     }
 
     #[test]
@@ -8778,8 +8801,8 @@ mod tests {
         // A lift barrier above it holds `visible` elements too, so what is lifted in the card is not lifted anywhere.
         assert!(!forms_pseudo_context(&mut page, true));
         page.frame(&[], false, |page| {
-            assert!(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false));
-            assert!(!page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, true));
+            assert!(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false, &Default::default()));
+            assert!(!page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, true, &Default::default()));
         });
     }
 
@@ -8795,7 +8818,7 @@ mod tests {
             page.stacking_runs = vec![(element, runs)];
             let patch_root = {
                 let mut answer = false;
-                page.frame(&[], false, |page| answer = page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false));
+                page.frame(&[], false, |page| answer = page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false, &Default::default()));
                 answer
             };
             (forms_pseudo_context(&mut page, false), patch_root)
@@ -8832,7 +8855,7 @@ mod tests {
             // Built whole, as the frame of a run's start or end is.
             [1, 2, 3].into_iter().for_each(|id| page.edit(id));
             page.frame(&[], false, |page| {
-                answers.push(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false));
+                answers.push(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false, &Default::default()));
                 page.element(1, None, |page| {
                     assert!(!page.enter(2));
                     assert!(!page.enter(3));

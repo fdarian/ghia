@@ -479,6 +479,11 @@ impl Playback {
         self.task.is_some() || (self.ticking() && self.rate != 0.0 && !self.is_finished(now, end))
     }
 
+    /// Whether the time of this clock is moving or is about to: a paused one, or one with rate 0, is not, however long it holds.
+    pub(super) fn moves(&self) -> bool {
+        self.task.is_some() || (self.ticking() && self.rate != 0.0)
+    }
+
     /// Forgets that a pending task ran: the animation was never waiting for a frame as far as its promises go.
     pub(super) fn forget_ready(&mut self) {
         self.notes.retain(|note| *note != Note::Ready);

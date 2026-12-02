@@ -17,6 +17,8 @@ use crate::style::StyleDesc;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Reasons(u16);
 
+const _: () = assert!(Exclusion::ALL.len() <= u16::BITS as usize, "`Reasons` holds one bit for each `Exclusion`");
+
 impl Reasons {
     pub(crate) fn insert(&mut self, reason: Exclusion) {
         self.0 |= 1 << reason as u8;

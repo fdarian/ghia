@@ -183,7 +183,13 @@ pub(crate) fn runs_motion(element: &RetainedElement) -> bool {
 /// A transition list is not here: a list that names an opacity or a transform lifts nothing until a run of one is current,
 /// which no declared style says (`can_run_a_lift`, and `Retain::can_be_patch_root` for the run that is). Nor is a `var()` in the
 /// duration, the timing function, the delay or the behavior (`TIMING_KEYS`), which Tailwind's `transition` holds.
-fn restyles_beyond_hover(tree: &RetainedTree, element: &RetainedElement, style: Option<&StyleDesc>, hover: Option<bool>) -> bool {
+fn restyles_beyond_hover(
+    tree: &RetainedTree,
+    element: &RetainedElement,
+    style: Option<&StyleDesc>,
+    hover: Option<bool>,
+    controls: &ControlStyles,
+) -> bool {
     if runs_motion(element) {
         return true;
     }
@@ -193,7 +199,7 @@ fn restyles_beyond_hover(tree: &RetainedTree, element: &RetainedElement, style: 
             || style.holds_var_declarations_beyond(&NON_LIFTING_KEYS)
             || (declares_hover && hover == Some(false))
             || crate::motion::declares_animation(style)
-            || state_restacks(tree, element, style)
+            || state_restacks(tree, element, style, controls)
     })
 }
 
@@ -206,22 +212,25 @@ fn restyles_beyond_hover(tree: &RetainedTree, element: &RetainedElement, style: 
 /// declared opacity does. That is sound because the state is a prop of the control (`disabled`, `formControl`), and a write to one
 /// moves the `subtree_revision` of the element and of every element above it (`RetainedTree::set_custom_prop`), which the cached
 /// scan of a subtree is keyed by, and is a frame that is not a paint patch (`Dirty::Layout`). The other states (a group, a focus, a
-/// press) come from the pointer and the focus, which move no revision: they are judged as any. The scan is not made in a frame,
-/// so `hasDisabled` and `hasEnabled` read a `ControlStyles` of their own, which walks up from the controls of the tree.
-fn state_restacks(tree: &RetainedTree, element: &RetainedElement, style: &StyleDesc) -> bool {
+/// press) come from the pointer and the focus, which move no revision: they are judged as any. `hasDisabled` and `hasEnabled` read
+/// the `ControlStyles` of the frame, which the build reads them from too and which walks up from the controls of the tree once: the
+/// scan runs inside the build (`Retain::can_be_patch_root`), so a `ControlStyles` made for each call would walk it again for every
+/// element that asks.
+fn state_restacks(tree: &RetainedTree, element: &RetainedElement, style: &StyleDesc, controls: &ControlStyles) -> bool {
     crate::css::var_substitution::state_blocks(style).into_iter().any(|(key, block)| {
         let Some(block) = block else {
             return false;
         };
-        let applies = match key {
-            "hover" | "hasHover" => return false,
+        if key == "hover" || key == "hasHover" || !block_restacks(block) {
+            return false;
+        }
+        match key {
             "disabled" => element.control_disabled() == Some(true),
             "enabled" => element.control_disabled() == Some(false),
-            "hasDisabled" => ControlStyles::default().has_disabled(tree, element.id),
-            "hasEnabled" => ControlStyles::default().has_enabled(tree, element.id),
+            "hasDisabled" => controls.has_disabled(tree, element.id),
+            "hasEnabled" => controls.has_enabled(tree, element.id),
             _ => true,
-        };
-        applies && block_restacks(block)
+        }
     })
 }
 
@@ -261,10 +270,11 @@ pub(crate) fn may_lift_in_any_state(
     hover: Option<bool>,
     colors: &ColorContext,
     lengths: &LengthContext,
+    controls: &ControlStyles,
 ) -> bool {
     let style = element.style.as_deref();
     style.is_some_and(may_lift)
-        || restyles_beyond_hover(tree, element, style, hover)
+        || restyles_beyond_hover(tree, element, style, hover, controls)
         || style.is_some_and(|style| declared_context(style, colors, lengths))
 }
 
@@ -279,9 +289,10 @@ pub(crate) fn forms_context_in_every_state(
     hover: Option<bool>,
     colors: &ColorContext,
     lengths: &LengthContext,
+    controls: &ControlStyles,
 ) -> bool {
     let style = element.style.as_deref();
-    !restyles_beyond_hover(tree, element, style, hover) && style.is_some_and(|style| declared_context(style, colors, lengths))
+    !restyles_beyond_hover(tree, element, style, hover, controls) && style.is_some_and(|style| declared_context(style, colors, lengths))
 }
 
 fn declared_context(style: &StyleDesc, colors: &ColorContext, lengths: &LengthContext) -> bool {
@@ -821,7 +832,7 @@ mod tests {
         let element = &tree.elements[&id];
         let hover = element.style.as_deref().map(paint_hover_of);
         let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-        assert!(!may_lift_in_any_state(&tree, element, hover, &colors, &lengths));
+        assert!(!may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default()));
     }
 
     fn held_hover_paints(json: &str) -> bool {
@@ -882,7 +893,7 @@ mod tests {
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            may_lift_in_any_state(&tree, element, hover, &colors, &lengths)
+            may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default())
         };
         assert!(!lifts(r##"{"backgroundColor":"var(--a)","color":"var(--b)","hover":{"backgroundColor":"var(--c)"}}"##));
         assert!(lifts(r##"{"opacity":"var(--a)","hover":{"backgroundColor":"var(--c)"}}"##));
@@ -928,7 +939,7 @@ mod tests {
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            (may_lift_in_any_state(&tree, element, hover, &colors, &lengths), can_run_a_lift(element.style.as_deref().expect("a style")))
+            (may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default()), can_run_a_lift(element.style.as_deref().expect("a style")))
         };
         assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee"}}"##), (false, false));
         // A list that names more than colours lifts nothing until a run of an opacity or a transform is current, which
@@ -942,7 +953,7 @@ mod tests {
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            may_lift_in_any_state(&tree, element, hover, &colors, &lengths)
+            may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default())
         };
         assert!(!held(r##"{"transitionProperty":"opacity","transitionDuration":"var(--tw-duration, 150ms)","transitionTimingFunction":"var(--ease)"}"##));
         assert!(held(r##"{"transitionProperty":"var(--p)","transitionDuration":"150ms"}"##));
@@ -1076,8 +1087,8 @@ mod tests {
         let element = &tree.elements[&id];
         let hover = element.style.as_deref().map(paint_hover_of);
         let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-        let lifts = may_lift_in_any_state(&tree, element, hover, &colors, &lengths);
-        assert_eq!(lifts, !forms_context_in_every_state(&tree, element, hover, &colors, &lengths) && lifts);
+        let lifts = may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default());
+        assert_eq!(lifts, !forms_context_in_every_state(&tree, element, hover, &colors, &lengths, &Default::default()) && lifts);
         lifts
     }
 
@@ -1143,7 +1154,7 @@ mod tests {
         tree.append_child(2, 3);
         tree.set_style_desc(1, wrapper);
         let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-        let lifts = |tree: &RetainedTree| may_lift_in_any_state(tree, &tree.elements[&1], Some(false), &colors, &lengths);
+        let lifts = |tree: &RetainedTree| may_lift_in_any_state(tree, &tree.elements[&1], Some(false), &colors, &lengths, &Default::default());
         assert!(!lifts(&tree), "no control below");
         tree.set_custom_prop(3, "formControl".to_string(), serde_json::json!("enabled"));
         assert!(lifts(&tree), "an enabled control below: the `hasEnabled` block applies");

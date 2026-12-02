@@ -11427,7 +11427,7 @@ fn build_element_in(
             )
         );
         let patch_root =
-            ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set);
+            ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set, &ctx.control_styles);
         let box_root = ctx.retain.makes_box_roots() && crate::layout::box_root::is_candidate(ctx.tree, known);
         let skip = ctx.retain.enter(crate::retain::Entry {
             id,
@@ -12634,6 +12634,7 @@ fn build_element_unpumped(
         style,
         stacking_root || lift_absorbed,
         &ctx.inherited,
+        &ctx.control_styles,
     );
     ctx.retain.stacking(|| {
         (
