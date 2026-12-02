@@ -53,6 +53,15 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
       },
       start: () => environment.runner.import(entry).then(() => undefined),
     })
+    api.uiChannel.onPrune = (payload) => {
+      // Vite's own browser client re-fetches a module it pruned with a new `?t=` URL when it comes back; the runner
+      // would hand back the evaluated one, and a sheet imported again after its import was dropped would never apply.
+      const evaluated = environment.runner.evaluatedModules
+      for (const path of payload.paths) {
+        const module = evaluated.getModuleByUrl(path)
+        if (module !== undefined) evaluated.invalidateModule(module)
+      }
+    }
     await environment.runner.import(entry)
   } catch (error) {
     await close()

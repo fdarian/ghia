@@ -148,6 +148,29 @@ describe("ghia dev with imported CSS", () => {
     },
     TIMEOUT_MS * 2
   )
+
+  test(
+    "applies a sheet again when an import that was dropped comes back, without running the entry again",
+    async () => {
+      const entry = join(appDir, "main.ts")
+      writeFileSync(entry, `import "./widget.ts"\n${readFileSync(entry, "utf8")}`)
+      writeFileSync(join(appDir, "extra.css"), ".extra {\n  color: green;\n}\n")
+      const widget = join(appDir, "widget.ts")
+      const withImport = 'import "./extra.css"\nif (import.meta.hot) import.meta.hot.accept()\n'
+      writeFileSync(widget, withImport)
+
+      const run = spawn(["bun", CLI, "dev"], appDir)
+      await run.waitFor((output) => sheetEnding(lastSnapshot(output) ?? [], "/extra.css") !== undefined, "the sheet of the widget")
+
+      writeFileSync(widget, withImport.replace('import "./extra.css"\n', ""))
+      await run.waitFor((output) => sheetEnding(lastSnapshot(output) ?? [], "/extra.css") === undefined, "the sheet to be removed")
+
+      writeFileSync(widget, withImport)
+      await run.waitFor((output) => sheetEnding(lastSnapshot(output) ?? [], "/extra.css") !== undefined, "the sheet to come back")
+      expect(lines(run.output(), "CSS_ENTRY_RUN")).toHaveLength(1)
+    },
+    TIMEOUT_MS * 2
+  )
 })
 
 describe("ghia build with imported CSS", () => {
