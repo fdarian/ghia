@@ -64,14 +64,67 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_default_font_is_what_a_page_without_a_font_family_draws_in() {
-        let fonts = default_fonts();
-        assert_eq!(fonts.len(), WEIGHTS.len());
-        for (font, weight) in fonts.iter().zip(WEIGHTS) {
-            assert_eq!(font.family, TextStyle::default().font_family);
-            assert_eq!(font.weight, weight);
-            assert_eq!(font.style, gpui::FontStyle::Normal);
+    /// The font the text system resolved first while a page with no `font-family` and text at `weight` was drawn. The test
+    /// platform's text system gives every font the same id, so the first resolution is the one asked for.
+    fn font_a_page_without_a_family_shapes_with(cx: &mut gpui::TestAppContext, weight: u32) -> Font {
+        use std::sync::{Arc, Mutex};
+
+        use gpui::AppContext as _;
+
+        use crate::retained_tree::RetainedTree;
+
+        let tree = Arc::new(Mutex::new(RetainedTree::new()));
+        {
+            let mut tree = tree.lock().unwrap();
+            let style: crate::style::StyleDesc = serde_json::from_value(serde_json::json!({ "fontWeight": weight })).unwrap();
+            tree.create_element(1, "div".to_owned());
+            tree.set_style_desc(1, style);
+            tree.set_root(1);
+            tree.create_element(2, "#text".to_owned());
+            tree.set_text(2, "Hello".to_owned());
+            tree.append_child(1, 2);
         }
+        let window = cx.add_window(|window, _| {
+            crate::events::enable_dom_hit_testing(window);
+            crate::renderer::GpuixView::new(
+                tree,
+                None,
+                "test".to_owned(),
+                crate::text::SharedSelection::default(),
+                crate::events::state::PointerRequests::default(),
+            )
+        });
+        cx.update_window(window.into(), |_, window, app| {
+            window.refresh();
+            window.draw(app).clear(app);
+            app.text_system().get_font_for_id(gpui::FontId(1)).expect("drawing text resolved a font")
+        })
+        .unwrap()
+    }
+
+    fn assert_prewarmed(weight: FontWeight, cx: &mut gpui::TestAppContext) {
+        let drawn = font_a_page_without_a_family_shapes_with(cx, weight.0 as u32);
+        assert!(default_fonts().contains(&drawn), "{:?} at {} is not among the prewarmed fonts", drawn.family, drawn.weight.0);
+        assert_eq!(drawn.weight, weight);
+    }
+
+    #[gpui::test]
+    fn the_font_a_page_without_a_font_family_shapes_with_is_a_prewarmed_regular(cx: &mut gpui::TestAppContext) {
+        assert_prewarmed(FontWeight::NORMAL, cx);
+    }
+
+    #[gpui::test]
+    fn the_font_a_page_without_a_font_family_shapes_with_is_a_prewarmed_medium(cx: &mut gpui::TestAppContext) {
+        assert_prewarmed(FontWeight::MEDIUM, cx);
+    }
+
+    #[gpui::test]
+    fn the_font_a_page_without_a_font_family_shapes_with_is_a_prewarmed_semibold(cx: &mut gpui::TestAppContext) {
+        assert_prewarmed(FontWeight::SEMIBOLD, cx);
+    }
+
+    #[gpui::test]
+    fn the_font_a_page_without_a_font_family_shapes_with_is_a_prewarmed_bold(cx: &mut gpui::TestAppContext) {
+        assert_prewarmed(FontWeight::BOLD, cx);
     }
 }
