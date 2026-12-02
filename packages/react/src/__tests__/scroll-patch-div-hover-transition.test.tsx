@@ -852,6 +852,77 @@ describeNative("a row of a div scroller with a colour transition under the hover
     }
   }
 
+  // Resumed after wheel steps that translated its row: a paused transition is no run in the build (`Dynamic::Transition` is set only for a time that
+  // moves), so the row was recorded and translated, and the resume has to make it a run again whose frames are built at their instants.
+  const resumed = (mode: Mode, resumeAfter = 5, firstBy: number | undefined = undefined) => {
+    const { renderer, unmount, events } = open("v3", mode)
+    try {
+      const pictures: string[] = []
+      const done = (label: string) => pictures.push(`${label} ${picture(renderer)}`)
+      move(renderer, 1)
+      tick(renderer, undefined)
+      const row = renderer.findByTestId("row-1").id
+      const running = renderer.getAnimations(row)
+      for (const animation of running) renderer.pauseAnimation(animation.id)
+      tick(renderer, undefined)
+      done("paused")
+      const before = counters(renderer)
+      for (let index = 0; index < resumeAfter; index++) {
+        tick(renderer, 2)
+        done("wheel while paused")
+      }
+      const paused = counters(renderer)
+      for (const animation of running) renderer.playAnimation(animation.id)
+      done("resumed")
+      const first = frames(renderer, () => {
+        tick(renderer, firstBy)
+        done("first frame after the resume")
+      })
+      const script: (number | undefined)[] = [undefined, 2, undefined, 2, -2, undefined, ...Array(14).fill(undefined)]
+      const rest = frames(renderer, () => {
+        for (const by of script) {
+          tick(renderer, by)
+          done(by === undefined ? "tick after the resume" : "wheel after the resume")
+        }
+      })
+      const after = counters(renderer)
+      return {
+        pictures,
+        events: [...events],
+        running: running.length,
+        first,
+        rest,
+        mismatches: renderer.getRetainedCounters().mismatches,
+        translatedPaused: paused.translated - before.translated,
+        translatedResumed: after.translated - paused.translated,
+      }
+    } finally {
+      unmount()
+    }
+  }
+
+  for (const [resumeAfter, firstBy] of [[1, undefined], [5, undefined], [5, 2]] as [number, number | undefined][]) {
+    it(`shows what patching off and the translate off show for a transition resumed after ${resumeAfter} wheel steps that translated its row, ${firstBy === undefined ? "a tick" : "a wheel step"} first`, () => {
+      const on = resumed("on", resumeAfter, firstBy)
+      expect(on.running, "the hover started transitions to pause").toBeGreaterThanOrEqual(1)
+      sameAsOff(on, resumed("patch-off", resumeAfter, firstBy), "patching off")
+      sameAsOff(on, resumed("translate-off", resumeAfter, firstBy), "the translate off")
+      expect(on.events).toEqual(resumed("patch-off", resumeAfter, firstBy).events)
+      expect(on.events.filter((event) => event.includes("end ")).length, "the run ends").toBeGreaterThanOrEqual(1)
+      const pictures = new Set(on.pictures.map((shot) => shot.split(" ").at(-1)))
+      expect(pictures.size, "the colour moves with the run").toBeGreaterThanOrEqual(6)
+      expect(on.mismatches).toBe(0)
+      if (!verifying) {
+        expect(on.translatedPaused, "the wheel steps while it is paused translate").toBeGreaterThanOrEqual(resumeAfter - 1)
+        expect(on.first.painted, "the resume is a command, a frame built whole that finds the transition a run again").toBeGreaterThanOrEqual(1)
+        expect(on.first.translated, "and no translate").toBe(0)
+        expect(on.rest.clock, "the wheel steps of the resumed run are held").toBe(3)
+        expect(on.translatedResumed, "and none of them a translate").toBe(0)
+        expect(on.rest.patchedFrames, "the ticks of the run are patches again").toBeGreaterThanOrEqual(6)
+      }
+    })
+  }
+
   it("translates the wheel steps while a transition is paused, and shows what patching off and the translate off show", () => {
     const on = paused("on")
     expect(on.paused, "the hover started transitions to pause").toBeGreaterThanOrEqual(1)
