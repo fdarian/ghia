@@ -62,7 +62,8 @@ const TAILWIND_V4 = String.raw`
   }
 `
 
-type Variant = "v3" | "v4"
+/** `svg`: rows whose circle transitions its `fill` when `tint` names the row, a transition on a shape, whose run is a bit on its `<svg>`. */
+type Variant = "v3" | "v4" | "svg"
 /** `flow`: rows in the flow of the scroller. `absolute`: TanStack Virtual's rows, absolute in a box as tall as all of them. */
 type Layout = "flow" | "absolute"
 
@@ -88,6 +89,15 @@ function Row({
     onTransitionEnd: (event) => log(`end ${index} ${event.propertyName}`),
   }
   const place = layout === "absolute" ? { position: "absolute", top: index * ROW } : {}
+  if (variant === "svg") {
+    return (
+      <div testId={`row-${index}`} style={{ ...base, ...place, backgroundColor: "#445566" }}>
+        <svg width={150} height={ROW}>
+          <circle testId={`circle-${index}`} cx={50} cy={ROW / 2} r={15} fill={tinted ? "#ff0000" : "#223344"} style={{ transition: `fill ${DURATION}ms linear` }} />
+        </svg>
+      </div>
+    )
+  }
   if (variant === "v4") {
     return (
       <div testId={`row-${index}`} className="bg-slate-800 text-white hover:bg-orange-800 hover:text-red-500 transition-colors" style={{ ...base, ...place }} {...events}>
@@ -685,12 +695,18 @@ describeNative("a row of a div scroller with a colour transition under the hover
   // A wheel step in the run takes its row wholly out of the clip (a frame built whole, which culls the row) and nothing else runs: the run
   // asks for no frames, so the next step would be a translate that brings the row back into view from its recording, mid-run, if the gate
   // did not hold it (`Retain::runs_outside_rows`). The pointer is over no row, so no hover starts another run that would hold the step.
-  const asleep = (mode: Mode, layout: Layout, steps: [number, number][]) => {
-    const { renderer, unmount, scroller, events } = open("v3", mode, { layout })
+  const asleep = (mode: Mode, layout: Layout, steps: [number, number][], variant: Variant = "v3") => {
+    const { renderer, unmount, scroller, events } = open(variant, mode, { layout })
     try {
       const pictures: string[] = []
       const done = (label: string) => pictures.push(`${label} ${picture(renderer)}`)
-      move(renderer, 1)
+      if (variant === "svg") {
+        tint(1)
+        renderer.dispatchNativeEvents()
+        renderer.drawFrame()
+      } else {
+        move(renderer, 1)
+      }
       tick(renderer, undefined)
       done("run")
       const before = counters(renderer)
@@ -704,12 +720,21 @@ describeNative("a row of a div scroller with a colour transition under the hover
         tick(renderer, undefined)
         done("end")
       }
+      const ended = counters(renderer)
+      // The run is over and nothing holds the translate: the steps (the first of them is built whole, as after any run) are translates, with the row
+      // still outside the clip where the steps left it, in "out and stay out".
+      for (let index = 0; index < 6; index++) {
+        tickBeside(renderer, 10)
+        done("wheel after the run")
+      }
       const after = counters(renderer)
       return {
         pictures,
         events: [...events],
         mismatches: renderer.getRetainedCounters().mismatches,
-        translated: after.translated - before.translated,
+        translated: ended.translated - before.translated,
+        translatedAfter: after.translated - ended.translated,
+        clockAfter: after.clock - ended.clock,
       }
     } finally {
       unmount()
@@ -721,6 +746,7 @@ describeNative("a row of a div scroller with a colour transition under the hover
     "out, one tick, back": [[100, VSYNC], [-100, 2 * VSYNC]],
     "out, back a part, the rest": [[100, VSYNC], [-50, VSYNC], [-50, VSYNC]],
     "out and further out": [[100, VSYNC], [-30, VSYNC], [60, VSYNC], [-130, VSYNC]],
+    "out and stay out": [[100, VSYNC]],
   }
   for (const layout of ["flow", "absolute"] as Layout[]) {
     for (const [name, steps] of Object.entries(sleepSteps)) {
@@ -731,25 +757,101 @@ describeNative("a row of a div scroller with a colour transition under the hover
         expect(on.events).toEqual(asleep("patch-off", layout, steps).events)
         expect(on.mismatches).toBe(0)
         // The steps are all within the run of 200 ms; the translate is back after it (the steps after are in `end`, which has no wheel).
+        if (!verifying) {
+          expect(on.translated, "no step in the run is a translate").toBe(0)
+          expect(on.translatedAfter, "the steps after the run are translates again").toBeGreaterThanOrEqual(3)
+          expect(on.clockAfter, "and held by no clock").toBe(0)
+        }
+      })
+    }
+  }
+
+  // A shape's run is a bit on its `<svg>` while its state is under the shape's id: the run of a culled row is held by the shape, not by the host.
+  for (const layout of ["flow", "absolute"] as Layout[]) {
+    for (const [name, steps] of Object.entries(sleepSteps)) {
+      it(`shows what patching off and the translate off show for an svg shape's run that sleeps in the scroller: ${name}, rows in the ${layout}`, () => {
+        const on = asleep("on", layout, steps, "svg")
+        sameAsOff(on, asleep("patch-off", layout, steps, "svg"), "patching off")
+        sameAsOff(on, asleep("translate-off", layout, steps, "svg"), "the translate off")
+        expect(on.mismatches).toBe(0)
         if (!verifying) expect(on.translated, "no step in the run is a translate").toBe(0)
       })
     }
   }
 
-  const declined = (renderer): Record<string, number> => JSON.parse(renderer.getPatchCounters().declines)
+  it("runs a transition on the circle of the tinted row", () => {
+    const { renderer, unmount } = open("svg", "on")
+    try {
+      tint(1)
+      renderer.dispatchNativeEvents()
+      renderer.drawFrame()
+      tick(renderer, undefined)
+      const circle = renderer.findByTestId("circle-1").id
+      expect(renderer.getAnimations(circle).map((animation) => animation.transitionProperty)).toContain("fill")
+    } finally {
+      unmount()
+    }
+  })
+
+  // A paused transition holds its value and its time: a translate does not leave it anywhere that a later instant would show otherwise.
+  const paused = (mode: Mode) => {
+    const { renderer, unmount, events } = open("v3", mode)
+    try {
+      const pictures: string[] = []
+      const done = (label: string) => pictures.push(`${label} ${picture(renderer)}`)
+      move(renderer, 1)
+      tick(renderer, undefined)
+      const row = renderer.findByTestId("row-1").id
+      const running = renderer.getAnimations(row)
+      for (const animation of running) renderer.pauseAnimation(animation.id)
+      tick(renderer, undefined)
+      done("paused")
+      const before = counters(renderer)
+      for (let index = 0; index < 8; index++) {
+        tick(renderer, 2)
+        done("wheel while paused")
+      }
+      const after = counters(renderer)
+      return {
+        pictures,
+        events: [...events],
+        paused: running.length,
+        mismatches: renderer.getRetainedCounters().mismatches,
+        translated: after.translated - before.translated,
+        clock: after.clock - before.clock,
+      }
+    } finally {
+      unmount()
+    }
+  }
+
+  it("translates the wheel steps while a transition is paused, and shows what patching off and the translate off show", () => {
+    const on = paused("on")
+    expect(on.paused, "the hover started transitions to pause").toBeGreaterThanOrEqual(1)
+    sameAsOff(on, paused("patch-off"), "patching off")
+    sameAsOff(on, paused("translate-off"), "the translate off")
+    expect(on.mismatches).toBe(0)
+    if (!verifying) {
+      expect(on.translated, "a pause holds no step").toBeGreaterThanOrEqual(4)
+      expect(on.clock).toBe(0)
+    }
+  })
 
   const unpatchable = (renderer): Record<string, number> => JSON.parse(renderer.getPatchCounters().unpatchable)
 
+  // gpui asks OutsideClip of a root beyond the overscan the scroller keeps recorded, which a few dozen pixels of scroll do not reach.
+  const ROUNDS = 250
+
   // A wheel step with no run in the scroller is a translate: it moves the recordings of the rows without a build, and takes the row under the
   // pointer wholly out of the clip while its hover stays (a scroll does not recompute it). The pointer then moves off the row.
-  const leaves = (transition: boolean) => {
-    const { renderer, unmount } = open("v3", "on", { transition })
+  const leaves = (transition: boolean, mode: Mode = "on") => {
+    const { renderer, unmount, events } = open("v3", mode, { transition })
     try {
       move(renderer, 1)
       // The run of the hover ends, and the translate is back: the row is idle.
       for (let index = 0; index < 16; index++) tick(renderer, undefined)
       const scrolled = frames(renderer, () => {
-        for (let index = 0; index < 60; index++) {
+        for (let index = 0; index < ROUNDS; index++) {
           tick(renderer, 2)
           tick(renderer, undefined)
         }
@@ -759,19 +861,44 @@ describeNative("a row of a div scroller with a colour transition under the hover
         renderer.dispatchNativeEvents()
         renderer.drawFrame()
       })
-      return { scrolled, left, unpatchable: unpatchable(renderer), mismatches: renderer.getRetainedCounters().mismatches }
+
+      const shown = picture(renderer)
+      for (let index = 0; index < 16; index++) tick(renderer, undefined)
+      return { scrolled, left, shown, end: picture(renderer), events: [...events], unpatchable: unpatchable(renderer), mismatches: renderer.getRetainedCounters().mismatches }
     } finally {
       unmount()
     }
   }
 
-  unverified("patches the hover that leaves an idle row translated outside the clip", () => {
+  // The counts are those of a run without the verifier, which builds a frame that replays rows a second time and shows that one; the
+  // pictures and `mismatches` are checked in both.
+  it("patches the hover that leaves an idle row translated outside the clip", () => {
     const idle = leaves(false)
-    expect(idle.scrolled.translated, "the row is taken out of the clip by translates").toBeGreaterThanOrEqual(40)
-    expect(idle.left.patchedFrames, "the hover leaving the idle row is a patch").toBeGreaterThanOrEqual(1)
-    expect(idle.left.painted).toBe(0)
-    expect(idle.unpatchable["Hover:OutsideClip"] ?? 0).toBe(0)
     expect(idle.mismatches).toBe(0)
+    expect(idle.shown).toBe(leaves(false, "patch-off").shown)
+    if (!verifying) {
+      expect(idle.scrolled.translated, "the row is taken out of the clip by translates").toBeGreaterThanOrEqual(40)
+      expect(idle.left.patchedFrames, "the hover leaving the idle row is a patch").toBeGreaterThanOrEqual(1)
+      expect(idle.left.painted).toBe(0)
+      expect(idle.unpatchable["Hover:OutsideClip"] ?? 0).toBe(0)
+    }
+  })
+
+  // The row declares a transition the leave starts. The row is a box root, which gpui does not ask `OutsideClip` of (it may lay out again,
+  // `Window::lies_outside_its_clip`), so the leave and the ticks of its run are patches that paint the row where the scroll put it, outside
+  // the clip: the picture, the transitions and the log (`mismatches`) are those of patching off. The decline itself is the one of the
+  // smooth scroll above, whose rows are not box roots.
+  it("shows what patching off shows for the hover that leaves a transitioning row translated outside the clip", () => {
+    const runs = leaves(true)
+    expect(runs.mismatches).toBe(0)
+    const off = leaves(true, "patch-off")
+    expect(runs.shown).toBe(off.shown)
+    expect(runs.end).toBe(off.end)
+    expect(runs.events).toEqual(off.events)
+    if (!verifying) {
+      expect(runs.scrolled.translated, "the row is taken out of the clip by translates").toBeGreaterThanOrEqual(40)
+      expect(runs.left.patchedFrames, "the leave is a patch").toBeGreaterThanOrEqual(1)
+    }
   })
 
   const commitTo = (transition: boolean) => {
@@ -795,18 +922,22 @@ describeNative("a row of a div scroller with a colour transition under the hover
   }
 
   // The row the commit restyles is wholly outside the clip: an idle one (a row of the overdraw that data updates) is a patch, one that runs is not.
-  unverified("patches a commit to an idle row wholly outside the clip", () => {
+  it("patches a commit to an idle row wholly outside the clip", () => {
     const idle = commitTo(false)
-    expect(idle.committed.patchedFrames).toBe(1)
-    expect(idle.committed.painted).toBe(0)
-    expect(idle.unpatchable["Commit:OutsideClip"] ?? 0).toBe(0)
     expect(idle.mismatches).toBe(0)
+    if (!verifying) {
+      expect(idle.committed.patchedFrames).toBe(1)
+      expect(idle.committed.painted).toBe(0)
+      expect(idle.unpatchable["Commit:OutsideClip"] ?? 0).toBe(0)
+    }
   })
 
-  unverified("declines a commit to a row that runs wholly outside the clip", () => {
+  it("declines a commit to a row that runs wholly outside the clip", () => {
     const runs = commitTo(true)
-    expect(runs.unpatchable["Commit:OutsideClip"]).toBe(1)
-    expect(runs.committed.patchedFrames).toBe(0)
     expect(runs.mismatches).toBe(0)
+    if (!verifying) {
+      expect(runs.unpatchable["Commit:OutsideClip"]).toBe(1)
+      expect(runs.committed.patchedFrames).toBe(0)
+    }
   })
 })

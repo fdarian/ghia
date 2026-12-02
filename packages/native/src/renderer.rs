@@ -12092,7 +12092,9 @@ pub(crate) fn animate_style_at(
                 },
         };
     }
-    if transitioned.as_ref().is_some_and(|declared| declared.transitions.is_some()) {
+    // A paused transition holds its value over an instant that no clock moves, so it is no run that a recording of the element is
+    // wrong about later (`CssTransitions::moves`); the style it gives is still applied.
+    if transitioned.as_ref().is_some_and(|declared| declared.transitions.is_some()) && ctx.css_transitions.moves(id) {
         dynamic |= Dynamic::Transition as u8;
     }
     let declared_style = transitioned.as_ref().map(|declared| &*declared.style).or(input.base);
