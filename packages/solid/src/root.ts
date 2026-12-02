@@ -166,28 +166,34 @@ export function createRoot(
       detach()
       throw error
     }
-    renderer.setWindowKeyEvents?.(
-      // Always on: the Tab and Escape defaults run on the key event, and
-      // `window` listeners can be added at any time.
-      true,
-      true,
-      binding.windowKeyEventId
-    )
-    stopWindowEventListeners = syncWindowEventListeners(renderer)
-    stopElementSource = installElementSource(
-      renderer,
-      (id) => container.elements.get(id),
-      () => ({ html: container.html, head: container.head, body: container.body }),
-      solidNodeFactory
-    )
-    // Sent on every attach, so a remount without the option restores the default.
-    mutations.setKeyboardFocusDim(rootHandlers.keyboardFocusDim !== false)
-    selectionChange = syncWindowSelectionChange(
-      renderer,
-      binding.windowSelectionEventId,
-      () => Boolean(rootHandlers.onSelectionChange) || selectionListeners.size > 0
-    )
-    syncAppearance()
+    // Detaching also gives up the document's pre-render elements this root took, so the next root has them.
+    try {
+      renderer.setWindowKeyEvents?.(
+        // Always on: the Tab and Escape defaults run on the key event, and
+        // `window` listeners can be added at any time.
+        true,
+        true,
+        binding.windowKeyEventId
+      )
+      stopWindowEventListeners = syncWindowEventListeners(renderer)
+      stopElementSource = installElementSource(
+        renderer,
+        (id) => container.elements.get(id),
+        () => ({ html: container.html, head: container.head, body: container.body }),
+        solidNodeFactory
+      )
+      // Sent on every attach, so a remount without the option restores the default.
+      mutations.setKeyboardFocusDim(rootHandlers.keyboardFocusDim !== false)
+      selectionChange = syncWindowSelectionChange(
+        renderer,
+        binding.windowSelectionEventId,
+        () => Boolean(rootHandlers.onSelectionChange) || selectionListeners.size > 0
+      )
+      syncAppearance()
+    } catch (error) {
+      detach()
+      throw error
+    }
   }
 
   const detach = () => {

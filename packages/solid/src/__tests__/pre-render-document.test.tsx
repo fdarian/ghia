@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it } from "vitest"
 import type { JSX } from "solid-js"
 import { document, documentOf, getComputedStyle } from "@ghia/native/host"
 import { clearImportedStyles, updateStyle } from "@ghia/native/imported-styles"
-import { createTestRoot, hasNativeTestRenderer, type TestRoot } from "../testing.js"
+import { createRoot } from "../root.js"
+import { createTestRoot, hasNativeTestRenderer, TestRenderer, type TestRoot } from "../testing.js"
 
 describe.skipIf(!hasNativeTestRenderer)("the document written before the first root, in Solid", () => {
   const roots: TestRoot[] = []
@@ -292,5 +293,20 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     mount()
     expect(document.documentElement).toBe(second)
     expect(document.documentElement.getAttribute("class")).toBe("light")
+  })
+
+  it("gives the elements up when the root that took them fails to start, and the next root has them", () => {
+    const html = document.documentElement
+    const failing = new TestRenderer({ width: 400, height: 300 })
+    failing.setWindowKeyEvents = () => {
+      throw new Error("refused")
+    }
+    expect(() => createRoot(failing)).toThrow("refused")
+    failing.dispose()
+    const fresh = document.documentElement
+    expect(fresh).not.toBe(html)
+    expect(fresh.parentNode).toBe(document)
+    mount()
+    expect(document.documentElement).toBe(fresh)
   })
 })

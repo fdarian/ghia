@@ -33,7 +33,7 @@ const factories: Map<string, PreRenderNodeFactory> = (() => {
   return created
 })()
 
-type PreRender = { adapter: string; elements: DocumentElements }
+type PreRender = { adapter: string; elements: DocumentElements; claimed: boolean }
 
 /** By document: made on the first read while the document has no root, and kept until the adapter's root mounts them. */
 const made = new WeakMap<object, PreRender>()
@@ -75,14 +75,25 @@ export function preRenderDocumentElements(document: Document, mayMake: boolean):
   const [adapter, factory] = [...factories][0]
   const elements = factory.createDocumentElements(document)
   adoptSubtree(elements.html as Node, document)
-  made.set(document, { adapter, elements })
+  made.set(document, { adapter, elements, claimed: false })
   return elements
 }
 
-/** The elements `document` has while it has no root, if `adapter` made them. */
-export function preRenderDocumentElementsOf(document: Document, adapter: string): DocumentElements | undefined {
+/**
+ * The elements `document` has while it has no root, if `adapter` made them, for the root that mounts them.
+ * The document keeps answering with them until `releasePreRenderDocumentElements`, but they are the
+ * claiming root's now: if it fails before it is installed, `releaseClaimedPreRenderDocumentElements` drops them.
+ */
+export function claimPreRenderDocumentElements(document: Document, adapter: string): DocumentElements | undefined {
   const known = made.get(document)
-  return known !== undefined && known.adapter === adapter ? known.elements : undefined
+  if (known === undefined || known.adapter !== adapter) return undefined
+  known.claimed = true
+  return known.elements
+}
+
+/** The root that claimed the document's elements is gone without being installed: they are bound to it, so the document makes new ones. */
+export function releaseClaimedPreRenderDocumentElements(document: Document): void {
+  if (made.get(document)?.claimed) made.delete(document)
 }
 
 /** A root of the document's window is mounted: the next time it has none, it makes new ones. */

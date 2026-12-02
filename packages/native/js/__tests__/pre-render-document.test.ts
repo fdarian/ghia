@@ -9,6 +9,7 @@ import { defineDomMembers } from "../dom-members.js"
 import { registerNodeFactory, type PreRenderNodeFactory } from "../dom/pre-render-document.js"
 import { document, documentOf, installElementSource, takePreRenderDocumentElements, type DocumentElements } from "../events/window-target.js"
 import type { NativeRenderer } from "../host.js"
+import { createRendererState } from "../renderer-state.js"
 import "../dom-globals.js"
 
 /** An element kept the way an adapter keeps one: it has no window until a root mounts it, and `top` is the document the tree it is in is in. */
@@ -205,6 +206,30 @@ describe("the document before a root", () => {
       expect(otherHtml).not.toBe(html)
       expect(otherHtml.parentNode).toBe(other)
       expect(takePreRenderDocumentElements(second, "fake")?.html).toBe(otherHtml)
+      expect(document.documentElement).toBe(html)
+    })
+
+    it("gives the claimed elements up when the root that took them is detached before it is installed, and hands them to the next root", () => {
+      register("fake")
+      const renderer = {} as NativeRenderer
+      const html = document.documentElement
+      const binding = createRendererState(renderer).attach()
+      expect(takePreRenderDocumentElements(renderer, "fake")?.html).toBe(html)
+      expect(binding.detach()).toBe(true)
+      const fresh = document.documentElement
+      expect(fresh).not.toBe(html)
+      expect(fresh.parentNode).toBe(document)
+      const second = createRendererState(renderer).attach()
+      expect(takePreRenderDocumentElements(renderer, "fake")?.html).toBe(fresh)
+      cleanups.push(mountRoot(renderer, takePreRenderDocumentElements(renderer, "fake") as DocumentElements))
+      second.detach()
+    })
+
+    it("keeps what the document made when a root that took nothing is detached", () => {
+      register("fake")
+      const renderer = {} as NativeRenderer
+      const html = document.documentElement
+      createRendererState(renderer).attach().detach()
       expect(document.documentElement).toBe(html)
     })
 

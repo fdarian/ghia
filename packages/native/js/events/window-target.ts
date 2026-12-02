@@ -26,7 +26,7 @@ import { createSelection, holdsNodeSelection, type Selection } from "../dom/sele
 import { bumpTreeVersion } from "../dom/tree-version.js"
 import {
   preRenderDocumentElements,
-  preRenderDocumentElementsOf,
+  claimPreRenderDocumentElements,
   registeredNodeFactory,
   releasePreRenderDocumentElements,
 } from "../dom/pre-render-document.js"
@@ -778,10 +778,11 @@ export function installElementSource(
  * its window's document has before the root (what `document.documentElement` answered, with everything
  * written into them), if `adapter` made them, else `undefined` and the adapter makes new ones. The
  * adapter mounts them as the root's own and then calls `installElementSource`, which ends their
- * time as the document's: until then the document answers with them.
+ * time as the document's: until then the document answers with them. A root that is detached
+ * before it is installed gives them up, and the window's document makes new ones.
  */
 export function takePreRenderDocumentElements(renderer: NativeRenderer, adapter: string): DocumentElements | undefined {
-  return preRenderDocumentElementsOf(windowOf(renderer).document as unknown as Document, adapter)
+  return claimPreRenderDocumentElements(windowOf(renderer).document as unknown as Document, adapter)
 }
 
 /**
