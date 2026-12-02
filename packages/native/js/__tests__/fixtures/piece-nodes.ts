@@ -1,4 +1,4 @@
-import { defineDomMembers } from "../../dom-members.js"
+import { defineDomMembers, defineWindowHandlerMembers } from "../../dom-members.js"
 import { defineScrollMembers } from "../../scroll.js"
 import { DOM_BINDING, HTMLElement, Text, type ElementBinding, type Node, type NodeRoot, type TextBinding } from "../../dom/nodes.js"
 import { crossRootError } from "../../dom/tree-mutation.js"
@@ -19,6 +19,7 @@ export class Piece extends HTMLElement {
 
   constructor(readonly type: string) {
     super()
+    defineWindowHandlerMembers(this, type)
   }
 
   [DOM_BINDING](): ElementBinding {

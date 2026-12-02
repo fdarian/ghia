@@ -130,7 +130,7 @@ export function open(): Page {
     flushMutations: () => {},
   }
   for (const [piece, id] of [[html, HTML], [body, BODY], [scroller, SCROLLER]] as const) {
-    piece.listeners.attach({ eventHandlers: binding.eventHandlers, renderer: mutations, elementId: id })
+    piece.listeners.attach({ eventHandlers: binding.eventHandlers, renderer: mutations }, id)
   }
   for (let frame = 0; frame < 2; frame++) renderer.flush()
   const send = (ops: Op[]) => renderer.applyBatch(encodeWireBatchForTest(ops))
@@ -151,7 +151,7 @@ export function open(): Page {
       parent.kids.push(piece)
       piece.root = root
       ids.set(id, piece)
-      piece.listeners.attach({ eventHandlers: binding.eventHandlers, renderer: mutations, elementId: id })
+      piece.listeners.attach({ eventHandlers: binding.eventHandlers, renderer: mutations }, id)
       return piece
     },
     move(id, parentId) {
