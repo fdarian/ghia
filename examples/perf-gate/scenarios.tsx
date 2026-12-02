@@ -318,8 +318,10 @@ function patchOutcome(session: Session): { patchedFrames: number; unpatchable: R
 
 /** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour.
  *  `wholeFrames` are the reasons a section that is drawn whole today gives (`patch.unpatchable`): the span must patch none of
- *  its frames and count one of them for every one, so a recording that accepts the counts of a patched section cannot pass. */
-function idiomHover(name: string, section: SectionName, transitions: boolean, wholeFrames?: string[]): Scenario {
+ *  its frames and count one of them for every one, so a recording that accepts the counts of a patched section cannot pass.
+ *  `'patched'` is the opposite for a section that is patched and could regress to whole frames with its counts re-recorded: every
+ *  crossing is a patched frame at least and none is declined. */
+function idiomHover(name: string, section: SectionName, transitions: boolean, wholeFrames?: string[] | 'patched'): Scenario {
   return {
     name,
     fixture: { name: 'hover-idioms' },
@@ -345,7 +347,13 @@ function idiomHover(name: string, section: SectionName, transitions: boolean, wh
           }
         },
         verify() {
-          if (wholeFrames !== undefined) {
+          if (wholeFrames === 'patched') {
+            const outcome = patchOutcome(session)
+            const patched = outcome.patchedFrames - outcomeBefore.patchedFrames
+            if (patched < STEPS) throw new Error(`${name}: ${patched} frames of the span were patched, expected at least ${STEPS}`)
+            const declined = Object.entries(outcome.unpatchable).filter(([reason, count]) => count !== (outcomeBefore.unpatchable[reason] ?? 0))
+            if (declined.length > 0) throw new Error(`${name}: frames were built whole: ${JSON.stringify(declined)}`)
+          } else if (wholeFrames !== undefined) {
             const outcome = patchOutcome(session)
             if (outcome.patchedFrames !== outcomeBefore.patchedFrames) {
               throw new Error(`${name}: ${outcome.patchedFrames - outcomeBefore.patchedFrames} frames of the span were patched, expected none`)
@@ -504,9 +512,8 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-table-row', 'table-row', false),
   idiomHover('hover-row-transition-child', 'row-transition-child', false),
   idiomHover('hover-transition-colors-var', 'transition-colors-var', true),
-  // A crossing that starts a run in a row of the scroller is declined (`RunningInScroller`); one that finds the run of the crossing before it
-  // is `Outside`: a root in a `div` scroller is not recorded while a run is in it.
-  idiomHover('hover-scroller-transition', 'scroller-transition', true, ['RunningInScroller', 'Outside']),
+  // The rows of a `div` scroller run a colour transition: a crossing is a patched frame, and so is each tick of the run it starts.
+  idiomHover('hover-scroller-transition', 'scroller-transition', true, 'patched'),
   idiomHover('hover-state-variants', 'state-variants', false, ['Hover']),
   plainPage('scroll-feed', 'feed', ['divider', 'wrapper'], 0),
   plainPage('scroll-chat', 'chat', [], 200),
