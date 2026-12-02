@@ -102,7 +102,7 @@ function createElementRoot(
   element: Instance,
   options: Pick<RootEventHandlers, "onUncaughtError">
 ): Root {
-  // A stand-in element (the body of a closed window) or another adapter's element is no host instance: it has no window to mount in.
+  // The body of a window with no root is a pre-render element (a JS-only stand-in when no adapter is loaded), and another adapter's element is no host instance: neither is mounted in a window.
   if (!isHostInstance(element) || !stateFor(element).mounted || !element.isConnected) {
     throw new TypeError("createRoot(container) needs an element in the tree of a window with a mounted root")
   }

@@ -166,7 +166,8 @@ export function createRoot(
       detach()
       throw error
     }
-    // Detaching also gives up the document's pre-render elements this root took, so the next root has them.
+    // Detaching also gives up the document's pre-render elements this root took: the next root gets new ones if this one had
+    // bound them, else the same ones, with what the entry wrote.
     try {
       renderer.setWindowKeyEvents?.(
         // Always on: the Tab and Escape defaults run on the key event, and
