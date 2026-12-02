@@ -13,14 +13,16 @@ function setup() {
   const native: Array<[number, string, boolean]> = []
   const make = (id: number) => {
     const listeners = new ElementListeners()
-    listeners.attach({
-      eventHandlers,
-      elementId: id,
-      renderer: {
-        setEventListener: (element, type, on) => native.push([element, type, on]),
-        flushMutations() {},
+    listeners.attach(
+      {
+        eventHandlers,
+        renderer: {
+          setEventListener: (element, type, on) => native.push([element, type, on]),
+          flushMutations() {},
+        },
       },
-    })
+      id
+    )
     return listeners
   }
   const dispatch = (type: string, path = [CHILD, PARENT]) => {
@@ -31,6 +33,40 @@ function setup() {
 }
 
 describe("ElementListeners", () => {
+  it("dispatches to each element's own id when elements share one sink", () => {
+    const eventHandlers: EventHandlerMap = new Map()
+    const native: Array<[number, string, boolean]> = []
+    const sink = {
+      eventHandlers,
+      renderer: {
+        setEventListener: (element: number, type: string, on: boolean) => native.push([element, type, on]),
+        flushMutations() {},
+      },
+    }
+    const parent = new ElementListeners()
+    const child = new ElementListeners()
+    parent.attach(sink, PARENT)
+    child.attach(sink, CHILD)
+    const calls: string[] = []
+    parent.addEventListener("click", () => calls.push("parent"))
+    child.addEventListener("click", () => calls.push("child"))
+    expect(native).toEqual([
+      [PARENT, "click", true],
+      [CHILD, "click", true],
+    ])
+    expect(eventHandlers.get(PARENT)?.has("click")).toBe(true)
+    expect(eventHandlers.get(CHILD)?.has("click")).toBe(true)
+    child.detach()
+    child.addEventListener("click", () => calls.push("detached"))
+    expect(native).toHaveLength(2)
+    dispatchDomEvent({ eventHandlers, elementById: (id) => elements.get(id) }, {
+      elementId: PARENT,
+      eventType: "click",
+      path: [PARENT],
+    } as EventPayload)
+    expect(calls).toEqual(["parent"])
+  })
+
   it("keeps a lone prop as the handler itself", () => {
     const { eventHandlers, make } = setup()
     const listeners = make(CHILD)
@@ -214,14 +250,16 @@ describe("ElementListeners", () => {
     listeners.setProp("click", () => calls.push("prop"))
     listeners.addEventListener("click", () => calls.push("listener"))
     expect(eventHandlers.size).toBe(0)
-    listeners.attach({
-      eventHandlers,
-      elementId: CHILD,
-      renderer: {
-        setEventListener: (element, type, on) => native.push([element, type, on]),
-        flushMutations() {},
+    listeners.attach(
+      {
+        eventHandlers,
+        renderer: {
+          setEventListener: (element, type, on) => native.push([element, type, on]),
+          flushMutations() {},
+        },
       },
-    })
+      CHILD
+    )
     dispatch("click")
     expect(calls).toEqual(["prop", "listener"])
     listeners.detach()

@@ -27,11 +27,10 @@ export interface ElementListenerOptions {
   signal?: AbortSignal
 }
 
-/** Where the lists of one element register: the root's handler map and the native side. */
+/** Where the lists of the elements of one root register: its handler map and the native side. A host makes one per root and shares it. */
 export interface ListenerSink {
   readonly eventHandlers: EventHandlerMap
   readonly renderer: Pick<MutationRenderer, "setEventListener" | "flushMutations">
-  readonly elementId: number
 }
 
 type Entry =
@@ -84,16 +83,20 @@ function same(entry: Entry, listener: ElementEventListener): boolean {
 export class ElementListeners {
   readonly #slots = new Map<string, Slot>()
   #sink: ListenerSink | undefined
+  #elementId: number | undefined
 
   /** The element now exists natively: registers every type that has an entry. */
-  attach(sink: ListenerSink): void {
+  attach(sink: ListenerSink, elementId: number): void {
     this.#sink = sink
-    for (const key of this.#slots.keys()) this.#sync(key)
+    this.#elementId = elementId
+    // An element with no entry is most of them, and iterating an empty map still allocates its iterator.
+    if (this.#slots.size > 0) for (const key of this.#slots.keys()) this.#sync(key)
   }
 
   /** The element is gone natively, and its handlers with it. */
   detach(): void {
     this.#sink = undefined
+    this.#elementId = undefined
   }
 
   /**
@@ -205,12 +208,14 @@ export class ElementListeners {
   #sync(key: string): void {
     const sink = this.#sink
     if (!sink) return
+    const elementId = this.#elementId
+    if (elementId === undefined) throw new Error("an attached ElementListeners has no element id")
     const slot = this.#slots.get(key)
     if (slot === undefined) {
-      unregisterEventListener(sink.eventHandlers, sink.renderer, sink.elementId, key)
+      unregisterEventListener(sink.eventHandlers, sink.renderer, elementId, key)
       return
     }
-    registerEventListener(sink.eventHandlers, sink.renderer, sink.elementId, key, this.#handlerOf(key, slot))
+    registerEventListener(sink.eventHandlers, sink.renderer, elementId, key, this.#handlerOf(key, slot))
   }
 
   #handlerOf(key: string, slot: Slot): HostEventHandler {
