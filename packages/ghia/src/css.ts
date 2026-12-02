@@ -4,6 +4,10 @@ import { isCSSRequest, type Plugin, type ResolvedConfig, type Rolldown } from "v
 import { inlineDevFontUrls } from "./font-urls.js"
 
 const STYLES_MODULE = "@ghia/native/imported-styles"
+// A CSS file inside a package that cannot see `@ghia/native` (a strict pnpm layout) would not resolve the bare import from its own
+// location; a virtual module resolves it from the app's root instead, like `virtual:ghia/app-id` does for the entry.
+const DEV_STYLES_MODULE = "virtual:ghia/imported-styles"
+const RESOLVED_PREFIX = "\0"
 
 /** The requests whose result is not a stylesheet to apply: Vite turns them into a string, a URL or a Worker, or serves them as plain CSS text. */
 const NOT_A_SHEET = /[?&](?:inline|raw|url|worker|sharedworker|direct)\b|[?&]commonjs-proxy/
@@ -47,6 +51,16 @@ export function cssPlugins(environmentName: string): [Plugin, Plugin, Plugin] {
     enforce: "post",
     apply: "serve",
     applyToEnvironment,
+    resolveId: {
+      // Vite's own resolver runs before ordinary plugins, and it must not see this id.
+      order: "pre",
+      handler(id) {
+        if (id === DEV_STYLES_MODULE) return RESOLVED_PREFIX + id
+      },
+    },
+    load(id) {
+      if (id === RESOLVED_PREFIX + DEV_STYLES_MODULE) return `export { updateStyle, removeStyle } from ${JSON.stringify(STYLES_MODULE)}`
+    },
     transform: {
       handler(code, id) {
         if (!isImportedStyle(id)) return
@@ -61,7 +75,7 @@ export function cssPlugins(environmentName: string): [Plugin, Plugin, Plugin] {
         const idJson = JSON.stringify(id)
         return {
           code: `${code}
-import { updateStyle as __ghia_updateStyle, removeStyle as __ghia_removeStyle } from ${JSON.stringify(STYLES_MODULE)}
+import { updateStyle as __ghia_updateStyle, removeStyle as __ghia_removeStyle } from ${JSON.stringify(DEV_STYLES_MODULE)}
 __ghia_updateStyle(${idJson}, ${JSON.stringify(css)})
 if (import.meta.hot) {
   ${hot}import.meta.hot.prune(() => __ghia_removeStyle(${idJson}))
