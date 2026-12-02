@@ -116,14 +116,15 @@ export function readScrollMetrics(renderer: NativeRenderer, id: number): ScrollM
 /**
  * Where the element is scrolled to, `scrollLeft` and `scrollTop` in one read of native's scroll handle: it queues
  * nothing and lays nothing out, so what it answers is the offset the last frame left. `scrollTop` and the other
- * metrics are `readScrollMetrics`, which are never stale.
+ * metrics are `readScrollMetrics`, which are never stale. `null` when native has no scroll handle for the element (it is
+ * not a scroll container, or its window is not there), which is not a position.
  */
-export function readScrollOffset(renderer: NativeRenderer, id: number): { left: number; top: number } {
+export function readScrollOffset(renderer: NativeRenderer, id: number): { left: number; top: number } | null {
   if (!renderer.getScrollOffset) {
     throw new Error("This renderer cannot read a scroll offset")
   }
   const offset = renderer.getScrollOffset(id)
-  return offset === null ? { left: 0, top: 0 } : { left: offset[0], top: offset[1] }
+  return offset === null ? null : { left: offset[0], top: offset[1] }
 }
 
 function scrollToOptions(
@@ -172,7 +173,7 @@ export const SCROLL_OFFSET: unique symbol = Symbol.for("@ghia/native/scroll-offs
 
 /** The members a host element exposes next to `scrollIntoView`. */
 export interface ScrollableElement {
-  [SCROLL_OFFSET](): { left: number; top: number }
+  [SCROLL_OFFSET](): { left: number; top: number } | null
   scrollTop: number
   scrollLeft: number
   readonly scrollWidth: number

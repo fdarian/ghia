@@ -27,7 +27,7 @@ export type WindowViewport = {
   scrollX(window: GpuixWindow): number
   scrollY(window: GpuixWindow): number
   /** Both axes of where the viewport is scrolled to, from native's handle without a layout: what `window.scrollX` and `scrollY` read after a forced one. */
-  scrollOffset(window: GpuixWindow): { left: number; top: number }
+  scrollOffset(window: GpuixWindow): { left: number; top: number } | null
 }
 
 /** What a window does that reaches outside it (opens, closes, asks the platform): `window-lifecycle.ts` and `window-open.ts`. */
@@ -363,8 +363,8 @@ export class GpuixWindow extends Window {
     return hooks().viewport.scrollY(this)
   }
 
-  /** @internal Where the viewport is scrolled to, both axes in one read that draws nothing: for the history entry that saves it. */
-  get scrollOffset(): { left: number; top: number } {
+  /** @internal Where the viewport is scrolled to, both axes in one read that draws nothing: for the history entry that saves it. `null` while the viewport has no scroller to ask. */
+  get scrollOffset(): { left: number; top: number } | null {
     return hooks().viewport.scrollOffset(this)
   }
 

@@ -204,6 +204,24 @@ describe.skipIf(!hasNativeTestRenderer)("history.scrollRestoration", () => {
     }
   })
 
+  it("an entry left while the viewport has no scroll handle keeps the position it had, not 0", async () => {
+    const page = open()
+    try {
+      scrollTo(page, 200)
+      history.replaceState(null, "", "/a2")
+      const real = page.renderer.getScrollOffset.bind(page.renderer)
+      page.renderer.getScrollOffset = () => null
+      history.pushState(null, "", "/b")
+      page.renderer.getScrollOffset = real
+
+      scrollTo(page, 300)
+      await go(page, -1)
+      expect(offset(page)).toBe(200)
+    } finally {
+      page.detach()
+    }
+  })
+
   it("keeps the position of an entry replaceState replaces", async () => {
     const page = open()
     try {
