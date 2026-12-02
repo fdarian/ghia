@@ -64,6 +64,7 @@ const OCCLUDED_REPORT = JSON.stringify({
   handled: 0,
   keys: [],
   idleWakesAfter: 0,
+  idleWakesLater: 0,
   maxFramesInOneTick: 0,
   maxFramesInOneFrameCall: 0,
 })
@@ -188,7 +189,7 @@ describe("frame loop", () => {
       const report = JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "")
       console.log(`post -> wake -> handler latencies: ${JSON.stringify(report.kinds)}`)
 
-      // #77: an idle window gets no wakes.
+      // #77: an idle window gets no wakes (the window is long idle here: its one wake to release drawables has passed).
       expect(report.idleWakes).toBe(0)
       for (const kind of ["keyDown", "mouseMove", "click", "scroll"]) {
         const measured = report.kinds[kind]
@@ -232,6 +233,8 @@ describe("frame loop", () => {
       handled: number
       keys: KeyFrame[]
       idleWakesAfter: number
+      // The wakes over 3 s more of idleness, after the one the trim made.
+      idleWakesLater: number
       // The most frames any one tick or frame call painted after the first key's (cold) tick.
       maxFramesInOneTick: number
       maxFramesInOneFrameCall: number
@@ -387,8 +390,12 @@ describe("frame loop", () => {
         "await quietFor(300, 300)",
         "const idleFrom = wakes",
         "await watchedSleep(2000)",
+        "const idleWakesAfter = wakes - idleFrom",
+        "const laterFrom = wakes",
+        "await watchedSleep(3000)",
+        "const idleWakesLater = wakes - laterFrom",
         "const windowStable = !statusChanged && windowStatus() === statusAtStart && strayInput === 0",
-        "console.log(JSON.stringify({ windowVisible, windowStable, strayInput, idleWakes, handled, keys, idleWakesAfter: wakes - idleFrom, maxFramesInOneTick, maxFramesInOneFrameCall }))",
+        "console.log(JSON.stringify({ windowVisible, windowStable, strayInput, idleWakes, handled, keys, idleWakesAfter, idleWakesLater, maxFramesInOneTick, maxFramesInOneFrameCall }))",
         "process.exit(0)",
       ].join("\n")
       const env = { ...process.env }
@@ -415,9 +422,11 @@ describe("frame loop", () => {
         // The tick only pumps, so the frame call drew the frame of nearly every key; a key's own tick is
         // the exception when a vsync stepped the window inside it.
         expect(report.keys.filter((key) => key.frameCallStepped).length).toBeGreaterThan(keyCount / 2)
-        // The link stops after two idle steps and the script waited for them, so a window nothing else
-        // touched (windowStable) gets no wake now: #77, an idle window is not woken.
-        expect(report.idleWakesAfter).toBe(0)
+        // The link stops after two idle steps and the script waited for them. A window nothing else touched
+        // (windowStable) is woken once more, 1 s after its last present, to give back its spare drawables
+        // (`set_release_idle_drawables`), and never again until the next frame.
+        expect(report.idleWakesAfter).toBe(1)
+        expect(report.idleWakesLater).toBe(0)
         // No double draw: a tick that stepped a link and the frame call after it draw at most one frame each.
         expect(report.maxFramesInOneTick).toBeLessThanOrEqual(1)
         expect(report.maxFramesInOneFrameCall).toBeLessThanOrEqual(1)
@@ -434,8 +443,9 @@ describe("frame loop", () => {
         expect(report.handled).toBe(keyCount)
         // A vsync inside a long tick steps the window there, so not every key is late, but some are.
         expect(report.keys.some((key) => key.drawnByEndOfKeyFrame === 0 && key.drawnByLaterSteps !== null && key.drawnByLaterSteps > 0)).toBe(true)
-        // The same for the link that drew the frames: it stops after its idle steps.
-        expect(report.idleWakesAfter).toBe(0)
+        // The same for the link that drew the frames: it stops after its idle steps, and the trim wakes once.
+        expect(report.idleWakesAfter).toBe(1)
+        expect(report.idleWakesLater).toBe(0)
       },
       120_000,
     )
@@ -456,7 +466,8 @@ describe("frame loop", () => {
         }
         // A vsync that wakes the loop in the tick right after the commit steps the window there instead.
         expect(report.keys.filter((key) => key.frameCallStepped).length).toBeGreaterThan(keyCount / 2)
-        expect(report.idleWakesAfter).toBe(0)
+        expect(report.idleWakesAfter).toBe(1)
+        expect(report.idleWakesLater).toBe(0)
         expect(report.maxFramesInOneFrameCall).toBeLessThanOrEqual(1)
       },
       120_000,

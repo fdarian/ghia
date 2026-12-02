@@ -121,7 +121,7 @@ AppKit events are only drained inside `tick()`, and a 100 ms fallback timer tick
   callback passes `None`. A wake that arrives while one is still pending, or while `tick()` runs, is dropped. `tick()`
   stays non-blocking: it clears `pending` and calls `run_loop_pumped()` on every path. `startFrameLoop`
   (`packages/native/js/runtime.ts`) schedules `tick()` from the callback and arms no fallback timer on the wake path
-  (an idle window arms no timer and gets no wakes). `frameMs` opts into the timer loop, and Windows and Linux use it,
+  (an idle window arms no timer and gets no wakes but one: see [below](#the-idle-drawable-wake)). `frameMs` opts into the timer loop, and Windows and Linux use it,
   because only macOS has a display link in GPUI's path.
 - **The display link runs on frame demand.** `MacWindow` implements `schedule_frame` and `frame_waker`, which start the
   link for a visible window; it stops after `IDLE_STEPS_BEFORE_STOP` = 2 steps in which nobody asked for a frame (about
@@ -196,6 +196,18 @@ about 9.5% on a fresh profile, which is not frame production).
   after the first present when the startup frames are slow. Each poll is main-queue work and wakes JS, so a few seconds
   after launch cost extra ticks (it still wakes JS about 2.5 s and 5.3 s after start).
 
+
+### The idle-drawable wake
+
+An idle window wakes once, 1 s after its last present, and never again until the next frame. A window sets
+`Window::set_release_idle_drawables(true)` (`window_set::release_idle_drawables`), and gpui then arms one check on the
+main queue a second after a presented frame if none is queued; if a frame was presented since, the check queues itself
+again for a second after that frame, otherwise it trims the `CAMetalLayer`'s spare drawables (about 8 MiB at 1280 x 800,
+1x, [syncing-upstream.md](syncing-upstream.md#engine-patches-we-carry)) and is not armed again. That main-queue block is
+a run-loop wake like any other, so `tick()` runs once for it and the loop goes quiet. There is no timer: a window that
+presents nothing costs one wake after a burst. The #77 rule ("an idle window gets no wakes") holds from then on, and the
+"frame of a key for an idle window" tests in `packages/react/src/__tests__/events.test.tsx` count it exactly: 1 wake
+after the last key, 0 over 3 s more.
 ### Input to an idle window (#93)
 
 With only the watch, an idle window did not wake on input: a key down, a mouse move, a click or a scroll sat in AppKit's
@@ -272,7 +284,7 @@ hook is the platform's, one per process. Both are shared:
   one's iteration is already queued shares it instead of ticking twice, and one that joins an idle loop is ticked although
   nothing wakes an idle platform for it; `frameMs` is the first renderer's, and the loop is the wake loop or the timer loop for all.
 - **One wake.** `setFrameWakeCallback` is installed on one renderer at a time, and the loop moves it to the next renderer when
-  that one leaves, so an idle app still gets no timer and no wakes. In Rust the hook is the entry list of `shared_wake.rs`:
+  that one leaves, so an idle app still gets no timer and no wakes beyond [the one](#the-idle-drawable-wake) each window makes after its last present. In Rust the hook is the entry list of `shared_wake.rs`:
   `FrameWake::install` adds the renderer's callback and never replaces another's, `clear` removes its own, the watch stops with
   the last entry, and `pending` is one flag, ended by any renderer's `tick()`. (`GpuixRenderer`'s drop used to clear the hook for
   the whole process.)

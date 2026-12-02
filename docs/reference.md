@@ -1698,8 +1698,9 @@ work, instead of polling every 8 ms: a block on the main queue (which includes a
 display-link frame step), a run-loop timer or an input event (AppKit's event
 thread posts to the main queue, because nothing else wakes a main run loop that
 JavaScript's event loop owns). The display link
-runs only while a window asks for frames, so an idle window gets no wakes and
-arms no timer. Each tick drains only ready AppKit events and Core Foundation
+runs only while a window asks for frames, so an idle window arms no timer and
+gets one wake, a second after its last frame, to release spare drawables, and no
+more until it draws again. Each tick drains only ready AppKit events and Core Foundation
 sources, then returns without blocking JavaScript I/O. Wakes coalesce while
 JavaScript is busy, and work that arrived meanwhile wakes the next tick. Input
 wakes JavaScript as it arrives, once per batch of events, not at the next vsync.
