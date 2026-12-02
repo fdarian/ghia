@@ -336,6 +336,12 @@ export default defineConfig({
     },
     TIMEOUT_MS * 2
   )
+  function inlineMapText(code: string): string {
+    const encoded = /\/\/# sourceMappingURL=data:application\/json;(?:charset=utf-8;)?base64,(\S+)\s*$/.exec(code)?.[1]
+    if (encoded === undefined) throw new Error(`the chunk has no inline source map:\n${code}`)
+    return Buffer.from(encoded, "base64").toString("utf8")
+  }
+
   for (const sourcemap of ["true", '"inline"']) {
     test(
       `keeps the lines of the source map on the code they came from with sourcemap: ${sourcemap}`,
@@ -354,9 +360,7 @@ export default defineConfig({
         await runToExit(["bun", CLI, "build", "--no-compile"], appDir)
 
         const code = readFileSync(join(appDir, "dist", "main.js"), "utf8")
-        const inlineMap = /\/\/# sourceMappingURL=data:application\/json;(?:charset=utf-8;)?base64,(\S+)\s*$/.exec(code)?.[1]
-        if (sourcemap === '"inline"' && inlineMap === undefined) throw new Error(`the chunk has no inline source map:\n${code}`)
-        const mapText = sourcemap === "true" ? readFileSync(join(appDir, "dist", "main.js.map"), "utf8") : Buffer.from(inlineMap ?? "", "base64").toString("utf8")
+        const mapText = sourcemap === "true" ? readFileSync(join(appDir, "dist", "main.js.map"), "utf8") : inlineMapText(code)
         const map = JSON.parse(mapText) as { mappings: string }
         const generatedLine = code.split("\n").findIndex((line) => line.includes('console.log("CSS_ENTRY_RUN")'))
         const original = readFileSync(join(appDir, "main.ts"), "utf8").split("\n")
