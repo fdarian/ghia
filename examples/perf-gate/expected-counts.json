@@ -1782,6 +1782,14 @@
       "hover-transition": {
         "frameWork.paintedPrimitives": 5918,
         "frameWork.replayedPrimitives": 0
+      },
+      "scroll-feed": {
+        "frameWork.paintedPrimitives": 7257,
+        "frameWork.replayedPrimitives": 18692
+      },
+      "scroll-chat": {
+        "frameWork.paintedPrimitives": 26647,
+        "frameWork.replayedPrimitives": 185661
       }
     },
     "27.2.1": {
