@@ -427,8 +427,8 @@ impl WindowBounds {
 
     /// Moves the boxes of the roots `roots` by `shift`: the replays that put them back are further
     /// by it, and the boxes that the frame wrote (a root that was built) are moved where they are
-    /// kept. `ids` are the elements the roots wrote.
-    fn shift(&mut self, ids: &[u64], held: &FxHashSet<u64>, shift: Point<Pixels>) {
+    /// kept. The tape of the root says which elements it wrote.
+    fn shift(&mut self, tape: &crate::tape::Tape, held: &FxHashSet<u64>, shift: Point<Pixels>) {
         let frame = self.frame;
         let moved = |live: &mut FxHashMap<u64, Point<Pixels>>| {
             for list in held {
@@ -441,12 +441,12 @@ impl WindowBounds {
         if let Some(kept) = self.kept.as_mut() {
             moved(&mut kept.live);
         }
-        for id in ids {
-            let Some(stored) = self.boxes.get_mut(id) else { continue };
+        tape.each(crate::tape::Kind::Bounds, &mut |data, _| {
+            let Some(stored) = self.boxes.get_mut(&id_of_bounds_write(data)) else { return };
             if stored.frame == frame && stored.recorded.as_ref().is_some_and(|(_, list)| held.contains(list)) {
                 stored.bounds = stored.bounds.translated(shift);
             }
-        }
+        });
     }
 
     /// Moves the boxes of `ids` that the frame shown wrote: the elements between a scroller and the roots a frame moved from their
@@ -590,11 +590,11 @@ pub(crate) fn id_of_bounds_write(data: &dyn std::any::Any) -> u64 {
 }
 
 /// A frame moved the rows of a list in place: the boxes the lists `held` (a root's, nested ones too) hold (the elements
-/// `ids` wrote) are `shift` further, whether the frame shown made them or put them back.
-pub(crate) fn shift(window: WindowId, ids: &[u64], held: &FxHashSet<u64>, shift: Point<Pixels>) {
+/// the `tape` of the root wrote) are `shift` further, whether the frame shown made them or put them back.
+pub(crate) fn shift(window: WindowId, tape: &crate::tape::Tape, held: &FxHashSet<u64>, shift: Point<Pixels>) {
     BOUNDS.with(|cell| {
         if let Some(bounds) = cell.borrow_mut().get_mut(&window) {
-            bounds.shift(ids, held, shift);
+            bounds.shift(tape, held, shift);
         }
     });
 }

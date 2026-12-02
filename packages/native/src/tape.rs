@@ -171,9 +171,16 @@ thread_local! {
     /// `PARENTS` the other way round, kept with it: the lists nested in each list, for a registry to find what a root holds
     /// without asking every list it has whether it is nested in one.
     static CHILDREN: RefCell<FxHashMap<u64, FxHashSet<u64>>> = RefCell::new(FxHashMap::default());
+    static SHIFT_SCRATCH: RefCell<ShiftScratch> = RefCell::new(ShiftScratch::default());
     static SERIAL: Cell<u64> = const { Cell::new(1) };
     /// The serial of the list the write being made is recorded into, see [`owner`].
     static OWNER: Cell<u64> = const { Cell::new(0) };
+}
+
+#[derive(Default)]
+struct ShiftScratch {
+    held: FxHashSet<u64>,
+    pending: Vec<u64>,
 }
 
 /// The writes of one phase of one subtree, in the order they were made. Once it has been
@@ -529,6 +536,15 @@ fn place_owners(placed: &mut FxHashMap<u64, Placed>, count: usize, owner_at: imp
     }
 }
 
+/// Where each list wrote in a sequence of `len` items, made from the sequence when `placed` has none.
+fn placed_of(placed: &mut Option<FxHashMap<u64, Placed>>, len: usize, owner_at: impl Fn(usize) -> u64) -> &FxHashMap<u64, Placed> {
+    placed.get_or_insert_with(|| {
+        let mut placed = FxHashMap::default();
+        place_owners(&mut placed, len, &owner_at, 0);
+        placed
+    })
+}
+
 /// The runs of a sequence of `len` items that the lists in `held` wrote, in order, with the ones that touch made one: found by
 /// list in `placed`, which is made from the sequence when it is not there.
 fn runs_held_by(
@@ -537,11 +553,7 @@ fn runs_held_by(
     owner_at: impl Fn(usize) -> u64,
     held: &FxHashSet<u64>,
 ) -> Vec<std::ops::Range<usize>> {
-    let placed = placed.get_or_insert_with(|| {
-        let mut placed = FxHashMap::default();
-        place_owners(&mut placed, len, &owner_at, 0);
-        placed
-    });
+    let placed = placed_of(placed, len, &owner_at);
     let mut runs: Vec<std::ops::Range<usize>> = held.iter().filter_map(|list| placed.get(list)).flat_map(Placed::runs).collect();
     runs.sort_unstable_by_key(|run| run.start);
     let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(runs.len());
@@ -761,17 +773,32 @@ impl<T> Layered<T> {
     /// asks the index, not every write: a translate runs this once per root, so a scan of the window would make it quadratic.
     /// A shift moves values and not positions, so the index stays as it is.
     pub(crate) fn shift(&mut self, held: &FxHashSet<u64>, by: Point<Pixels>, mut moves: impl FnMut(&mut T, Point<Pixels>)) {
-        for run in runs_held_by(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner(), held) {
-            for slot in &mut self.pending[run] {
-                match slot {
-                    Slot::One(value, _) => moves(value, by),
-                    Slot::Live(live) => live.delta = live.delta + by,
+        // The runs of two lists never touch the same item, so they are moved as the index gives them: merging the runs
+        // that touch is for a patch that takes them out, and costs the allocations a translate of every root would repeat.
+        #[cfg(test)]
+        {
+            runs_held_by(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner(), held);
+            runs_held_by(&mut self.placed, self.owners.len(), |at| self.owners[at], held);
+        }
+        let placed_pending = placed_of(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner());
+        for list in held {
+            let Some(placed) = placed_pending.get(list) else { continue };
+            for run in placed.runs() {
+                for slot in &mut self.pending[run] {
+                    match slot {
+                        Slot::One(value, _) => moves(value, by),
+                        Slot::Live(live) => live.delta = live.delta + by,
+                    }
                 }
             }
         }
-        for run in runs_held_by(&mut self.placed, self.owners.len(), |at| self.owners[at], held) {
-            for value in &mut self.read[run] {
-                moves(value, by);
+        let placed_read = placed_of(&mut self.placed, self.owners.len(), |at| self.owners[at]);
+        for list in held {
+            let Some(placed) = placed_read.get(list) else { continue };
+            for run in placed.runs() {
+                for value in &mut self.read[run] {
+                    moves(value, by);
+                }
             }
         }
     }
@@ -851,23 +878,27 @@ impl Roots {
     /// Every list that [`Self::hold`] holds: the roots and the lists nested in them, however deep.
     pub(crate) fn lists(&self) -> FxHashSet<u64> {
         let mut lists: FxHashSet<u64> = self.0.iter().copied().collect();
-        CHILDREN.with(|children| {
-            let children = children.borrow();
-            let mut pending: Vec<u64> = self.0.clone();
-            while let Some(list) = pending.pop() {
-                for child in children.get(&list).into_iter().flatten() {
-                    if lists.insert(*child) {
-                        pending.push(*child);
-                    }
-                }
-            }
-        });
+        add_nested(&mut lists, &mut self.0.clone());
         lists
     }
 
     pub(crate) fn extend(&mut self, other: Roots) {
         self.0.extend(other.0);
     }
+}
+
+/// Adds to `lists` the lists nested in the ones in `pending`, however deep, and empties `pending`.
+fn add_nested(lists: &mut FxHashSet<u64>, pending: &mut Vec<u64>) {
+    CHILDREN.with(|children| {
+        let children = children.borrow();
+        while let Some(list) = pending.pop() {
+            for child in children.get(&list).into_iter().flatten() {
+                if lists.insert(*child) {
+                    pending.push(*child);
+                }
+            }
+        }
+    });
 }
 
 /// The registry writes of one subtree, in the order they were made.
@@ -967,6 +998,18 @@ impl Tape {
     /// is in.
     fn roots(&self) -> Roots {
         Roots([&self.prepaint, &self.paint].into_iter().chain(&self.lifted).map(|entries| entries.serial).collect())
+    }
+
+    /// [`Roots::lists`] of this tape, into `lists`, which a caller that asks for every root of a translate keeps for the next
+    /// (`pending` is scratch).
+    fn lists_into(&self, lists: &mut FxHashSet<u64>, pending: &mut Vec<u64>) {
+        lists.clear();
+        pending.clear();
+        for entries in [&self.prepaint, &self.paint].into_iter().chain(&self.lifted) {
+            lists.insert(entries.serial);
+            pending.push(entries.serial);
+        }
+        add_nested(lists, pending);
     }
 
     /// Calls `visit` with the data of every write to the registry of `kind`, and how far from where
@@ -1456,12 +1499,15 @@ impl TapeStore {
             .expect("a root that a frame moves has the tape of the build it was recorded from")
             .clone();
         let tape = tape.borrow();
-        let roots = tape.roots();
-        let mut boxes = Vec::new();
-        tape.each(Kind::Bounds, &mut |data, _| boxes.push(crate::automation::id_of_bounds_write(data)));
-        let held = roots.lists();
-        crate::automation::shift(window, &boxes, &held, shift);
-        crate::text::shift(window, &held, shift);
+        // A translate asks this of every root of the scroller, hidden ones too: the lists are kept between calls and not
+        // allocated for each.
+        SHIFT_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let scratch = &mut *scratch;
+            tape.lists_into(&mut scratch.held, &mut scratch.pending);
+            crate::automation::shift(window, &tape, &scratch.held, shift);
+            crate::text::shift(window, &scratch.held, shift);
+        });
     }
 
     /// A frame is built whole: the rows it builds are the rows of the frame shown.
