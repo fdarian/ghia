@@ -448,6 +448,7 @@ How sheets work is in [stylesheets.md](stylesheets.md); the behaviour is in [ref
 
 ### Several windows
 
+- **`ghia dev` runs the scripts a plugin injects into `index.html` once per app, not once per window.** Electron loads `index.html` in every window it opens and so runs those scripts in each; every Ghia window shares one JS realm, so they run once, before the entry, and a window opened later does not run them again. The sheets (`<style>`, `<link rel="stylesheet">`) are in every window's head, like imported CSS. See [Dev origin](web-renderer.md#dev-origin).
 - **The appearance override and the menu bar belong to the App, not a window.** `appearance` on a window after the first sets the
   App's override (one for all windows), and a window that names none leaves it; the app menu is built once, with the first window's
   `appName`.
