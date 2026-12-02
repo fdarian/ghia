@@ -92,6 +92,13 @@ if (import.meta.hot) {
   let outputDirectory = ""
   let assetsDirectory = ""
   let urlAssets: ReadonlySet<string> = new Set()
+  let generated = false
+  let cssBeforeWrite: ReadonlySet<string> | undefined
+  const cssFilesOfOutput = (): string[] =>
+    [outputDirectory, join(outputDirectory, assetsDirectory)]
+      .flatMap((directory) => (existsSync(directory) ? readdirSync(directory, { withFileTypes: true }) : []))
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
+      .map((entry) => relative(outputDirectory, join(entry.parentPath, entry.name)).split(sep).join("/"))
   const build: Plugin = {
     name: "ghia:css-build",
     apply: "build",
@@ -108,14 +115,21 @@ if (import.meta.hot) {
       // `vite:css-post` (which a plugin such as StyleX also appends to) are among them. `generateBundle` below turns them into code.
       return { build: { emitAssets: environment.build?.emitAssets ?? true } }
     },
+    // The CSS files the output directory holds once Vite has emptied it and copied the public directory in, which is
+    // before this hook: `vite:prepare-out-dir` runs its `renderStart` with `order: "pre"`. A build that does not write
+    // (a Worker's nested build bundles in memory but shares the output directory) leaves nothing to compare.
+    renderStart() {
+      generated = false
+      cssBeforeWrite = this.environment.config.build.write ? new Set(cssFilesOfOutput()) : undefined
+    },
     // A plugin that writes a `.css` file itself after the bundle is generated (StyleX does when no CSS asset exists to
     // append to) is beyond `generateBundle`: the file lands in the output directory and nothing applies it.
     closeBundle() {
-      const written = [outputDirectory, join(outputDirectory, assetsDirectory)]
-        .flatMap((directory) => (existsSync(directory) ? readdirSync(directory, { withFileTypes: true }) : []))
-        .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
-        .map((entry) => relative(outputDirectory, join(entry.parentPath, entry.name)).split(sep).join("/"))
-        .filter((file) => !urlAssets.has(file))
+      const before = cssBeforeWrite
+      cssBeforeWrite = undefined
+      // After a failed build `closeBundle` still runs, without `generateBundle` having run: its error is the one to report.
+      if (before === undefined || !generated) return
+      const written = cssFilesOfOutput().filter((file) => !before.has(file) && !urlAssets.has(file))
       if (written.length === 0) return
       throw new Error(
         `A plugin wrote CSS to the output directory, where nothing applies it: ${written.join(", ")}. ` +
@@ -125,6 +139,7 @@ if (import.meta.hot) {
     generateBundle: {
       order: "post",
       handler(_options, bundle) {
+        generated = true
         const consumed = new Set<string>()
         for (const chunk of Object.values(bundle)) {
           if (chunk.type !== "chunk") continue

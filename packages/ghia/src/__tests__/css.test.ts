@@ -277,6 +277,35 @@ export default defineConfig({
     TIMEOUT_MS * 2
   )
   test(
+    "builds twice in a row when a module starts a Worker and imports a CSS file as a URL",
+    async () => {
+      writeFileSync(join(appDir, "theme.css"), ".theme { color: blue; }\n")
+      writeFileSync(join(appDir, "worker.ts"), "self.postMessage(1)\n")
+      const entry = join(appDir, "main.ts")
+      writeFileSync(
+        entry,
+        `import themeUrl from "./theme.css?url"\nconsole.log(themeUrl)\nvoid new Worker(new URL("./worker.ts", import.meta.url))\n${readFileSync(entry, "utf8")}`
+      )
+
+      await runToExit(["bun", CLI, "build", "--no-compile"], appDir)
+      await runToExit(["bun", CLI, "build", "--no-compile"], appDir)
+    },
+    TIMEOUT_MS * 3
+  )
+
+  test(
+    "copies a CSS file of the public directory without failing the build",
+    async () => {
+      mkdirSync(join(appDir, "public"))
+      writeFileSync(join(appDir, "public", "x.css"), ".x { color: blue; }\n")
+
+      await runToExit(["bun", CLI, "build", "--no-compile"], appDir)
+      expect(existsSync(join(appDir, "dist", "x.css"))).toBe(true)
+    },
+    TIMEOUT_MS * 2
+  )
+
+  test(
     "fails when a plugin writes a CSS file to the output directory itself",
     async () => {
       writeFileSync(
