@@ -362,7 +362,7 @@ describeNative("a hover whose element transitions colours", { timeout: TIMEOUT }
 })
 
 /** What the pages below do with a colour transition that runs in a root a frame built whole records, or does not. */
-type Layout = "column" | "unit" | "list" | "scroller" | "flow-scroller" | "wrapped-scroller" | "table-beside" | "unit-scroller" | "box" | "anchor" | "asleep"
+type Layout = "column" | "unit" | "list" | "scroller" | "flow-scroller" | "wrapped-scroller" | "table-beside" | "hidden-beside" | "unit-scroller" | "box" | "anchor" | "asleep"
 
 let tintRows!: (tinted: boolean) => void
 let editPage!: (edit: number) => void
@@ -372,7 +372,8 @@ let editPage!: (edit: number) => void
  * (`Dynamic::MotionValues`, here on a colour, which only paints), so the hover is in a unit and not in a patch root. `list`: the rows are those of a `<virtual-list>`, a scroller.
  * `scroller`: the rows in a `div` scroll container, absolute. `flow-scroller`: the same in the flow of the page. `wrapped-scroller`: the same in the flow of
  * an absolute `div` (the root a hover is judged by is that wrapper, which holds a scroller). `table-beside`: three rows and a table with collapsed borders in one box
- * (its parts are excluded from every record, so what holds the table is no root). `unit-scroller`: the rows of `unit` in a scroll container. `box`: the rows are in a box of a definite size with a caption above them whose text `editPage`
+ * (its parts are excluded from every record, so what holds the table is no root). `hidden-beside`: three rows in a box with a `display: none` scroller (`overflow-y: scroll`) and a `display: none`
+ * cell with `overflow-x: auto` beside them (the build returns at `display: none` before it excludes anything, so they hold nothing of the box back). `unit-scroller`: the rows of `unit` in a scroll container. `box`: the rows are in a box of a definite size with a caption above them whose text `editPage`
  * changes, so the edit is a relayout of a box root. `anchor`: the same in a scroll container, whose caption is no box root, so the scroll container is
  * the anchor of the edit. `asleep`: the `box` clipped to a window of three rows, and `tintRows(true)` recolours the last row, which is out of sight.
  * `tintRows(true)` is a commit that changes the colour of row 1 (`Dirty::PaintPatchable`), and `editPage` one that edits the page, which
@@ -407,6 +408,19 @@ function Layouts(props: { layout: Layout; variant?: Variant }) {
           {edit}
         </div>
       </>
+    )
+  }
+  if (props.layout === "hidden-beside") {
+    return (
+      <div testId="card" style={{ width: 200, flexDirection: "column" }}>
+        {rows.slice(0, 3)}
+        <div testId="tall" style={{ display: "none", overflowY: "scroll", width: 50, height: 50 }}>
+          tall
+        </div>
+        <div testId="cell" style={{ display: "none", overflowX: "auto", width: 50, height: ROW }}>
+          cell
+        </div>
+      </div>
     )
   }
   if (props.layout === "table-beside") {
@@ -510,6 +524,7 @@ async function played(layout: Layout, play: (renderer, snap: Snap) => void, vari
         pictures,
         patched: counters(renderer).patchedFrames - before,
         mismatches: renderer.getRetainedCounters().mismatches,
+        declaredMismatches: renderer.getBuildCounters().declaredMismatches,
         unpatchable: JSON.parse(renderer.getPatchCounters().unpatchable) as Record<string, number>,
       })
     } finally {
@@ -519,10 +534,11 @@ async function played(layout: Layout, play: (renderer, snap: Snap) => void, vari
   return { on: results[0], off: results[1] }
 }
 
-function sameAsOff(shown: { on: { pictures: string[]; mismatches: number }; off: { pictures: string[] } }) {
+function sameAsOff(shown: { on: { pictures: string[]; mismatches: number; declaredMismatches: number }; off: { pictures: string[] } }) {
   expect(shown.on.pictures.length).toBeGreaterThan(0)
   shown.on.pictures.forEach((picture, at) => expect(picture === shown.off.pictures[at], `picture ${at}`).toBe(true))
   expect(shown.on.mismatches).toBe(0)
+  expect(shown.on.declaredMismatches, "the build excludes what the tree declares").toBe(0)
 }
 
 const hover = (renderer) => move(renderer, ...ON)
@@ -683,6 +699,24 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       expect(shown.off.patched).toBe(0)
     })
   }
+
+  it("patches the hover in rows that share a box with two hidden scrollers, and shows what patching off shows", async () => {
+    const shown = await played(
+      "hidden-beside",
+      (renderer, snap) => {
+        hover(renderer)
+        snap("hovered")
+        move(renderer, ...OFF)
+        snap("left")
+      },
+      "none",
+    )
+    sameAsOff(shown)
+    expect(shown.on.unpatchable.Outside).toBeUndefined()
+    expect(shown.on.unpatchable.Hover, "the hover is a patch").toBeUndefined()
+    if (!verifying) expect(shown.on.patched, "the hover and the leave").toBeGreaterThanOrEqual(2)
+    expect(shown.off.patched).toBe(0)
+  })
 
   it("patches the hover in rows that share a box with a table with collapsed borders, and shows what patching off shows", async () => {
     const shown = await played(

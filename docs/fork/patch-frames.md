@@ -930,14 +930,24 @@ keeps what builds it again.
   - nothing in it is **excluded from every record** (`Exclusion`): a recording refuses a root that holds such an element when the root is left,
     and by then the roots inside it were already kept from being made, so an element above an in-flow `overflow: auto` div that holds hover rows was
     no root and neither were the rows (every hover there was a whole frame, `Outside`). `scan_patch_root` therefore holds per element whether it or
-    something below it is one (`PatchRootScan::excludes`), from what the tree says before the build (`hover_paint::declared_exclusion`, the
-    predicates the build decides each exclusion by: a scroller is `scroll::Axes::scrolls_for_user`), and `can_be_patch_root` refuses on it; the roots that
-    are left are the rows, as for a positioned scroller, which lifts. Covered: `Scroller` (`overflow` `scroll` or `auto` on an axis), `PaintReporter`
-    (`onScroll` on an element that has a scroll offset), `Highlight` (a `highlight` prop), `VirtualList`, `Anchored`, `LayoutAnimation` (a `layout` prop),
-    `DisplayContents`, `Sticky`, `Fixed`, `UnstableLayout` (`lays_out_unstably`) and `CollapsedTable` (an element that declares `border-collapse: collapse`
+    something below it is one (`PatchRootScan::excludes`), from what the tree says before the build (`Exclusion::declared`, `retain/declared.rs`, the
+    predicates the build decides each exclusion by: a scroller is `scroll::Axes::scrolls_for_user`, a `position` is `Exclusion::of_position`, which the build calls too),
+    and `can_be_patch_root` refuses on it; the roots that
+    are left are the rows, as for a positioned scroller, which lifts. Covered: `Scroller` (`overflow` `scroll` or `auto` on an axis of a host element that is not
+    `display: contents`, the only one that has a scroll handle), `PaintReporter` (`onScroll` on such an element when it has a scroll offset), `Highlight`
+    (a `highlight` prop), `VirtualList`, `Anchored`, `LayoutAnimation` (a `layout` prop), `DisplayContents` (a host element only: a custom element with that
+    `display` is built as one), `Sticky`, `Fixed`, `UnstableLayout` (`lays_out_unstably`) and `CollapsedTable` (an element that declares `border-collapse: collapse`
     and has a child: its parts are excluded, the table is not). Not covered, because only the instance says so after it is built: `Svg` (not yet
     rasterised, or a big document that moves) and `CustomElement` (no `retain_state`); a root that holds one is refused when it is left, as before. An
-    exclusion a state block declares (`hover: { position: 'sticky' }`) is not in the declared style the scan reads either. A virtual row is a root
+    exclusion a state block declares (`hover: { position: 'sticky' }`) is not in the declared style the scan reads either, nor is a style that motion or a
+    focus variant folds before the build reads `position` or `lays_out_unstably` (a natural width a motion asks for). Nothing in a `display: none` element
+    counts: the build returns at it before every exclusion, so the scan takes it, and what is below it, as holding none (as the element declares it: a
+    `display` transition that keeps it built, and a `content-visibility` that skips what is in it, are no revision of the subtree the scan is cached by, and the
+    build remains the backstop). The other facts of the scan (`lifts`, `unfit`) do not stop there. The test renderer checks that the build and the scan agree:
+    `Retain::check_declared` compares, for every element the build finishes, the exclusions the build sites gave it (`Retain::exclude`) with `Exclusion::declared_in`
+    for the style it was built in, and counts a difference in `getBuildCounters().declaredMismatches` and on stderr (`[retain]`); `perf-gate` fails if it is not 0
+    (it is not one of the recorded counts), and the hover patch tests assert it. A build site that decides from the same fact as the scan calls the shared predicate;
+    a change to a build site is a change to `declared_in`. A virtual row is a root
     whatever it holds. The scroller itself is never a root (it is excluded): the rows below it are;
   - nothing in it has a **size an intrinsic keyword gives** (`min-content`, `fit-content`, ...): its box is measured under another
     style and asked for again, and a retained root that holds one is laid out again by every frame unless the box is a root of its own

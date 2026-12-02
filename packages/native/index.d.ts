@@ -1858,6 +1858,11 @@ export interface BuildCounters {
   retainableElementsLarge: number
   /** Elements judged unchanged that were built differently. Always 0 unless `setRetainVerify`. */
   retainMismatches: number
+  /**
+   * Elements the build excluded for other reasons than the tree declares of them, or the other way round
+   * (`Exclusion::declared`). Always 0 unless the build and that predicate drifted.
+   */
+  declaredMismatches: number
   /** Subtrees built whole as units: running paint-only animations a tick can build again alone. */
   unitsBuilt: number
   /** Subtrees that were that but hold more elements than a unit may. */

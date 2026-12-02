@@ -564,8 +564,9 @@ function collectNumbers(prefix: string, value: unknown, into: Counts) {
 }
 
 /** Fields that are not a count the engine controls: ticks a session slept through depend on the wall clock of the host, and
- *  rasterized glyphs on the user's AppleFontSmoothing setting, which is in the glyph atlas key. */
-const EXCLUDED = new Set(['frameWork.dormantTicks', 'frameWork.rasterizedGlyphs'])
+ *  rasterized glyphs on the user's AppleFontSmoothing setting, which is in the glyph atlas key. `build.declaredMismatches` is
+ *  not a count either: it is 0 or the gate fails (`expectNoDeclaredMismatches`). */
+const EXCLUDED = new Set(['frameWork.dormantTicks', 'frameWork.rasterizedGlyphs', 'build.declaredMismatches'])
 
 /** A counter that the renderer reports as a JSON object of reason -> count: why a tick was drawn whole, or a recording could not be replayed. */
 function collectReasons(prefix: string, json: string, into: Counts) {
@@ -628,16 +629,24 @@ function reasonBaseline(name: string): number {
   return 0
 }
 
+/** The build excluded no element for other reasons than the tree declares of it (`Exclusion::declared`), or the other way round. */
+function expectNoDeclaredMismatches(session: Session, when: string) {
+  const mismatches = session.renderer.getBuildCounters().declaredMismatches
+  if (mismatches !== 0) throw new Error(`${mismatches} elements built ${when} were excluded for reasons that the tree does not declare of them (see "[retain]" on stderr)`)
+}
+
 /** The counts one scenario's measured span adds, from a session of its own. */
 export function measure(scenario: Scenario): Counts {
   const session = openWindow(scenario.fixture)
   try {
     const step = scenario.prepare(session)
+    expectNoDeclaredMismatches(session, 'while preparing')
     session.renderer.resetBuildCounters()
     const before = snapshot(session)
     step.run()
     const after = snapshot(session)
     step.verify()
+    expectNoDeclaredMismatches(session, 'in the measured span')
     return difference(before, after)
   } finally {
     session.dispose()

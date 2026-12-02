@@ -8282,6 +8282,35 @@ mod tests {
     }
 
     #[test]
+    fn the_declared_check_counts_an_exclusion_the_tree_does_not_declare_and_one_it_declares_and_the_build_did_not_make() {
+        let mismatches = |style: &str, built: &[Exclusion]| {
+            let mut page = Units::new();
+            let style = Arc::new(style_of(style));
+            page.tree.set_style_arc(3, style.clone());
+            crate::perf_counters::reset();
+            page.frame(&[], false, |page| {
+                page.element(1, None, |page| {
+                    page.element(3, None, |page| {
+                        for reason in built {
+                            page.retain.exclude(*reason);
+                        }
+                        page.retain.check_declared(&page.tree, &page.tree.elements[&3], Some(&style));
+                    });
+                });
+            });
+            crate::perf_counters::snapshot().declared_mismatches
+        };
+        assert_eq!(mismatches(r#"{"overflow":"auto"}"#, &[Exclusion::Scroller]), 0);
+        assert_eq!(mismatches(r#"{"position":"sticky"}"#, &[Exclusion::Sticky]), 0);
+        assert_eq!(mismatches("{}", &[]), 0);
+        assert_eq!(mismatches("{}", &[Exclusion::Scroller]), 1, "built and not declared");
+        assert_eq!(mismatches(r#"{"overflow":"auto"}"#, &[]), 1, "declared and not built");
+        assert_eq!(mismatches(r#"{"position":"fixed"}"#, &[Exclusion::Sticky]), 1, "another reason");
+        // What no declared fact says is not compared.
+        assert_eq!(mismatches("{}", &[Exclusion::CustomElement, Exclusion::Svg]), 0);
+    }
+
+    #[test]
     fn a_patch_root_scan_holds_a_scroller_and_a_display_contents_box_only_where_the_build_makes_one() {
         let excludes = |kind: &str, json: &str, scroll_listener: bool| {
             let mut page = Units::new();
