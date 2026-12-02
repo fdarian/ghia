@@ -34,40 +34,33 @@ const stylexPlugin = stylex.vite({ useCSSLayers: true })
 const STYLEX_CSS_ID = "virtual:stylex-css"
 const STYLEX_CSS_PLACEHOLDER = "__GHIA_STYLEX_CSS_PLACEHOLDER__"
 const STYLEX_CSS_PLACEHOLDER_LITERAL = new RegExp(`(["'\`])${STYLEX_CSS_PLACEHOLDER}\\1`, "g")
+const STYLEX_CSS_MODULE_ID = `\0${STYLEX_CSS_ID}`
 function stylexCss(): Plugin {
-  let placeholderLoaded = false
   return {
     name: "examples:stylex-css",
-    buildStart() {
-      placeholderLoaded = false
-    },
     resolveId(source) {
-      if (source === STYLEX_CSS_ID) return `\0${STYLEX_CSS_ID}`
+      if (source === STYLEX_CSS_ID) return STYLEX_CSS_MODULE_ID
     },
     load(id) {
-      if (id !== `\0${STYLEX_CSS_ID}`) return
-      if (this.environment.mode === "build") {
-        placeholderLoaded = true
-        return `export default ${JSON.stringify(STYLEX_CSS_PLACEHOLDER)}`
-      }
+      if (id !== STYLEX_CSS_MODULE_ID) return
+      if (this.environment.mode === "build") return `export default ${JSON.stringify(STYLEX_CSS_PLACEHOLDER)}`
       const css: string = stylexPlugin.__stylexCollectCss()
       if (css === "") throw new Error(`${STYLEX_CSS_ID} was imported before any StyleX file was transformed`)
       return `export default ${JSON.stringify(css)}`
     },
     generateBundle(_options, bundle) {
-      if (!placeholderLoaded) return
+      const chunks = Object.values(bundle).filter((item) => item.type === "chunk" && item.moduleIds.includes(STYLEX_CSS_MODULE_ID))
+      if (chunks.length === 0) return
       const css: string = stylexPlugin.__stylexCollectCss()
       if (css === "") throw new Error(`${STYLEX_CSS_ID} was imported, but no StyleX file was transformed`)
       const literal = JSON.stringify(css)
-      let replaced = 0
-      for (const chunk of Object.values(bundle)) {
+      for (const chunk of chunks) {
         if (chunk.type !== "chunk") continue
-        chunk.code = chunk.code.replace(STYLEX_CSS_PLACEHOLDER_LITERAL, () => {
-          replaced++
-          return literal
-        })
+        const code = chunk.code.replace(STYLEX_CSS_PLACEHOLDER_LITERAL, () => literal)
+        if (code === chunk.code) throw new Error(`${STYLEX_CSS_ID} is in ${chunk.fileName}, but its placeholder is not in the chunk's code`)
+        // Assigning marks the chunk as modified in Rolldown, which empties its `modules`; only a chunk that changed is assigned.
+        chunk.code = code
       }
-      if (replaced === 0) throw new Error(`${STYLEX_CSS_ID} was imported, but its placeholder is in no chunk`)
     },
   }
 }
