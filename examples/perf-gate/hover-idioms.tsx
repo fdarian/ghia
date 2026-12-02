@@ -16,6 +16,7 @@ export const SECTION_NAMES = [
   'row-transition-child',
   'transition-colors-var',
   'scroller-transition',
+  'state-variants',
 ] as const
 export type SectionName = (typeof SECTION_NAMES)[number]
 
@@ -52,6 +53,11 @@ const SHEET = `
   td { box-sizing: border-box; width: 40px; height: ${ROW_HEIGHT}px; padding: 0; border: 1px solid #E4E4E7 }
   .hover-bg { background-color: #FFFFFF }
   .ghost { height: ${ROW_HEIGHT}px }
+  .btn { display: block; margin-left: 100px; width: 40px; height: 16px; padding: 0; border: 0; border-radius: 4px; background-color: #2563EB }
+  .btn:active { background-color: #1D4ED8 }
+  .btn:disabled { opacity: 0.5 }
+  .btn-outline:focus-visible { outline: 2px solid #93C5FD; outline-offset: 2px }
+  .btn-ring:focus-visible { --tw-ring-shadow: 0 0 0 calc(2px + var(--tw-ring-offset-width, 0px)) var(--tw-ring-color, #93C5FD); box-shadow: var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000) }
   .scroller { height: ${SCROLLER_VISIBLE_ROWS * ROW_HEIGHT}px; overflow: auto }
   @media (hover: hover) {
     .hover-bg:hover { background-color: #E4E4E7 }
@@ -89,8 +95,23 @@ function rowClass(section: SectionName): string {
   }
 }
 
+/** `state-variants`: the row that holds a button with Tailwind v4's `focus-visible:ring-2` (a `box-shadow` built from `var()`s), and the one whose button is disabled. */
+const RING_BUTTON_ROW = 5
+const DISABLED_BUTTON_ROW = 7
+
 function Rows(props: { section: SectionName }) {
   const rows = Array.from({ length: ROWS_PER_SECTION }, (_, index) => index)
+  if (props.section === 'state-variants') {
+    return (
+      <For each={rows}>
+        {(index) => (
+          <div class="row hover-bg">
+            <button class={index === RING_BUTTON_ROW ? 'btn btn-ring' : 'btn btn-outline'} disabled={index === DISABLED_BUTTON_ROW} />
+          </div>
+        )}
+      </For>
+    )
+  }
   return (
     <For each={rows}>
       {() => (
