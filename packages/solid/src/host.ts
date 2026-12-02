@@ -190,12 +190,16 @@ export class HostRoot implements MotionBindingHost {
    */
   ensureDocumentElements(): void {
     if (this.hasDocumentElements && this.html.mounted) return
-    this.hasDocumentElements = true
     this.closed = false
-    const elements = this.mountDocumentElements()
+    const elements = this.takeDocumentElements()
+    this.hasDocumentElements = true
     this.html = elements.html
     this.head = elements.head
     this.body = elements.body
+    // From the take on the elements are bound to this root: a throw here leaves the teardown to the caller (`destroyDocumentElements`).
+    elements.html.parent = this
+    mount(this, elements.html)
+    this.mutations.setRoot(elements.html.nativeId)
   }
 
   /** Destroys `<html>` and, with it, `<head>` and `<body>`, once the app's nodes are out of them. Releases both even when one throws. */
@@ -208,7 +212,7 @@ export class HostRoot implements MotionBindingHost {
 
   private destroyHtml(): void {
     this.closed = true
-    if (!this.html.mounted) return
+    if (!this.hasDocumentElements || !this.html.mounted) return
     const id = this.html.nativeId
     // If markUnmounted throws partway, the descendants it did not reach keep `mounted = true` while
     // their native elements are destroyed: accepted, the alternative is leaking the native tree.
@@ -250,16 +254,13 @@ export class HostRoot implements MotionBindingHost {
   }
 
   /**
-   * Mounted as the window's root: the elements the document had before this root, with everything written
-   * into them, else new ones built through the host machinery an app's elements go through.
+   * The elements the document had before this root, with everything written into them, else new ones built through
+   * the host machinery an app's elements go through. A document's elements are the root's from here: it drops them.
    */
-  private mountDocumentElements(): HostDocumentElements {
+  private takeDocumentElements(): HostDocumentElements {
     const taken = takePreRenderDocumentElements(this.nativeRenderer, SOLID_ADAPTER)
     const elements = taken === undefined ? createDocumentElements(this) : hostDocumentElements(taken)
     if (taken !== undefined) bindPreRenderDocumentElements(this.nativeRenderer)
-    elements.html.parent = this
-    mount(this, elements.html)
-    this.mutations.setRoot(elements.html.nativeId)
     return elements
   }
 }

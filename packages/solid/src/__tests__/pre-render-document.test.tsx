@@ -493,6 +493,34 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     expect(document.documentElement).toBe(fresh)
   })
 
+  it("tears the document down when the root fails after it bound the elements, so the next root draws what is appended", () => {
+    const renderer = new TestRenderer({ width: 400, height: 300 })
+    try {
+      let calls = 0
+      const setWindowKeyEvents = renderer.setWindowKeyEvents.bind(renderer)
+      renderer.setWindowKeyEvents = (...args) => {
+        if (calls++ === 0) throw new Error("refused once")
+        return setWindowKeyEvents(...args)
+      }
+      const host = documentOf(renderer).createElement("div")
+      host.style.width = "30px"
+      host.style.height = "10px"
+      documentOf(renderer).body.appendChild(host)
+      expect(() => createRoot(renderer)).toThrow("refused once")
+
+      const root = createRoot(renderer)
+      root.render(() => <div style={{ width: 40, height: 20 }} />)
+      renderer.flush()
+      documentOf(renderer).body.appendChild(host)
+      renderer.flush()
+      expect(host.isConnected).toBe(true)
+      expect(host.getBoundingClientRect().width).toBe(30)
+      root.unmount()
+    } finally {
+      renderer.dispose()
+    }
+  })
+
   it("keeps what was written before render when the root that took the elements fails before it bound any", () => {
     // Elements the adapter refuses: the root's type check fails before it changes them.
     registerNodeFactory(SOLID_ADAPTER, {
