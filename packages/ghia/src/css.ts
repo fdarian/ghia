@@ -11,6 +11,7 @@ const RESOLVED_PREFIX = "\0"
 
 /** The requests whose result is not a stylesheet to apply: Vite turns them into a string, a URL or a Worker, or serves them as plain CSS text. */
 const NOT_A_SHEET = /[?&](?:inline|raw|url|worker|sharedworker|direct)\b|[?&]commonjs-proxy/
+const SHEBANG = /^#![^\n]*\n/
 const PLAIN_CSS_CODE = "export {}"
 
 function isImportedStyle(id: string): boolean {
@@ -134,13 +135,24 @@ if (import.meta.hot) {
             if (asset === undefined || asset.type !== "asset") {
               throw new Error(`${chunk.fileName} imports the CSS file ${file}, but the build did not emit it`)
             }
-            const css = typeof asset.source === "string" ? asset.source : new TextDecoder().decode(asset.source)
+            const css = assetText(asset)
             calls.push(`__ghia_updateStyle(${JSON.stringify(file)}, ${JSON.stringify(css)});`)
             consumed.add(file)
           }
           // Aliased like the dev module: a server build is not minified, and the chunk may bind `updateStyle` itself.
-          // No newline: the lines of the chunk, and with them its source map, stay where they are.
-          chunk.code = `import { updateStyle as __ghia_updateStyle } from ${JSON.stringify(STYLES_MODULE)}; ${calls.join(" ")} ${chunk.code}`
+          const prefix = `import { updateStyle as __ghia_updateStyle } from ${JSON.stringify(STYLES_MODULE)}; ${calls.join(" ")}\n`
+          const shebang = SHEBANG.exec(chunk.code)?.[0] ?? ""
+          chunk.code = shebang + prefix + chunk.code.slice(shebang.length)
+          // The prefix is a line of its own: the source map gets an unmapped line after the shebang, or at the top.
+          const map = chunk.map
+          if (map !== undefined && map !== null) map.mappings = insertUnmappedLine(map.mappings, shebang !== "")
+          const mapAsset = bundle[`${chunk.fileName}.map`]
+          if (mapAsset !== undefined && mapAsset.type === "asset") {
+            // Rolldown serialized the map before `generateBundle`; the file written is this string, not `chunk.map`.
+            const written = JSON.parse(assetText(mapAsset)) as { mappings: string }
+            written.mappings = insertUnmappedLine(written.mappings, shebang !== "")
+            mapAsset.source = JSON.stringify(written)
+          }
         }
         for (const file of consumed) delete bundle[file]
         urlAssets = importedAssets(bundle)
@@ -150,6 +162,16 @@ if (import.meta.hot) {
   }
 
   return [capture, install, build]
+}
+
+function assetText(asset: Rolldown.OutputAsset): string {
+  return typeof asset.source === "string" ? asset.source : new TextDecoder().decode(asset.source)
+}
+
+function insertUnmappedLine(mappings: string, afterFirstLine: boolean): string {
+  if (!afterFirstLine) return `;${mappings}`
+  const firstLineEnd = mappings.indexOf(";")
+  return firstLineEnd === -1 ? `${mappings};` : `${mappings.slice(0, firstLineEnd)};${mappings.slice(firstLineEnd)}`
 }
 
 function importedAssets(bundle: Rolldown.OutputBundle): Set<string> {

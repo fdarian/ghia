@@ -59,6 +59,37 @@ async function runToFailure(command: string[], cwd: string): Promise<string> {
   return run.output()
 }
 
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/** The 1-based source line of the first mapped segment on each generated line (undefined for a line without one). */
+function sourceLines(mappings: string): (number | undefined)[] {
+  let sourceLine = 0
+  return mappings.split(";").map((group) => {
+    let first: number | undefined
+    for (const segment of group.split(",")) {
+      if (segment === "") continue
+      const fields: number[] = []
+      let value = 0
+      let shift = 0
+      for (const character of segment) {
+        const digit = BASE64.indexOf(character)
+        value += (digit & 31) << shift
+        if (digit & 32) {
+          shift += 5
+          continue
+        }
+        fields.push(value & 1 ? -(value >> 1) : value >> 1)
+        value = 0
+        shift = 0
+      }
+      if (fields.length < 4) continue
+      sourceLine += fields[2] ?? 0
+      first ??= sourceLine + 1
+    }
+    return first
+  })
+}
+
 function lines(output: string, prefix: string): string[] {
   return output
     .split("\n")
@@ -273,6 +304,30 @@ export default defineConfig({
       const failure = await runToFailure(["bun", CLI, "build", "--no-compile"], appDir)
       expect(failure).toContain("A plugin wrote CSS to the output directory")
       expect(failure).toContain("assets/written.css")
+    },
+    TIMEOUT_MS * 2
+  )
+  test(
+    "keeps the lines of the source map on the code they came from",
+    async () => {
+      writeFileSync(
+        join(appDir, "vite.config.ts"),
+        `import { defineConfig } from "vite"
+import { ghia } from "ghia"
+
+export default defineConfig({
+  plugins: [ghia({ entry: "main.ts" })],
+  environments: { ghia: { build: { sourcemap: true } } },
+})
+`
+      )
+      await runToExit(["bun", CLI, "build", "--no-compile"], appDir)
+
+      const code = readFileSync(join(appDir, "dist", "main.js"), "utf8").split("\n")
+      const map = JSON.parse(readFileSync(join(appDir, "dist", "main.js.map"), "utf8")) as { mappings: string }
+      const generatedLine = code.findIndex((line) => line.includes('console.log("CSS_ENTRY_RUN")'))
+      const original = readFileSync(join(appDir, "main.ts"), "utf8").split("\n")
+      expect(sourceLines(map.mappings)[generatedLine]).toBe(original.findIndex((line) => line.includes('console.log("CSS_ENTRY_RUN")')) + 1)
     },
     TIMEOUT_MS * 2
   )
