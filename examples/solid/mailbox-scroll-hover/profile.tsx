@@ -44,9 +44,22 @@
 // Env of App.tsx, which change the app being measured:
 //   SCROLLBAR=none  the list has no scrollbar (scrollbarWidth: 'none'), so a frame is not a `Thumb`
 //   NO_ROW_HOVER=1  the message rows have no hover style; NO_FOLDER_HOVER=1  the folders have none; ROW_BG=1  rows have a white background
-import { dlopen, ptr } from "bun:ffi"
 import { existsSync, readFileSync } from "node:fs"
 import { createTestRoot, type TestElement } from "@ghia/solid/testing"
+import {
+  createTickRunner,
+  dumpTicks,
+  median,
+  paintedOf,
+  readInstructions,
+  readOverhead,
+  reportPatchedFrames,
+  reportScrollPatch,
+  sum,
+  summarize,
+  type Step,
+  type Tick,
+} from "../profile-kit"
 import type { Message } from "./types"
 
 const MESSAGES_PATH = process.env.GHIA_BENCH_MESSAGES
@@ -72,41 +85,6 @@ const HOVER_FROM = 84
 const HOVER_TO = 799
 const ROW_HEIGHT = 72
 
-// <sys/resource.h>: offsetof(struct rusage_info_v4, ri_instructions) = 248, sizeof = 296.
-const RUSAGE_INFO_V4 = 4
-const RI_INSTRUCTIONS = 248
-const libSystem = dlopen("/usr/lib/libSystem.B.dylib", {
-  proc_pid_rusage: { args: ["i32", "i32", "ptr"], returns: "i32" },
-})
-const rusageBuffer = new BigUint64Array(296 / 8)
-const rusageView = new DataView(rusageBuffer.buffer)
-const rusageAddress = ptr(rusageBuffer)
-function readInstructions(): number {
-  const status = libSystem.symbols.proc_pid_rusage(process.pid, RUSAGE_INFO_V4, rusageAddress)
-  if (status !== 0) throw new Error(`proc_pid_rusage failed: ${status}`)
-  return Number(rusageView.getBigUint64(RI_INSTRUCTIONS, true))
-}
-
-type Numbers = Record<string, number>
-const median = (values: number[]) => {
-  if (values.length === 0) return 0
-  const sorted = [...values].sort((a, b) => a - b)
-  const middle = sorted.length >> 1
-  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
-}
-const sum = (values: number[]) => values.reduce((a, b) => a + b, 0)
-const mean = (values: number[]) => (values.length ? sum(values) / values.length : 0)
-
-// Two reads in a row measure what a stage's own pair of reads adds to it.
-const readOverhead = (() => {
-  const deltas: number[] = []
-  for (let i = 0; i < 200; i++) {
-    const a = readInstructions()
-    const b = readInstructions()
-    deltas.push(b - a)
-  }
-  return median(deltas)
-})()
 
 // Imported by the app chosen only: the stack app's StyleX files are not transformed in a plain run.
 const Mailbox =
@@ -134,52 +112,17 @@ renderer.clockPause()
 renderer.setInlineDraws(false)
 if (process.env.HOVER_RESYNC === "live") renderer.setHoverResyncByFrame(false)
 
-// Counted from the first call, so the settle's events are in the totals too; each tick reads and resets them.
-const emitted = new Map<string, number>()
-const batches = { calls: 0, bytes: 0 }
-if (!RAW) {
-  const drain = native.drainEvents.bind(native)
-  native.drainEvents = () => {
-    const events = drain()
-    for (const event of events) emitted.set(event.eventType, (emitted.get(event.eventType) ?? 0) + 1)
-    return events
-  }
-  const target = renderer as unknown as { applyBatch: (bytes: Uint8Array) => number[] }
-  const apply = target.applyBatch
-  target.applyBatch = (bytes) => {
-    batches.calls++
-    batches.bytes += bytes.length
-    return apply(bytes)
-  }
-}
+const runner = createTickRunner(renderer, {
+  tickMs: TICK_MS,
+  advanceExecutor: process.env.ACTIVE === "1" || process.env.EXECUTOR_CLOCK === "1",
+  split: SPLIT,
+  raw: RAW,
+})
+const frameStep = runner.frameStep
+const runTick = runner.runTick
 
-// The caret's timer runs on the executor's clock, which clockAdvance does not move.
-const advanceExecutor = (ms: number) => {
-  if (process.env.ACTIVE === "1" || process.env.EXECUTOR_CLOCK === "1") renderer.advanceTime(ms)
-}
 
-function frameStep(ms: number) {
-  renderer.clockAdvance(ms)
-  advanceExecutor(ms)
-  renderer.dispatchNativeEvents()
-  renderer.drawFrame()
-}
-
-// Settle: a few frames, the clock advanced past startup work (timers, animations, scrollbar fades), then frames until
-// nothing paints for a second of ticks.
-for (let i = 0; i < 5; i++) frameStep(TICK_MS)
-renderer.clockAdvance(3000)
-renderer.dispatchNativeEvents()
-for (let i = 0; i < 5; i++) frameStep(TICK_MS)
-{
-  let quiet = 0
-  for (let i = 0; i < 600 && quiet < 120; i++) {
-    const before = renderer.getPaintedFrameCount()
-    frameStep(TICK_MS)
-    quiet = renderer.getPaintedFrameCount() === before ? quiet + 1 : 0
-  }
-  if (quiet < 120 && process.env.SETTLE_LAX !== "1") throw new Error("the window still paints after 600 ticks of settling")
-}
+runner.settle(process.env.SETTLE_LAX === "1")
 
 if (process.env.ACTIVE === "1") {
   // The caret of the autofocused search input blinks only while the window is key.
@@ -216,148 +159,6 @@ function findList(): TestElement {
 const list = findList()
 const scrollTop = () => renderer.getScrollMetrics(list.id)![1]!
 
-function flatten(prefix: string, value: unknown, out: Numbers) {
-  if (typeof value === "number") out[prefix] = value
-  else if (typeof value === "string" && value !== "") {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(value)
-    } catch {
-      return
-    }
-    if (parsed && typeof parsed === "object") {
-      for (const [key, inner] of Object.entries(parsed)) flatten(`${prefix}.${key}`, inner, out)
-    } else if (typeof parsed === "number") out[prefix] = parsed
-  } else if (value && typeof value === "object") {
-    for (const [key, inner] of Object.entries(value)) flatten(`${prefix}.${key}`, inner, out)
-  }
-}
-
-function snapshotCounters(): Numbers {
-  const out: Numbers = {}
-  flatten("build", renderer.getBuildCounters(), out)
-  flatten("retained", renderer.getRetainedCounters(), out)
-  flatten("frameWork", renderer.getFrameWorkCounters(), out)
-  flatten("layout", renderer.getLayoutCounters(), out)
-  flatten("patch", renderer.getPatchCounters(), out)
-  out["layoutPasses"] = renderer.getLayoutPassCount()
-  return out
-}
-
-function diffCounters(before: Numbers, after: Numbers): Numbers {
-  const delta: Numbers = {}
-  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
-    const change = (after[key] ?? 0) - (before[key] ?? 0)
-    if (change !== 0) delta[key] = change
-  }
-  return delta
-}
-
-interface Tick {
-  label: string
-  category: string
-  inputInstr: number
-  /** SPLIT=1 only: the native simulate call, of which the rest of `inputInstr` is the JS dispatch. */
-  nativeInstr: number
-  clockInstr: number
-  drawInstr: number
-  paintedInput: number
-  paintedClock: number
-  paintedDraw: number
-  passesInput: number
-  passesClock: number
-  passesDraw: number
-  counters: Numbers
-  emitted: Numbers
-  batchCalls: number
-  batchBytes: number
-}
-
-interface Step {
-  label: string
-  category: (tick: Tick) => string
-  input: (() => void) | null
-  /** Replaces the whole input stage (SPLIT=1 times the native call apart). */
-  nativeInput?: () => void
-}
-
-function runTick(step: Step): Tick {
-  const tick: Tick = {
-    label: step.label,
-    category: "",
-    inputInstr: 0,
-    nativeInstr: 0,
-    clockInstr: 0,
-    drawInstr: 0,
-    paintedInput: 0,
-    paintedClock: 0,
-    paintedDraw: 0,
-    passesInput: 0,
-    passesClock: 0,
-    passesDraw: 0,
-    counters: {},
-    emitted: {},
-    batchCalls: 0,
-    batchBytes: 0,
-  }
-  const paintedBefore = renderer.getPaintedFrameCount()
-  const passesBefore = renderer.getLayoutPassCount()
-  const countersBefore = snapshotCounters()
-  emitted.clear()
-  batches.calls = 0
-  batches.bytes = 0
-
-  if (step.input) {
-    if (SPLIT && step.nativeInput) {
-      const a = readInstructions()
-      step.nativeInput()
-      const b = readInstructions()
-      renderer.dispatchNativeEvents()
-      const c = readInstructions()
-      tick.nativeInstr = b - a - readOverhead
-      tick.inputInstr = c - a - 2 * readOverhead
-    } else {
-      const a = readInstructions()
-      step.input()
-      const b = readInstructions()
-      tick.inputInstr = b - a - readOverhead
-    }
-  }
-  const paintedInput = renderer.getPaintedFrameCount()
-  const passesInput = renderer.getLayoutPassCount()
-
-  const c0 = readInstructions()
-  renderer.clockAdvance(TICK_MS)
-  advanceExecutor(TICK_MS)
-  renderer.dispatchNativeEvents()
-  const c1 = readInstructions()
-  tick.clockInstr = c1 - c0 - readOverhead
-  const paintedClock = renderer.getPaintedFrameCount()
-  const passesClock = renderer.getLayoutPassCount()
-
-  const d0 = readInstructions()
-  renderer.drawFrame()
-  const d1 = readInstructions()
-  tick.drawInstr = d1 - d0 - readOverhead
-
-  tick.paintedInput = paintedInput - paintedBefore
-  tick.paintedClock = paintedClock - paintedInput
-  tick.paintedDraw = renderer.getPaintedFrameCount() - paintedClock
-  tick.passesInput = passesInput - passesBefore
-  tick.passesClock = passesClock - passesInput
-  tick.passesDraw = renderer.getLayoutPassCount() - passesClock
-  tick.counters = diffCounters(countersBefore, snapshotCounters())
-  tick.emitted = Object.fromEntries(emitted)
-  tick.batchCalls = batches.calls
-  tick.batchBytes = batches.bytes
-  tick.category = step.category(tick)
-  return tick
-}
-
-const tickTotal = (tick: Tick) => tick.inputInstr + tick.clockInstr + tick.drawInstr
-const paintedOf = (tick: Tick) => tick.paintedInput + tick.paintedClock + tick.paintedDraw
-const VISIBLE_RANGE = "visibleRange"
-const visibleRangeOf = (tick: Tick) => tick.emitted[VISIBLE_RANGE] ?? 0
 
 // ── Steps ───────────────────────────────────────────────────────
 
@@ -477,135 +278,28 @@ steps.forEach((step, index) => {
   if (PHASE === "scroll" && index === half - 1) scrollTopAfterDown = scrollTop()
 })
 if (PHASE === "scroll") scrollTopAfterUp = scrollTop()
-if (process.env.DUMP_TICKS) {
-  const { writeFileSync } = await import("node:fs")
-  writeFileSync(
-    process.env.DUMP_TICKS,
-    ticks
-      .map((tick) =>
-        JSON.stringify({
-          ...Object.fromEntries(Object.entries(tick.counters).filter(([key]) => process.env.DUMP_ALL === "1" || key.startsWith("patch.scrollPatch"))),
-          ...(process.env.DUMP_ALL === "1" ? { inputInstr: tick.inputInstr, clockInstr: tick.clockInstr, drawInstr: tick.drawInstr, batchCalls: tick.batchCalls, batchBytes: tick.batchBytes } : {}),
-        }),
-      )
-      .join("\n"),
-  )
-}
+if (process.env.DUMP_TICKS) dumpTicks(process.env.DUMP_TICKS, ticks, process.env.DUMP_ALL === "1")
 const tail = tailSteps.map(runTick)
 const finalTailPainted = sum(tail.map(paintedOf))
 
 // ── Report ──────────────────────────────────────────────────────
 
-const M = (value: number, digits = 3) => (value / 1e6).toFixed(digits)
-const pad = (text: string, width: number) => text.padEnd(width)
-const num = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(2))
-
-function summarize(name: string, list: Tick[]) {
-  if (list.length === 0) return
-  const totals = list.map(tickTotal)
-  console.log(`\n[${name}] ${list.length} ticks`)
-  console.log(
-    `  instructions: total ${M(sum(totals), 1)}M  per tick mean ${M(mean(totals))}M  median ${M(median(totals))}M  p95 ${M([...totals].sort((a, b) => a - b)[Math.floor(totals.length * 0.95)]!)}M`,
-  )
-  const stage = (label: string, pick: (tick: Tick) => number) =>
-    `${label} ${M(mean(list.map(pick)))}M (median ${M(median(list.map(pick)))}M)`
-  console.log(`  split per tick: ${stage("input", (t) => t.inputInstr)}  ${stage("clock+dispatch", (t) => t.clockInstr)}  ${stage("drawFrame", (t) => t.drawInstr)}`)
-  if (SPLIT && list[0]!.nativeInstr > 0) {
-    console.log(`  input stage: ${stage("native simulate", (t) => t.nativeInstr)}  ${stage("JS dispatch+Solid", (t) => t.inputInstr - t.nativeInstr)}`)
-  }
-  const painted = list.map(paintedOf)
-  const histogram = new Map<number, number>()
-  for (const count of painted) histogram.set(count, (histogram.get(count) ?? 0) + 1)
-  console.log(
-    `  frames painted: ${sum(painted)} (${(sum(painted) / list.length).toFixed(3)} per tick; in input ${sum(list.map((t) => t.paintedInput))}, in clock ${sum(list.map((t) => t.paintedClock))}, in drawFrame ${sum(list.map((t) => t.paintedDraw))})  ticks by frames painted: ${[...histogram].sort((a, b) => a[0] - b[0]).map(([n, c]) => `${n}:${c}`).join(" ")}`,
-  )
-  console.log(
-    `  layout-only passes: ${sum(list.map((t) => t.passesInput + t.passesClock + t.passesDraw))} (${(sum(list.map((t) => t.passesInput + t.passesClock + t.passesDraw)) / list.length).toFixed(3)} per tick; in input ${sum(list.map((t) => t.passesInput))}, in clock ${sum(list.map((t) => t.passesClock))}, in drawFrame ${sum(list.map((t) => t.passesDraw))})`,
-  )
-  const types = new Set<string>()
-  for (const tick of list) for (const type of Object.keys(tick.emitted)) types.add(type)
-  const emittedLine = [...types].sort().map((type) => `${type} ${(sum(list.map((t) => t.emitted[type] ?? 0)) / list.length).toFixed(3)}`)
-  console.log(`  native->JS events per tick: ${emittedLine.join("  ") || "none"}  (total ${sum(list.map((t) => sum(Object.values(t.emitted))))}; ${VISIBLE_RANGE} total ${sum(list.map(visibleRangeOf))})`)
-  console.log(`  applyBatch per tick: ${(sum(list.map((t) => t.batchCalls)) / list.length).toFixed(3)} calls, ${(sum(list.map((t) => t.batchBytes)) / list.length).toFixed(0)} bytes`)
-  const counterNames = new Set<string>()
-  for (const tick of list) for (const key of Object.keys(tick.counters)) counterNames.add(key)
-  if (counterNames.size === 0) console.log("  counters: no change on any tick")
-  else {
-    const retainKeys = [...counterNames].filter((key) => /retain/i.test(key)).sort()
-    console.log("  retain reasons and retained counters per tick (mean / median / min..max):")
-    if (retainKeys.length === 0) console.log("    none changed")
-    for (const key of retainKeys) {
-      const values = list.map((t) => t.counters[key] ?? 0)
-      console.log(`    ${pad(key, 44)} ${num(mean(values)).padStart(10)} ${num(median(values)).padStart(8)}  ${Math.min(...values)}..${Math.max(...values)}`)
-    }
-    console.log("  all counter deltas per tick (mean / median / min..max), nonzero only:")
-    for (const key of [...counterNames].sort()) {
-      const values = list.map((t) => t.counters[key] ?? 0)
-      console.log(`    ${pad(key, 44)} ${num(mean(values)).padStart(10)} ${num(median(values)).padStart(8)}  ${Math.min(...values)}..${Math.max(...values)}`)
-    }
-  }
-}
-
 console.log(`phase ${PHASE}: ${steps.length} ticks of ${TICK_MS.toFixed(3)} ms${PHASE === "idle" ? "" : `, ${EVENTS} events per direction`}`)
 if (PHASE === "scroll") {
   console.log(`scrollTop after down: ${scrollTopAfterDown} (expected ${EVENTS * SCROLL_DELTA}), after up: ${scrollTopAfterUp} (expected 0)`)
 }
-summarize(PHASE, ticks)
+summarize(PHASE, ticks, SPLIT)
 if (PHASE === "scroll") {
-  summarize("scroll down", ticks.slice(0, half))
-  summarize("scroll up", ticks.slice(half))
+  summarize("scroll down", ticks.slice(0, half), SPLIT)
+  summarize("scroll up", ticks.slice(half), SPLIT)
 }
 if (PHASE !== "idle") {
   const categories = [...new Set(ticks.map((t) => t.category))]
-  if (categories.length > 1) for (const category of categories) summarize(`${PHASE}: ${category}`, ticks.filter((t) => t.category === category))
+  if (categories.length > 1) for (const category of categories) summarize(`${PHASE}: ${category}`, ticks.filter((t) => t.category === category), SPLIT)
 }
-if (PHASE === "scroll") {
-  const total = (key: string) => sum(ticks.map((t) => t.counters[key] ?? 0))
-  const frames = total("patch.scrollPatch.frames")
-  const eligible = total("patch.scrollPatch.eligible")
-  const reasons = Object.fromEntries(
-    [...new Set(ticks.flatMap((t) => Object.keys(t.counters)))]
-      .filter((key) => key.startsWith("patch.scrollPatch.reasons."))
-      .map((key) => [key.slice("patch.scrollPatch.reasons.".length), total(key)]),
-  )
-  const held = Object.fromEntries(
-    [...new Set(ticks.flatMap((t) => Object.keys(t.counters)))]
-      .filter((key) => key.startsWith("patch.scrollPatch.held."))
-      .map((key) => [key.slice("patch.scrollPatch.held.".length), total(key)]),
-  )
-  console.log(`scrollPatch held (every reason that held, first or not): ${JSON.stringify(held)}`)
-  console.log(
-    `\nscrollPatch: ${frames} classified of ${ticks.length} ticks, eligible ${eligible} (${((100 * eligible) / Math.max(frames, 1)).toFixed(1)}%), mispredicted ${total("patch.scrollPatch.mispredicted")}, hover-only ${total("patch.scrollPatch.hoverOnly")} (eligible with the pointer elsewhere ${(((eligible + total("patch.scrollPatch.hoverOnly")) * 100) / Math.max(frames, 1)).toFixed(1)}%), reasons ${JSON.stringify(reasons)}`,
-  )
-}
-if (PHASE === "scroll") {
-  const instr = (t: Tick) => t.inputInstr + t.clockInstr + t.drawInstr
-  const patchedTicks = ticks.filter((t) => (t.counters["patch.scrollPatch.patched"] ?? 0) > 0)
-  const wholeTicks = ticks.filter((t) => (t.counters["patch.scrollPatch.patched"] ?? 0) === 0)
-  const declines = Object.fromEntries(
-    [...new Set(ticks.flatMap((t) => Object.keys(t.counters)))]
-      .filter((key) => key.startsWith("patch.scrollPatch.applyDeclines."))
-      .map((key) => [key.slice("patch.scrollPatch.applyDeclines.".length), sum(ticks.map((t) => t.counters[key] ?? 0))]),
-  )
-  const total = (key: string) => sum(ticks.map((t) => t.counters[key] ?? 0))
-  const membershipTicks = ticks.filter((t) => (t.counters["patch.scrollPatch.membershipFrames"] ?? 0) > 0)
-  console.log(
-    `scrollPatch membership translates ${membershipTicks.length} of ${ticks.length} ticks (rows built ${total("patch.scrollPatch.rowsBuilt")}, rows removed ${total("patch.scrollPatch.rowsRemoved")}), median ${(median(membershipTicks.map(instr)) / 1e6).toFixed(3)}M, the other patched ticks ${(mean(patchedTicks.filter((t) => !membershipTicks.includes(t)).map(instr)) / 1e6).toFixed(3)}M`,
-  )
-  console.log(
-    `scrollPatch patched ${patchedTicks.length} of ${ticks.length} ticks, applyDeclines ${JSON.stringify(declines)}; instructions per tick: mean ${(mean(ticks.map(instr)) / 1e6).toFixed(3)}M, patched ticks ${(mean(patchedTicks.map(instr)) / 1e6).toFixed(3)}M, other ticks ${(mean(wholeTicks.map(instr)) / 1e6).toFixed(3)}M`,
-  )
-}
-{
-  const instr = (t: Tick) => t.inputInstr + t.clockInstr + t.drawInstr
-  const patched = ticks.filter((t) => (t.counters["patch.patchedFrames"] ?? 0) > 0)
-  const rest = ticks.filter((t) => (t.counters["patch.patchedFrames"] ?? 0) === 0)
-  const total = (key: string) => sum(ticks.map((t) => t.counters[key] ?? 0))
-  console.log(
-    `patchedFrames ${patched.length} of ${ticks.length} ticks: ${(mean(patched.map(instr)) / 1e6).toFixed(3)}M per patched tick (drawFrame ${(mean(patched.map((t) => t.drawInstr)) / 1e6).toFixed(3)}M), other ticks ${(mean(rest.map(instr)) / 1e6).toFixed(3)}M, total ${(sum(ticks.map(instr)) / 1e6).toFixed(2)}M; sceneRebuilds ${total("patch.sceneRebuilds")} inPlacePrimitives ${total("patch.inPlacePrimitives")}`,
-  )
-}
-summarize("tail after input", tail)
+if (PHASE === "scroll") reportScrollPatch(ticks)
+reportPatchedFrames(ticks)
+summarize("tail after input", tail, SPLIT)
 console.log(`\nframes painted in the tail: ${finalTailPainted}`)
 
 if (process.env.JSON === "1") console.log(JSON.stringify({ phase: PHASE, ticks, tail }))

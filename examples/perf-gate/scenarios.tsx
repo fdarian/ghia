@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url'
+import type { JSX } from 'solid-js'
 import { createTestRoot } from '@ghia/solid/testing'
 import { decodeWireBatchForTest, type TestRenderer } from '@ghia/native/testing'
 import { App, type Message } from './app'
@@ -9,6 +10,7 @@ import {
   sectionTop,
   type SectionName,
 } from './hover-idioms'
+import { App as PageApp, type FeedFlag, type PageHandle } from '../solid/plain-scroll/App'
 
 const FRAME_MS = 1000 / 120
 const MESSAGE_COUNT = 200
@@ -81,6 +83,8 @@ type Session = {
   mount(): void
   /** What the fixture needs to be in the state its scenarios start from once it has settled: the mailbox focuses its search input. */
   ready(): void
+  /** Mounts another app in the window instead of the mailbox. */
+  mountPage(page: () => JSX.Element): void
   frame(): void
   dispose(): void
 }
@@ -130,6 +134,7 @@ function openWindow(fixture: Fixture): Session {
       }
       if (renderer.getFocusedElementId() !== input.id) throw new Error('the search input is not focused')
     },
+    mountPage: (page) => root.render(page),
     dispose: () => root.unmount(),
   }
 }
@@ -361,6 +366,62 @@ function idiomHover(name: string, section: SectionName, transitions: boolean, wh
   }
 }
 
+const PAGE_TICKS = 120
+const PAGE_WHEEL_DELTA = 60
+const PAGE_WHEEL_AT = { x: 400, y: 300 }
+
+/**
+ * An ordinary `overflow: auto` page of examples/solid/plain-scroll wheeled down PAGE_TICKS ticks and back, a frame after each:
+ * 7200 px each way, four of the 1800 px overscans of its retained cards. The fixture is the profile's own App, so the counts
+ * and the profile describe one page.
+ */
+function plainPage(name: string, page: 'feed' | 'chat', feedFlags: FeedFlag[], chatMessages: number): Scenario {
+  return {
+    name,
+    fixture: mailbox('inline'),
+    prepare(session) {
+      const renderer = session.renderer
+      let handle: (() => PageHandle) | undefined
+      session.mountPage(() => (
+        <PageApp page={page} feedFlags={new Set(feedFlags)} chatMessages={chatMessages} fontFamily={FONT_FAMILY} onReady={(ready) => (handle = ready)} />
+      ))
+      for (let i = 0; i < 5; i++) session.frame()
+      renderer.clockAdvance(3000)
+      renderer.advanceTime(3000)
+      for (let i = 0; i < 5; i++) session.frame()
+      if (!handle) throw new Error('the page did not call onReady')
+      const scroller = renderer.findByTestId('scroller')
+      if (!scroller) throw new Error('the page has no scroller')
+      const metrics = () => {
+        const read = renderer.getScrollMetrics(scroller.id)
+        if (!read) throw new Error('the scroller has no scroll metrics')
+        return read
+      }
+      const wheel = (delta: number) => {
+        renderer.dispatchScrollWheel(PAGE_WHEEL_AT.x, PAGE_WHEEL_AT.y, 0, delta, undefined, 'moved')
+        session.frame()
+      }
+      renderer.dispatchMouseMove(PAGE_WHEEL_AT.x, PAGE_WHEEL_AT.y)
+      for (let i = 0; i < 3; i++) session.frame()
+      const startTop = metrics()[1]
+      const reach = metrics()[3] - metrics()[5]
+      if (reach < PAGE_TICKS * PAGE_WHEEL_DELTA) throw new Error(`${name}: the page scrolls ${reach} px, the span wheels ${PAGE_TICKS * PAGE_WHEEL_DELTA}`)
+      const patchedBefore = renderer.getPatchCounters().scrollPatch.patched
+      return {
+        run() {
+          for (let i = 0; i < PAGE_TICKS; i++) wheel(PAGE_WHEEL_DELTA)
+          for (let i = 0; i < PAGE_TICKS; i++) wheel(-PAGE_WHEEL_DELTA)
+        },
+        verify() {
+          if (metrics()[1] !== startTop) throw new Error(`${name}: the page ended at ${metrics()[1]}, not where it started (${startTop})`)
+          // A page that only ever drew whole frames would end where it began too; how many ticks translate is what the counts pin.
+          if (renderer.getPatchCounters().scrollPatch.patched <= patchedBefore) throw new Error(`${name}: the wheel was not carried by the scroll patch`)
+        },
+      }
+    },
+  }
+}
+
 export const scenarios: Scenario[] = [
   mount,
   {
@@ -445,6 +506,8 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-transition-colors-var', 'transition-colors-var', true),
   idiomHover('hover-scroller-transition', 'scroller-transition', true, 'Outside'),
   idiomHover('hover-state-variants', 'state-variants', false, 'Hover'),
+  plainPage('scroll-feed', 'feed', ['divider', 'wrapper'], 0),
+  plainPage('scroll-chat', 'chat', [], 200),
   {
     name: 'idle',
     fixture: mailbox('inline'),

@@ -39,14 +39,15 @@ type Log = { scrolls: number[][]; clicks: number[]; hovers: string[]; inners: Re
 /**
  * `hover`: each row takes another background under the pointer. `count`: how many rows the page has. `rich`: rows as the mailbox of
  * ghia-bench makes them, with positioned boxes in each (an avatar, a column of two lines that an ellipsis cuts): what a row hands to the
- * stacking context of its own is not painted where its parent's children are.
+ * stacking context of its own is not painted where its parent's children are. `divider`: a childless box of 1 px with a background
+ * after each row, which is no root. `wrapper`: the rows are in a box with a background, too big to be a root.
  */
-type Options = { hover?: boolean; count?: number; rich?: boolean; events?: boolean; inner?: boolean; tint?: boolean; salt?: number }
+type Options = { hover?: boolean; count?: number; rich?: boolean; events?: boolean; inner?: boolean; tint?: boolean; salt?: number; divider?: boolean; wrapper?: boolean }
 
-function Page({ log, layout, bar, hover, rich, events, inner, tint, salt = 0, count = COUNT }: { log: Log; layout: Layout; bar: boolean } & Options) {
+function Page({ log, layout, bar, hover, rich, events, inner, tint, divider, wrapper, salt = 0, count = COUNT }: { log: Log; layout: Layout; bar: boolean } & Options) {
   const rows = Array.from({ length: count }, (_, index) => (
+    <React.Fragment key={index}>
     <div
-      key={index}
       testId={`row-${index}`}
       onClick={() => log.clicks.push(index)}
       onPointerEnter={events ? () => log.hovers.push(`enter ${index}`) : undefined}
@@ -91,6 +92,20 @@ function Page({ log, layout, bar, hover, rich, events, inner, tint, salt = 0, co
         <div style={{ color: "#ffffff" }}>{`row-${index}`}</div>
       )}
     </div>
+    {divider ? (
+      <div
+        testId={`divider-${index}`}
+        style={{
+          position: layout === "flow" ? undefined : "absolute",
+          top: layout === "flow" ? undefined : index * ROW + ROW - 1,
+          width: ROW_WIDTH,
+          height: 1,
+          flexShrink: 0,
+          backgroundColor: "#ddeeff",
+        }}
+      />
+    ) : null}
+    </React.Fragment>
   ))
   return (
     <div
@@ -102,7 +117,11 @@ function Page({ log, layout, bar, hover, rich, events, inner, tint, salt = 0, co
       style={{ width: 200, height: VIEWPORT, overflowY: "auto", scrollbarWidth: bar ? undefined : "none", ...(tint ? { backgroundColor: "#101820" } : {}) }}
     >
       {layout !== "flow" ? (
-        <div testId="inner" style={{ position: "relative", width: "100%", height: count * ROW }}>
+        <div testId="inner" style={{ position: "relative", width: "100%", height: count * ROW, ...(wrapper ? { backgroundColor: "#182028" } : {}) }}>
+          {rows}
+        </div>
+      ) : wrapper ? (
+        <div testId="inner" style={{ backgroundColor: "#182028" }}>
           {rows}
         </div>
       ) : (
@@ -174,8 +193,8 @@ function seen(renderer, points: Array<[number, number]>) {
 }
 
 /** The steps run on a page with the translate on or off; each is seen after. */
-function run(translate: boolean, layout: Layout, steps: number[], points: Array<[number, number]>, bar = false) {
-  const opened = open(translate, layout, bar)
+function run(translate: boolean, layout: Layout, steps: number[], points: Array<[number, number]>, bar = false, options: Options = {}) {
+  const opened = open(translate, layout, bar, options)
   const renderer = opened.renderer
   try {
     // A wheel and its way back record the rows, put them elsewhere and show the bar.
@@ -219,6 +238,27 @@ describeNative("the content of a div scroller moved by a wheel", { timeout: TIME
       expect(on.log.scrolls.length).toBe(wheels.length)
       expect(on.log.scrolls.at(-1)).toEqual(on.frames.at(-1).scrollOffset)
     })
+  }
+
+  // What a page paints between its roots is a quad no root holds: it moves with the translate, as the picture, the boxes and the hits
+  // of the build say.
+  for (const layout of ["absolute", "flow"] as const) {
+    for (const [what, options] of [
+      ["a childless divider of 1 px between the rows", { divider: true }],
+      ["a box with a background that holds the rows", { wrapper: true }],
+      ["dividers in a box with a background", { divider: true, wrapper: true }],
+    ] as const) {
+      unverified(`draws every wheel step over rows with ${what} in ${layout === "absolute" ? "a box that holds them" : "the flow"} as a translate, the same as the build`, () => {
+        const on = run(true, layout, wheels, points, false, options)
+        const off = run(false, layout, wheels, points, false, options)
+        expect(off.counters.frames).toBe(0)
+        expect(on.counters.mispredicted).toBe(0)
+        expect(on.counters.held["NotRelocatable.unrooted"]).toBe(0)
+        expect(on.translated, "every step is a translate").toEqual(wheels.map(() => true))
+        expect(on.frames).toEqual(off.frames)
+        expect(on.log.scrolls).toEqual(off.log.scrolls)
+      })
+    }
   }
 
   it("draws the same picture, boxes and hits under the verifier, and the verifier finds no difference", () => {
