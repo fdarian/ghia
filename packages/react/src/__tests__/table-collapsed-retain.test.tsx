@@ -512,7 +512,7 @@ describeNative("rows of a table with collapsed borders are retained roots", { ti
     }
   })
 
-  it("a transition of a border colour is built whole every tick and shows what a build without retention shows", () => {
+  it("a transition of a border colour shows what a build without retention shows", () => {
     const fading: Scene = { ...scene, classes: { 3: "fade", 4: "fade" } }
     const steps = (root, record) => {
       const renderer = root.renderer
@@ -526,17 +526,30 @@ describeNative("rows of a table with collapsed borders are retained roots", { ti
     expectEqualToWhole(fading, steps)
   })
 
-  unverified("the ticks of a border colour run are not patched", () => {
+  unverified("the table is the unit of a border colour run, and no row is patched for it", () => {
+    // A unit holds at most 256 elements: a table of 50 rows is too big for one, and each tick of its run is a frame built whole.
+    const fading: Scene = { rows: range(8), classes: { 3: "fade" } }
+    const on = play(fading, ON, (root, record) => {
+      const renderer = root.renderer
+      record("hover", () => move(renderer, center(3)))
+      for (let index = 0; index < 8; index++) record(`tick ${index}`, () => elapse(renderer))
+    })
+    // The hover changes a border, which a patch of the row does not repaint: a frame built whole. The ticks are patches of the table.
+    expect(on.counts.hover.whole, "the hover").toBeGreaterThanOrEqual(1)
+    for (let index = 0; index < 8; index++) {
+      expect(on.counts[`tick ${index}`].patched, `tick ${index} ${on.counts[`tick ${index}`].reasons}`).toBe(1)
+      expect(on.counts[`tick ${index}`].whole, `tick ${index}`).toBe(0)
+    }
+  })
+
+  unverified("a border colour run in a table too big to be a unit is built whole each tick", () => {
     const fading: Scene = { ...scene, classes: { 3: "fade" } }
     const on = play(fading, ON, (root, record) => {
       const renderer = root.renderer
-      for (let cycle = 0; cycle < 2; cycle++) {
-        record(`cycle ${cycle} hover`, () => move(renderer, center(3)))
-        for (let index = 0; index < 8; index++) record(`cycle ${cycle} tick ${index}`, () => elapse(renderer))
-        record(`cycle ${cycle} leave`, () => move(renderer, [WIDTH - 4, 430]))
-      }
+      record("hover", () => move(renderer, center(3)))
+      for (let index = 0; index < 8; index++) record(`tick ${index}`, () => elapse(renderer))
     })
-    for (let index = 0; index < 8; index++) expect(on.counts[`cycle 1 tick ${index}`].patched, `tick ${index}`).toBe(0)
+    for (let index = 0; index < 8; index++) expect(on.counts[`tick ${index}`].patched, `tick ${index}`).toBe(0)
   })
 
   it("a hover that changes the colour of a border of a cell is a frame built whole", () => {

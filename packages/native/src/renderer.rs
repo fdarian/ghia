@@ -12470,13 +12470,16 @@ fn build_element_unpumped(
             ctx.keyframes,
             ctx.now,
         );
-        // The table paints the borders of its parts, which a patch of a part does not repaint: a run of a border colour
-        // in one is a frame built whole, as a run that moves a box is.
+        // The table paints the borders of its parts, which a patch of a part does not repaint: a run of a border colour in
+        // one is the table's to draw, as a unit, and no part's.
         let borders_are_the_tables = ctx.inherited.table.collapse
             && crate::layout::table::part(element).is_some()
             && (ctx.css_transitions.animates_border_colour(id)
                 || ctx.css_animations.animates_border_colour(id)
                 || ctx.motion_states.get(&id).is_some_and(|state| state.animates_border_colour()));
+        if paints_only && borders_are_the_tables {
+            ctx.retain.borders_run();
+        }
         ctx.retain.paints_only(paints_only && !borders_are_the_tables);
         tree.relevance.note_layout_run(id, !paints_only);
     } else {
@@ -13334,6 +13337,7 @@ pub(crate) fn build_host_container(
         && crate::layout::table::part(element) == Some(crate::layout::table::Part::Table);
     let used_from = ctx.collapsed.len();
     if collapsed_table {
+        ctx.retain.collapsed_table();
         resolve_collapsed_borders(ctx, CollapsedTable::Element(element, style), window.scale_factor());
     }
     el = crate::layout::table::apply(el, ctx.tree, element, style, &ctx.inherited.table, &ctx.tree.resolved.borrow().collapsed);
@@ -13904,6 +13908,7 @@ fn build_plan(
                 let used_from = ctx.collapsed.len();
                 let ids: Vec<u64> = parts.iter().map(|(id, _)| *id).collect();
                 if ctx.inherited.table.collapse {
+                    ctx.retain.collapsed_table();
                     resolve_collapsed_borders(ctx, CollapsedTable::Anonymous(key, &ids), window.scale_factor());
                 }
                 let blocks: Vec<_> = parts.iter().map(|(id, at)| (crate::text::inline::Child::Block(*id), *at)).collect();

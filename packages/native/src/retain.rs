@@ -739,6 +739,11 @@ struct Node {
     effects_end: usize,
     skipped: Option<Skipped>,
     paints_only: bool,
+    /// What runs on the element changes the colour of a border that its table paints (`Retain::borders_run`): it only paints,
+    /// but not in a root of its own.
+    borders_run: bool,
+    /// The element is a table with collapsed borders, which paints the borders of its parts.
+    collapsed_table: bool,
     /// Whether gpui was handed the element to record when it was left, and the overscan it was
     /// recorded with (`Recording::overscan`).
     wrapped: Option<Option<gpui::Pixels>>,
@@ -3414,6 +3419,24 @@ impl Retain {
         }
     }
 
+    /// What runs on the element being built, a part of a table with collapsed borders, changes the colour of a border: it
+    /// only paints, but the table paints the border, and a patch of the part does not repaint it. The part is no unit and no
+    /// patch root for it, and the table is the unit of what runs in it while this does (`unit_facts`).
+    pub(crate) fn borders_run(&mut self) {
+        if let Some(node) = self.top() {
+            node.borders_run = true;
+        }
+    }
+
+    /// The element being built is a table with collapsed borders, or holds an anonymous table with them (no element is that
+    /// table: the element around its parts is). A unit that is that element builds the parts again with it, since it is the
+    /// table that paints their borders.
+    pub(crate) fn collapsed_table(&mut self) {
+        if let Some(node) = self.top() {
+            node.collapsed_table = true;
+        }
+    }
+
     /// Whether a tick that finds `sources` can be drawn by building again the units that hold what
     /// changed, and which they are (by element id, in the order the last frame built them). It
     /// can when, since the last frame that was built whole, nothing but time changed (the animations
@@ -3685,6 +3708,8 @@ impl Retain {
             effects_end: 0,
             skipped: None,
             paints_only: false,
+            borders_run: false,
+            collapsed_table: false,
             wrapped: None,
             forced_host: false,
             watches_relevance: false,
@@ -4389,6 +4414,42 @@ impl Retain {
         }
     }
 
+    /// Whether the build of the node `at` can be a unit if nothing else is against it, and the motion that would be
+    /// repainted. A table with collapsed borders paints the borders of its parts: while a border colour runs on one of
+    /// them, the table is the unit of everything that runs in it, and the part is none.
+    fn unit_facts(&self, at: usize, eligible: bool) -> (bool, Motion) {
+        let node = &self.nodes[at];
+        let own = Motion { dynamic: node.vol.dynamic, paints_only: node.paints_only };
+        if !node.collapsed_table || node.skipped.is_some() {
+            return (eligible, own);
+        }
+        let inside = &self.nodes[at + 1..node.end as usize];
+        if !inside.iter().any(|inner| inner.borders_run) {
+            return (eligible, own);
+        }
+        // An element with nothing running on it says nothing about whether it paints only.
+        let start = Motion { paints_only: own.paints_only || own.dynamic == 0, ..own };
+        let motion = inside.iter().fold(start, |motion, inner| Motion {
+            dynamic: motion.dynamic | inner.vol.dynamic,
+            paints_only: motion.paints_only && (inner.vol.dynamic == 0 || inner.paints_only || inner.borders_run),
+        });
+        (eligible, motion)
+    }
+
+    /// Why the part of a collapsed table at `at`, which a border colour runs on, is no unit: the table is the unit of
+    /// what runs on its parts, so it is the table's reason.
+    fn table_refusal(&self, at: usize) -> Option<Refusal> {
+        let mut up = self.nodes[at].parent;
+        while up != NO_PARENT {
+            let table = &self.nodes[up as usize];
+            if table.collapsed_table {
+                return self.records.get(&table.id).and_then(|record| record.refusal);
+            }
+            up = table.parent;
+        }
+        None
+    }
+
     /// Why the node `at`, which something runs on, is no unit, in the order `begin_unit` and `end_unit`
     /// refuse: what they judge of the build is judged here of the same facts.
     fn refusal(&self, at: usize, own: Below, escaped: bool, unit_eligible: bool, motion: Motion) -> Option<Refusal> {
@@ -4544,9 +4605,10 @@ impl Retain {
                 self.dynamic.remove(&node.id);
             }
             let (epoch, token, holes) = (own.epoch, own.token, own.holes);
-            let unit_eligible = unit_clear;
-            let motion = Motion { dynamic: node.vol.dynamic, paints_only: node.paints_only };
-            let refusal = if motion.dynamic & Dynamic::OWN != 0 {
+            let (unit_eligible, motion) = self.unit_facts(at, unit_clear);
+            let refusal = if node.borders_run {
+                self.table_refusal(at)
+            } else if motion.dynamic & Dynamic::OWN != 0 {
                 self.refusal(at, own, escaped_below, unit_eligible, motion)
             } else {
                 None
