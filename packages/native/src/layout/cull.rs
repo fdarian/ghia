@@ -86,17 +86,19 @@ impl Subtree {
         };
         let positioned = style.position.as_deref().is_some_and(|position| position != "static");
         let axes = crate::scroll::Axes::of(style);
+        // A clip on one axis cuts what is built in it on that axis only, but `painted` does not say which axis an
+        // escape reaches along, so the escape is given up when either axis clips.
+        let cuts_escape = below.escapes && !positioned && (axes.x.clips() || axes.y.clips());
         let held = if axes.x.clips() && axes.y.clips() {
             // What a clip holds is cut by it, but not what is built in it that needs more than that, nor what escapes
             // it: that is drawn outside the clip, where nothing here says how far.
-            let cuts_escape = below.escapes && !positioned;
             Subtree {
                 ink: below.ink.map(|_| 0.0),
                 painted: below.painted.filter(|_| !cuts_escape).map(|_| 0.0),
                 escapes: below.escapes,
             }
         } else {
-            below
+            Subtree { painted: below.painted.filter(|_| !cuts_escape), ..below }
         };
         Subtree {
             ink: ink_outset(style, colors, lengths).zip(held.ink).map(|(own, below)| own.max(below)),
@@ -376,6 +378,26 @@ mod tests {
         let row = of(below, r#"{"position": "absolute"}"#, false);
         assert_eq!((row.ink, row.painted, row.painted_outset()), (None, None, None));
         assert!(!row.escapes);
+    }
+
+    #[test]
+    fn a_clip_on_one_axis_gives_up_the_painted_reach_of_a_box_that_escapes_it() {
+        let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
+        let lengths = LengthContext::for_tests();
+        let of = |below: Subtree, json: &str, escapes: bool| {
+            Subtree::of_element(below, Some(&style(json)), escapes, &colors, &lengths)
+        };
+        // `overflow-x: clip` with `overflow-y: visible` clips one axis; the absolute box at `left: -40px` is placed by
+        // the relative root above the wrapper.
+        let span = of(Subtree::empty(), r#"{"position": "absolute", "left": -40}"#, true);
+        let mut inside = Subtree::empty();
+        inside.merge(span);
+        let wrapper = of(inside, r#"{"overflowX": "clip", "overflowY": "visible"}"#, false);
+        assert_eq!((wrapper.painted, wrapper.escapes), (None, true));
+        let mut below = Subtree::empty();
+        below.merge(wrapper);
+        let root = of(below, r#"{"position": "relative"}"#, false);
+        assert_eq!((root.painted, root.painted_outset()), (None, None));
     }
 
     #[test]
