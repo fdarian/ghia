@@ -192,8 +192,15 @@ export function livePropEntries(instance: Instance): Array<[string, unknown]> {
   return [...merged]
 }
 
+/** The window a node is mounted in, for the members that reach its native element: `null` for a node in no window or not mounted. */
+export function mountedContainerOf(node: HostNode | HostFragment): Container | null {
+  return stateFor(node).mounted ? liveContainerOf(node) : null
+}
+
 function methodsOf(instance: HostNode): ElementMethods {
-  return createElementMethods(containerFor(instance).nativeRenderer, instance.nativeId)
+  const container = liveContainerOf(instance)
+  if (container === null) throw new Error("The element is not in a window")
+  return createElementMethods(container.nativeRenderer, instance.nativeId)
 }
 
 class ReactHostElement extends HTMLElement implements Instance {
@@ -223,11 +230,11 @@ class ReactHostElement extends HTMLElement implements Instance {
   }
 
   hasPointerCapture(pointerId: number): boolean {
-    return stateFor(this).mounted && methodsOf(this).hasPointerCapture(pointerId)
+    return mountedContainerOf(this) !== null && methodsOf(this).hasPointerCapture(pointerId)
   }
 
   click(): void {
-    if (stateFor(this).mounted) methodsOf(this).click()
+    if (mountedContainerOf(this) !== null) methodsOf(this).click()
     else clickWithoutNativeElement(this)
   }
 
@@ -236,7 +243,7 @@ class ReactHostElement extends HTMLElement implements Instance {
   }
 
   getAnimations(options?: GetAnimationsOptions) {
-    if (!stateFor(this).mounted || !isConnected(this)) return []
+    if (mountedContainerOf(this) === null || !isConnected(this)) return []
     return methodsOf(this).getAnimations.call(this, options)
   }
 

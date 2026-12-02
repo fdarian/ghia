@@ -31,9 +31,11 @@ import {
   setTextControlSelectionRange,
   splitMotionStyle,
   syncNativeviewListeners,
+  UnmountedTextSelection,
   bindPreRenderDocumentElements,
   takePreRenderDocumentElements,
   writePopoverAttribute,
+  writtenInputValue,
 } from "@ghia/native/host"
 
 const NoEventPriority = 0
@@ -88,8 +90,10 @@ import {
   isHostInstance,
   linkChild,
   liveContainerFor,
+  liveContainerOf,
   livePropEntries,
   liveStyleOf,
+  mountedContainerOf,
   propOf,
   stateFor,
   UNBOUND_NATIVE_ID,
@@ -110,6 +114,13 @@ function attachHostMethods(instance: Instance): PublicInstance {
   return instance as PublicInstance
 }
 
+/** The window an element is mounted in, for the members of its type that call native: an element in no window or not mounted throws, as in Solid. */
+function mountedContainerFor(instance: Instance): Container {
+  const container = mountedContainerOf(instance)
+  if (container === null) throw new Error("The element is not mounted in a window")
+  return container
+}
+
 /**
  * What the members of an element's type call native with. Read when called: a node that left its window
  * with the root and was placed in another has a new id and a new window.
@@ -120,9 +131,9 @@ function hostOf(instance: Instance) {
       return instance.nativeId
     },
     get nativeRenderer() {
-      return liveContainerFor(instance).nativeRenderer
+      return mountedContainerFor(instance).nativeRenderer
     },
-    flushMutations: () => liveContainerFor(instance).renderer.flushMutations(),
+    flushMutations: () => mountedContainerFor(instance).renderer.flushMutations(),
     inputType: () => propOf(instance, "type"),
   }
 }
@@ -138,10 +149,10 @@ function attachTypeMembers(instance: Instance): void {
   } else if (instance.elementType === "img") {
     const img = instance as ImgInstance
     img.setImage = (bytes) => {
-      containerFor(img).nativeRenderer.setImage?.(img.nativeId, bytes as Buffer)
+      liveContainerOf(img)?.nativeRenderer.setImage?.(img.nativeId, bytes as Buffer)
     }
     img.setImagePixels = (width, height, pixels, options) => {
-      containerFor(img).nativeRenderer.setImagePixels?.(
+      liveContainerOf(img)?.nativeRenderer.setImagePixels?.(
         img.nativeId,
         width,
         height,
@@ -152,15 +163,35 @@ function attachTypeMembers(instance: Instance): void {
   }
 }
 
+/** The selection a control keeps in JS until it is mounted, which native holds after: see `UnmountedTextSelection`. */
+const unmountedSelections = new WeakMap<TextControlInstance, UnmountedTextSelection>()
+
+function unmountedSelectionOf(control: TextControlInstance): UnmountedTextSelection {
+  let selection = unmountedSelections.get(control)
+  if (selection === undefined) {
+    selection = new UnmountedTextSelection({
+      inputType: () => propOf(control, "type"),
+      text: () => {
+        const written = writtenInputValue(control) ?? propOf(control, "value") ?? propOf(control, "defaultValue")
+        return written === undefined ? "" : String(written)
+      },
+      valueWritten: () => writtenInputValue(control) !== undefined || propOf(control, "value") !== undefined,
+    })
+    unmountedSelections.set(control, selection)
+  }
+  return selection
+}
+
 function attachTextControlMethods(control: TextControlInstance): void {
   const textHost = hostOf(control)
-  control.select = () => selectTextControl(textHost)
+  const mounted = () => mountedContainerOf(control) !== null
+  control.select = () => (mounted() ? selectTextControl(textHost) : unmountedSelectionOf(control).select())
   control.setSelectionRange = (start, end, direction) =>
-    setTextControlSelectionRange(textHost, start, end, direction)
+    mounted() ? setTextControlSelectionRange(textHost, start, end, direction) : unmountedSelectionOf(control).setRange(start, end, direction)
   Object.defineProperties(control, {
-    selectionStart: { get: () => readTextControlSelection(textHost).start },
-    selectionEnd: { get: () => readTextControlSelection(textHost).end },
-    selectionDirection: { get: () => readTextControlSelection(textHost).direction },
+    selectionStart: { get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).start },
+    selectionEnd: { get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).end },
+    selectionDirection: { get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).direction },
   })
 }
 
