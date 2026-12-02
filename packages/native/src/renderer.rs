@@ -483,6 +483,7 @@ pub(crate) fn open_gpuix_window(
                 view.observe_media_features(window, cx);
                 view.set_frameless(request.window_options.frameless());
                 crate::events::enable_dom_hit_testing(window);
+                crate::window_set::release_idle_drawables(window);
                 crate::layout::container::allow_redraw_passes(window);
                 view.install_key_interception(window, cx);
                 view
@@ -2513,6 +2514,7 @@ impl GpuixRenderer {
                                         view.observe_media_features(window, cx);
                                         view.set_frameless(window_options.frameless());
                                         crate::events::enable_dom_hit_testing(window);
+                                        crate::window_set::release_idle_drawables(window);
                                         crate::layout::container::allow_redraw_passes(window);
                                         view.install_key_interception(window, cx);
                                         view
@@ -16198,6 +16200,9 @@ pub(crate) fn to_gpui_window_options(
         focus: options.focus.unwrap_or(true),
         show: options.show.unwrap_or(true),
         app_id: options.app_id.clone(),
+        // Ghia never reads the native tab bar state; asking builds the window's tab group in
+        // AppKit, about 11 ms for the first window of a process.
+        skips_tab_bar_state: true,
         ..Default::default()
     };
 
