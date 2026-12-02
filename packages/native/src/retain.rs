@@ -2511,6 +2511,13 @@ impl Retain {
             let before = self.dynamic.get(&id).copied().unwrap_or(0);
             let now = (before & !LANDED) | (bits & LANDED);
             self.track_patch_started(id, before, now);
+            // A frame built whole while the run went on recorded the element with what the run gave it (a colour it declared, so
+            // that the record reads none of the colour around it). With the run gone nothing tells the frame after that the
+            // element changed, and it skips it by that record: a late build then reads the colour around it under the
+            // fixed colour the record asked for (`Skip::ignores_text_color`).
+            if before & LANDED & !now != 0 {
+                self.hover_patched.push(id);
+            }
             self.land(id, now);
         }
         for &(id, bits) in started {
@@ -7726,6 +7733,7 @@ mod tests {
         retain.land_patch(&built, &[]);
         assert_eq!(retain.dynamic.get(&1), Some(&(Dynamic::Animation as u8)), "a transition that ended leaves the kinds that are not its own");
         assert_eq!(retain.dynamic.get(&2), None, "a transition that ended and nothing else is gone");
+        assert_eq!(retain.hover_patched, vec![1, 2], "the frame after builds what a run that ended in a patch left a record of");
         assert_eq!(retain.dynamic.get(&3), Some(&(Dynamic::InlineMotion as u8 | TRANSITION)));
         assert_eq!(retain.dynamic.get(&4), Some(&TRANSITION), "a transition that started");
         assert_eq!(retain.dynamic.get(&5), None);
