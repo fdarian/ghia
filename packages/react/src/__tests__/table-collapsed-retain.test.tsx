@@ -825,17 +825,26 @@ describeNative("a border colour that wins over the shorthand it follows", { time
     }
   })
 
-  // Only the counts: the pictures of a fade of the colour of a patched row are not the ones of patching off, in a separate table
-  // too, which is not what this case is about.
-  unverified("a run of the text colour is the rows' own when a border colour wins over the shorthand", () => {
+  /** A row fades its text colour in and back out, the last fade ending after the pointer left. */
+  const fadeSteps = (root, record) => {
+    const renderer = root.renderer
+    record("hover 3", () => move(renderer, center(3)))
+    for (let index = 0; index < 6; index++) record(`tick ${index}`, () => elapse(renderer))
+    record("hover 4", () => move(renderer, center(4)))
+    for (let index = 0; index < 12; index++) record(`tick b${index}`, () => elapse(renderer))
+    record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    for (let index = 0; index < 12; index++) record(`tick c${index}`, () => elapse(renderer))
+  }
+
+  it("a run of the text colour is the rows' own when a border colour wins over the shorthand, and ends in the colour of the text around", () => {
     const fading: Scene = { rows: range(ROWS), borders: "preflight", classes: { 3: "cfade", 4: "cfade" } }
-    const on = play(fading, ON, (root, record) => {
-      const renderer = root.renderer
-      record("hover 3", () => move(renderer, center(3)))
-      for (let index = 0; index < 6; index++) record(`tick ${index}`, () => elapse(renderer))
-    })
-    for (let index = 0; index < 6; index++) expect(on.counts[`tick ${index}`].patched, `tick ${index} ${on.counts[`tick ${index}`].reasons}`).toBe(1)
-    expect(on.counts["hover 3"].patched, on.counts["hover 3"].reasons).toBe(1)
+    const on = expectEqualToWhole(fading, fadeSteps)
+    // No border follows the colour that runs, so the table is not the unit of the run: the rows are patched.
+    if (!verifying) for (let index = 0; index < 6; index++) expect(on.counts[`tick ${index}`].patched, `tick ${index} ${on.counts[`tick ${index}`].reasons}`).toBe(1)
+  })
+
+  it("the tick that ends the fade of a row's colour is not painted in the colour a patch root with a colour of its own was recorded under", () => {
+    expectEqualToWhole({ rows: range(12), borders: "cells", classes: { 3: "cfade", 4: "cfade" } }, fadeSteps)
   })
 })
 

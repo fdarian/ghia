@@ -462,6 +462,8 @@ struct Record {
     /// transform with a `var()`, a `style()` query on the parent. A subtree that read none is the
     /// same build under other custom properties.
     reads_custom: bool,
+    /// A text colour was declared in the subtree (`color::reads::declared`).
+    declares_colors: bool,
     /// The element is costly to build, see [`costly`]: all that makes a root of a few elements worth it.
     costly: bool,
     subtree: crate::layout::cull::Subtree,
@@ -767,6 +769,8 @@ struct Node {
     /// `custom_properties::reads::count` when the element was entered, while it is built.
     custom_reads_at: u64,
     reads_custom: bool,
+    colors_declared_at: u64,
+    declares_colors: bool,
 }
 
 impl Node {
@@ -3367,6 +3371,12 @@ impl Retain {
         self.makes_box_roots = on && std::env::var_os("GPUIX_BOX_ROOTS_OFF").is_none();
     }
 
+    /// Whether the recording of the root `id` is made under a fixed text colour (`ignoring_text_color`) with a text colour declared
+    /// in it, which a patch of the root may find gone.
+    pub(crate) fn declares_under_fixed_text_colour(&self, id: u64) -> bool {
+        self.records.get(&id).is_some_and(|record| record.declares_colors && !record.reads_colors && !record.lifts)
+    }
+
     /// Whether the last frame built whole has the element `id` as a root that a patch repaints.
     pub(crate) fn is_patch_root(&self, id: u64) -> bool {
         self.plan.patch_root_ids.contains(&id)
@@ -3720,6 +3730,8 @@ impl Retain {
             reads_colors: false,
             custom_reads_at: 0,
             reads_custom: false,
+            colors_declared_at: 0,
+            declares_colors: false,
             records: self.planning
                 && self.gate.samples(entry.id)
                 && self.lifted == 0
@@ -3744,6 +3756,7 @@ impl Retain {
                 node.costly = record.costly;
                 node.reads_colors = record.reads_colors;
                 node.reads_custom = record.reads_custom;
+                node.declares_colors = record.declares_colors;
                 node.subtree = record.subtree;
                 node.end = at + 1;
                 node.skipped = Some(Skipped { size: record.size, digest: record.digest });
@@ -3753,6 +3766,9 @@ impl Retain {
                 }
                 if record.reads_custom {
                     crate::css::custom_properties::reads::note();
+                }
+                if record.declares_colors {
+                    crate::color::reads::declare();
                 }
                 let overscan = match record.wrapped {
                     // A scroller laid out empty is no scroller (`Scroller::of`), so the pass that
@@ -3789,6 +3805,7 @@ impl Retain {
         }
         node.colors_frame = Some(crate::color::reads::open());
         node.custom_reads_at = crate::css::custom_properties::reads::count();
+        node.colors_declared_at = crate::color::reads::declared();
         if node.box_root {
             self.box_open = Some(at);
         }
@@ -3904,6 +3921,7 @@ impl Retain {
         node.effects_end = crate::tape::build_effects_len();
         node.reads_colors = node.colors_frame.take().is_some_and(crate::color::reads::Frame::close);
         node.reads_custom = crate::css::custom_properties::reads::count() != node.custom_reads_at;
+        node.declares_colors = crate::color::reads::declared() != node.colors_declared_at;
         self.exited_absent = node.absent;
         self.settle(at);
         let recording = self.to_record(at);
@@ -4643,6 +4661,7 @@ impl Retain {
                     box_root: node.box_root && eligible && !lifts && own.size <= UNIT_MAX_ELEMENTS && node.vol.dynamic == 0 && !own.dynamic,
                     reads_colors: node.reads_colors,
                     reads_custom: node.reads_custom,
+                    declares_colors: node.declares_colors,
                     costly: node.costly,
                     subtree: node.subtree,
                     effects,

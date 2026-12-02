@@ -210,6 +210,8 @@ pub(crate) mod reads {
         static OPEN: Cell<u64> = const { Cell::new(0) };
         /// The least place noted while the open element was built, with what is below it.
         static LOWEST: Cell<u64> = const { Cell::new(u64::MAX) };
+        /// How many contexts set the text colour gpui paints with, see [`declared`].
+        static DECLARED: Cell<u64> = const { Cell::new(0) };
     }
 
     /// A retained element being built: closing it says what it read.
@@ -241,9 +243,23 @@ pub(crate) mod reads {
         }
     }
 
-    /// The place a colour declared by the element being built comes from.
+    /// The place a colour declared by the element being built comes from. A declared colour is the one gpui paints the
+    /// text below with, which a retained root that holds one is recorded under the colour around it for: see [`declared`].
     pub(super) fn here() -> u64 {
+        declare();
         OPEN.get()
+    }
+
+    /// A colour is declared: by an element built, or by a skipped one whose record holds one.
+    pub(crate) fn declare() {
+        DECLARED.set(DECLARED.get() + 1);
+    }
+
+    /// How many colours were declared so far: a retained element that was built while it grew declared one in it. A recording that
+    /// holds one is not replayed under a fixed text colour (`Retain::ignores_text_color`): the element that declared it may stop to
+    /// (the end of a transition of its colour), and its text then has the colour around it, which a patch of the root paints under.
+    pub(crate) fn declared() -> u64 {
+        DECLARED.get()
     }
 
     pub(super) fn note(origin: u64) {

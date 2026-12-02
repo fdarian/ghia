@@ -360,6 +360,14 @@ impl GpuixView {
                 self.patch.decline(declining.key("NotAUnit".to_owned()));
                 return None;
             };
+            // gpui paints a unit again under the text colour its recording was made under: a fixed one when nothing in the root read
+            // the colour around it (`Retain::ignores_text_color`), which a root that declared a colour of its own did not. A tick that
+            // ends the run of that colour (a transition of a row's `color`) makes the text the colour of the text around, and
+            // would paint it in the fixed one. The frame built whole records the root again.
+            if unit.text_colour_gone && self.retain.declares_under_fixed_text_colour(id) {
+                self.patch.decline(declining.key("TextColourEnded".to_owned()));
+                return None;
+            }
             let patch_root = self.retain.is_patch_root(id);
             // An anchor or a box root is not among the roots the ticks of a run select (`Retain::root_holding`), and the frame
             // built whole after the patch does not record one while a run is in it, so a run that a patch started in one

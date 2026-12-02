@@ -10098,6 +10098,8 @@ impl GpuixView {
         let mut highlight_events = Vec::new();
         let recording = self.retain.suspend();
         let splice = crate::layout::contents::splice_parent(&tree, id);
+        let colors = crate::color::reads::open();
+        let declared_before = crate::color::reads::declared();
         let element = {
             let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), env.start);
             if let Some(parent) = splice {
@@ -10105,6 +10107,8 @@ impl GpuixView {
             }
             build_element_in(id, &mut ctx, window, cx, None)
         };
+        let declares_colors = crate::color::reads::declared() != declared_before;
+        let reads_colors = colors.close();
         self.retain.resume(recording);
         let dynamic = self.retain.take_unrecorded_dynamic();
         crate::tape::truncate_build_effects(effects);
@@ -10119,6 +10123,7 @@ impl GpuixView {
             element: crate::tape::Taped::new(element, tape.clone()).into_any_element(),
             tape,
             dynamic,
+            text_colour_gone: reads_colors && !declares_colors,
         })
     }
 
@@ -10624,6 +10629,8 @@ pub(crate) struct ScratchUnit {
     /// What running was found on the elements the build made (`Retain::take_unrecorded_dynamic`), for the patch that
     /// draws it to hand to `Retain::land_patch`.
     pub dynamic: Vec<(u64, u8)>,
+    /// The build declared no text colour and read the one around it: the unit sets none, where a text colour in it ended.
+    pub text_colour_gone: bool,
 }
 
 /// Whether an element can be left alone while nobody sees it, see `retain::Sources::dormant`.
