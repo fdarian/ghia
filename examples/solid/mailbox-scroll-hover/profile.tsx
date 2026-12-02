@@ -9,7 +9,7 @@
 //
 // Env of the profile:
 //   APP=stack     measures ghia-bench's "Solid stack" app (../mailbox-stack: StyleX and @tanstack/solid-virtual, a div scroller rather
-//                 than <virtual-list>) with its StyleX stylesheet in a <style>, as its main.tsx renders it, instead of the plain
+//                 than <virtual-list>) with its StyleX stylesheet (StyleX's dev runtime writes it to the head under `ghia dev`), instead of the plain
 //                 mailbox of ./App.tsx (APP=plain, the default). The scroll point, the hover column and the row height are the
 //                 bench's for both. The list is then found as the scrolling ancestor of the element at the scroll point, and the
 //                 `visibleRange` event, which only <virtual-list> emits, stays at 0. SCROLLBAR, NO_ROW_HOVER, NO_FOLDER_HOVER and
