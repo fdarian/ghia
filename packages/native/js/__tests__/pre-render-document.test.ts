@@ -3,10 +3,10 @@
  * stand-ins, and a registered adapter makes `createElement` work and makes the document's
  * `<html>`, `<head>` and `<body>` its own nodes, which its first root takes as the mounted ones.
  */
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { DOM_BINDING, HTMLElement, Text, type Document, type ElementBinding, type Node, type TextBinding } from "../dom/nodes.js"
 import { defineDomMembers } from "../dom-members.js"
-import { registerNodeFactory, type PreRenderNodeFactory } from "../dom/pre-render-document.js"
+import { preRenderDocumentElements, registerNodeFactory, type PreRenderNodeFactory } from "../dom/pre-render-document.js"
 import { document, documentOf, installElementSource, takePreRenderDocumentElements, type DocumentElements } from "../events/window-target.js"
 import type { NativeRenderer } from "../host.js"
 import { createRendererState } from "../renderer-state.js"
@@ -270,5 +270,13 @@ describe("the document before a root", () => {
     )
     document.createElement("span")
     expect(made).toEqual(["span"])
+  })
+
+  it("is claimed through another copy of the module: ghia dev's runner and the global document each load one", async () => {
+    register("fake")
+    const made = preRenderDocumentElements(document as unknown as Document, true)
+    vi.resetModules()
+    const other = await import("../dom/pre-render-document.js")
+    expect(other.claimPreRenderDocumentElements(document as unknown as Document, "fake")).toBe(made)
   })
 })

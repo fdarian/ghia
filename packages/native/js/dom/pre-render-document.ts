@@ -35,8 +35,20 @@ const factories: Map<string, PreRenderNodeFactory> = (() => {
 
 type PreRender = { adapter: string; elements: DocumentElements; claimed: boolean }
 
-/** By document: made on the first read while the document has no root, and kept until the adapter's root mounts them. */
-const made = new WeakMap<object, PreRender>()
+/**
+ * By document: made on the first read while the document has no root, and kept until the adapter's root mounts them.
+ * Kept on `globalThis` like the factories: `ghia dev` runs the app's copy of this module (inlined by Vite's module runner)
+ * beside the one that installed the global `document` for the injected scripts, and a script that writes to the head
+ * before `render()` reads the one and the root takes from the other.
+ */
+const MADE_KEY = Symbol.for("@ghia/native/pre-render-elements")
+const made: WeakMap<object, PreRender> = (() => {
+  const existing = Reflect.get(globalThis, MADE_KEY) as WeakMap<object, PreRender> | undefined
+  if (existing) return existing
+  const created = new WeakMap<object, PreRender>()
+  Reflect.set(globalThis, MADE_KEY, created)
+  return created
+})()
 
 /**
  * Registers the way an adapter (`"solid"`, `"react"`) makes nodes while no root is mounted. An app
