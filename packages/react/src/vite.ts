@@ -81,12 +81,13 @@ export function react(options: ReactOptions = {}): Plugin[] {
         config = resolved
         hot = resolved.command === "serve" && !resolved.isProduction && resolved.mode !== "test"
         const api = findPluginApi(resolved.plugins)
-        // A config with `solid()` too splits the files by `include` and `exclude`, and only the framework of the entry registers: two adapters
-        // loaded make `document.createElement` ambiguous. `ghia()` comes first in the plugins, so its `entry` is set by now.
-        const compilesEntry =
-          api.entry === undefined || (options.include === undefined && options.exclude === undefined) || filter(api.entry)
-        // The adapter registers before any script reads the document, an HTML script of `ghia dev` included.
-        if (compilesEntry) api.preludeImports.push(REGISTER_MODULE)
+        // The adapter registers before any script reads the document, an HTML script of `ghia dev` included. A config with `solid()` too
+        // splits the files by `include` and `exclude`; `ghia()` tells the two apart by the entry once it is final.
+        api.preludeCandidates.push({
+          name: "react()",
+          imports: [REGISTER_MODULE],
+          compiles: filter,
+        })
       },
       resolveId: {
         order: "pre",

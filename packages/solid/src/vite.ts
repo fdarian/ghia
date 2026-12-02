@@ -22,11 +22,9 @@ export type SolidOptions = {
 export function solid(options: SolidOptions = {}): Plugin[] {
   let hot = false
   let config: ResolvedConfig
-  // A config with `react()` too splits the files by `include` and `exclude`, and only the framework of the entry registers: two adapters
-  // loaded make `document.createElement` ambiguous. `ghia()` comes first in the plugins, so its `entry` is set by now.
+  // A config with `react()` too splits the files by `include` and `exclude`; `ghia()` tells the two apart by the entry once it is final.
   const filter = createFilter(options.include, options.exclude)
-  const compilesEntry = (entry: string | undefined) =>
-    entry === undefined || (options.include === undefined && options.exclude === undefined) || filter(entry)
+  const compilesEntry = (entry: string) => (options.include === undefined && options.exclude === undefined) || filter(entry)
 
   return [
     solidLibrarySource(),
@@ -36,11 +34,13 @@ export function solid(options: SolidOptions = {}): Plugin[] {
         config = resolved
         hot = resolved.command === "serve" && resolved.mode !== "production" && resolved.mode !== "test"
         const api = findPluginApi(resolved.plugins)
-        if (!compilesEntry(api.entry)) return
         // The adapter registers before any script reads the document, an HTML script of `ghia dev` included, and the register
         // module loads solid-js, so the run-start flag reset comes first.
-        if (hot) api.preludeImports.push(RUN_START_MODULE)
-        api.preludeImports.push(REGISTER_MODULE)
+        api.preludeCandidates.push({
+          name: "solid()",
+          imports: hot ? [RUN_START_MODULE, REGISTER_MODULE] : [REGISTER_MODULE],
+          compiles: compilesEntry,
+        })
       },
     },
     {

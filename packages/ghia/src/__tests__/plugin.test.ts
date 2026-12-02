@@ -37,19 +37,50 @@ function preludeModule(plugin: Plugin<GhiaPluginApi>): string {
   return (plugin.load as Function).call({ environment: { name: "ghia" } }, "\0virtual:ghia/prelude")
 }
 
-test("a module a framework plugin adds to preludeImports is imported by the entry and the prelude, after dom-globals", async () => {
+const entryFile = join(APP_ROOT, "main.ts")
+const framework = (name: string, imports: string[], compiles: (entry: string) => boolean) => ({ name, imports, compiles })
+const entryAfter = (...imports: string[]) =>
+  `import "virtual:ghia/app-id"; import "@ghia/native/dom-globals"; ${imports.map((id) => `import "${id}"; `).join("")}main()`
+const preludeAfter = (...imports: string[]) =>
+  `import "virtual:ghia/app-id";\nimport "@ghia/native/dom-globals";\n${imports.map((id) => `import "${id}";\n`).join("")}`
+
+test("the modules of a registered framework are imported by the entry and the prelude, after dom-globals, in order", async () => {
   const plugin = await resolvedPlugin()
-  expect(transformedEntry(plugin)).toBe(
-    'import "virtual:ghia/app-id"; import "@ghia/native/dom-globals"; main()'
-  )
-  expect(preludeModule(plugin)).toBe('import "virtual:ghia/app-id";\nimport "@ghia/native/dom-globals";\n')
+  expect(transformedEntry(plugin)).toBe(entryAfter())
+  expect(preludeModule(plugin)).toBe(preludeAfter())
 
   const api = plugin.api as GhiaPluginApi
-  api.preludeImports.push("@fixture/register", "@fixture/second")
-  expect(transformedEntry(plugin)).toBe(
-    'import "virtual:ghia/app-id"; import "@ghia/native/dom-globals"; import "@fixture/register"; import "@fixture/second"; main()'
+  api.preludeCandidates.push(framework("fixture", ["@fixture/register", "@fixture/second"], () => true))
+  expect(transformedEntry(plugin)).toBe(entryAfter("@fixture/register", "@fixture/second"))
+  expect(preludeModule(plugin)).toBe(preludeAfter("@fixture/register", "@fixture/second"))
+})
+
+test("a single framework loads its adapter even when its filter does not match the entry", async () => {
+  const plugin = await resolvedPlugin()
+  const api = plugin.api as GhiaPluginApi
+  api.preludeCandidates.push(framework("only", ["@only/register"], () => false))
+  expect(transformedEntry(plugin)).toBe(entryAfter("@only/register"))
+  expect(preludeModule(plugin)).toBe(preludeAfter("@only/register"))
+})
+
+test("several frameworks are told apart by the entry, whatever order they registered in", async () => {
+  const plugin = await resolvedPlugin()
+  const api = plugin.api as GhiaPluginApi
+  api.preludeCandidates.push(
+    framework("first", ["@first/register"], (entry) => entry !== entryFile),
+    framework("second", ["@second/register"], (entry) => entry === entryFile)
   )
-  expect(preludeModule(plugin)).toBe(
-    'import "virtual:ghia/app-id";\nimport "@ghia/native/dom-globals";\nimport "@fixture/register";\nimport "@fixture/second";\n'
-  )
+  expect(transformedEntry(plugin)).toBe(entryAfter("@second/register"))
+  expect(preludeModule(plugin)).toBe(preludeAfter("@second/register"))
+})
+
+test("an entry that several frameworks compile, or none of them, is an error that names them", async () => {
+  const plugin = await resolvedPlugin()
+  const api = plugin.api as GhiaPluginApi
+  api.preludeCandidates.push(framework("first", ["@first/register"], () => true), framework("second", ["@second/register"], () => true))
+  expect(() => transformedEntry(plugin)).toThrow(/first and second compile the entry .*main\.ts.*loads one adapter/)
+  expect(() => preludeModule(plugin)).toThrow(/first and second compile/)
+
+  api.preludeCandidates.splice(0, 2, framework("first", [], () => false), framework("second", [], () => false))
+  expect(() => transformedEntry(plugin)).toThrow(/none of them compiles the entry/)
 })
