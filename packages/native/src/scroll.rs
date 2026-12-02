@@ -91,6 +91,12 @@ impl Axes {
     pub(crate) fn scrolls(self) -> bool {
         self.x.has_offset() || self.y.has_offset()
     }
+
+    /// Whether the user scrolls it on either axis: what makes the build exclude it from a retained record
+    /// (`Exclusion::Scroller`).
+    pub(crate) fn scrolls_for_user(self) -> bool {
+        self.x.scrolls_for_user() || self.y.scrolls_for_user()
+    }
 }
 
 fn overscroll(value: Option<&str>) -> gpui::OverscrollBehavior {

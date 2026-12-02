@@ -1306,6 +1306,11 @@ impl ElementState {
         !self.running.is_empty() || self.disowned.iter().any(|(_, running)| !running.clock.is_idle())
     }
 
+    /// Some transition's time is moving: `Self::drives` without the ones a pause holds.
+    fn moves(&self) -> bool {
+        self.running.values().any(|running| running.clock.moves()) || self.disowned.iter().any(|(_, running)| running.clock.moves())
+    }
+
     /// The style lets go of `running`, which stays for a command to bring back if JS holds it.
     fn disown(&mut self, key: PropKey, mut running: Running) {
         if !running.handed.get() {
@@ -2219,6 +2224,12 @@ impl CssTransitions {
                 .find(|(_, running)| running.clock.id() == id)
                 .map(|(key, running)| running.handed_info(*key, now))
         })
+    }
+
+    /// Whether the time of a transition on `id` is moving, whether or not a frame has stepped it since it was culled. A paused one
+    /// is not: it holds its value, so a recording of it is the same at any later instant.
+    pub(crate) fn moves(&self, id: u64) -> bool {
+        self.states.get(&id).is_some_and(|state| state.moves())
     }
 
     /// Whether the last frame left `id` dormant.
@@ -5143,11 +5154,13 @@ mod tests {
     fn pause_holds_the_time_and_the_value() {
         let (mut clock, target, id) = moving();
         close(width_of(&clock.frame(500, &target)), 40.0);
+        assert!(clock.transitions.moves(1), "a transition that runs moves");
         command(&mut clock, 500, id, Command::Pause);
         let held = only(&clock, 500);
         assert_eq!(held.status, Status::Paused);
         close(held.current_time, 400.0);
         close(width_of(&clock.frame(900, &target)), 40.0);
+        assert!(!clock.transitions.moves(1), "a paused transition holds its time: a recording of it is right at any instant");
         close(width_of(&clock.frame(2000, &target)), 40.0);
         assert_eq!(only(&clock, 2000).status, Status::Paused);
         clock.transitions.take_active();

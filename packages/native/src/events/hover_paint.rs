@@ -23,7 +23,7 @@
 use crate::color::{ColorContext, Scheme};
 use crate::css::length::LengthContext;
 use crate::events::state_styles::{resolve_pointer_states, PointerStates};
-use crate::retained_tree::{RetainedElement, RetainedTree};
+use crate::retained_tree::{ControlStyles, RetainedElement, RetainedTree};
 use crate::style::{BackgroundValue, StyleDesc};
 
 /// The most elements a root that a patch repaints holds. A frame built whole that rebuilds the root builds all
@@ -61,9 +61,20 @@ const PAINT_KEYS: [&str; 19] = [
 /// a timing function).
 const TIMING_KEYS: [&str; 4] = ["transitionDuration", "transitionTimingFunction", "transitionDelay", "transitionBehavior"];
 
-/// The keys whose `var()` declaration leaves what an element lifts as it is declared: [`PAINT_KEYS`] and [`TIMING_KEYS`].
-static NON_LIFTING_KEYS: std::sync::LazyLock<Vec<&'static str>> =
-    std::sync::LazyLock::new(|| PAINT_KEYS.iter().chain(TIMING_KEYS.iter()).copied().collect());
+/// Properties that cannot lift an element or form a stacking context, and are not a hover's paint (a hover that changes one is
+/// for a frame built whole: a longer outline moves what is painted in kind, not in value, and a cursor or a `pointer-events`
+/// is no paint at all). They are what a `:focus-visible` outline, Tailwind's `outline-2 outline-offset-2` and the `disabled:pointer-events-none`
+/// that a design-system button carries declare beside the colours of [`PAINT_KEYS`]: an outline is painted over the box and
+/// out of the flow, whatever its width, style and offset, and neither of the other two reaches a paint order.
+const INERT_KEYS: [&str; 5] = ["outlineWidth", "outlineStyle", "outlineOffset", "cursor", "pointerEvents"];
+
+/// The keys that leave what an element lifts as it is declared, in a `var()` declaration or in a block of a state that declares
+/// nothing else (`block_restacks`): [`PAINT_KEYS`], [`TIMING_KEYS`] and [`INERT_KEYS`]. An opacity, a transform (and its
+/// parts), a filter, a mask, a clip path, `position`, `z-index` and the rest of what `may_lift` and `declared_context` name
+/// are not here.
+static NON_LIFTING_KEYS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+    PAINT_KEYS.iter().chain(TIMING_KEYS.iter()).chain(INERT_KEYS.iter()).copied().collect()
+});
 
 /// Whether the `hover` refinement of `style` only changes how the element paints. The element
 /// has to be in `tree` for the custom properties of its `var()` colours to be read.
@@ -162,7 +173,8 @@ pub(crate) fn runs_motion(element: &RetainedElement) -> bool {
 /// hover that paints only: an animation, Motion (`motion`, `motionValues`, `layout`), a `var()` in a property
 /// that is not in `NON_LIFTING_KEYS` (one in a state block too: `holds_var_declarations_beyond`, since what it resolves to is not
 /// read before the build and could lift the element; a colour is checked against the custom properties when the hover
-/// happens, `vars_paint_only`), an `@container` block, a state variant other than `hover` and `hasHover`, or a `hover` or `hasHover` that is
+/// happens, `vars_paint_only`), an `@container` block, a block of a state other than `hover` and `hasHover` that can
+/// restack the element (`state_restacks`: it declares a key beyond `NON_LIFTING_KEYS`, and it is a state the element is in or may be in), or a `hover` or `hasHover` that is
 /// more than paint (`hover` is its `paint_hover_of`: an opacity that crosses 1, a transform, a size). It is taken from the
 /// caller's memo, not computed here: folding the states clones the style. Only a paint-only hover is ignored, since it
 /// never changes what an element lifts. A fold like the others can give the element an opacity, a
@@ -171,7 +183,13 @@ pub(crate) fn runs_motion(element: &RetainedElement) -> bool {
 /// A transition list is not here: a list that names an opacity or a transform lifts nothing until a run of one is current,
 /// which no declared style says (`can_run_a_lift`, and `Retain::can_be_patch_root` for the run that is). Nor is a `var()` in the
 /// duration, the timing function, the delay or the behavior (`TIMING_KEYS`), which Tailwind's `transition` holds.
-fn restyles_beyond_hover(element: &RetainedElement, style: Option<&StyleDesc>, hover: Option<bool>) -> bool {
+fn restyles_beyond_hover(
+    tree: &RetainedTree,
+    element: &RetainedElement,
+    style: Option<&StyleDesc>,
+    hover: Option<bool>,
+    controls: &ControlStyles,
+) -> bool {
     if runs_motion(element) {
         return true;
     }
@@ -181,41 +199,100 @@ fn restyles_beyond_hover(element: &RetainedElement, style: Option<&StyleDesc>, h
             || style.holds_var_declarations_beyond(&NON_LIFTING_KEYS)
             || (declares_hover && hover == Some(false))
             || crate::motion::declares_animation(style)
-            || crate::css::var_substitution::state_blocks(style)
-                .into_iter()
-                .any(|(key, state)| state.is_some() && !matches!(key, "hover" | "hasHover"))
+            || state_restacks(tree, element, style, controls)
     })
+}
+
+/// Whether a block of a state that is not a hover (`focus`, `focusVisible`, `active`, a group, `has*`, `disabled`, `enabled`) can
+/// change what the element lifts or whether it forms a stacking context: it declares something beyond `NON_LIFTING_KEYS`
+/// (`block_restacks`), and the element is or may be in the state.
+///
+/// `disabled` and `enabled` (and `hasDisabled`, `hasEnabled`) are read in the state the element is in, as the build reads them
+/// (`ControlSource::states`): `disabled:opacity-50` on an enabled button restacks nothing, and on a disabled one it lifts as a
+/// declared opacity does. That is sound because the state is a prop of the control (`disabled`, `formControl`), and a write to one
+/// moves the `subtree_revision` of the element and of every element above it (`RetainedTree::set_custom_prop`), which the cached
+/// scan of a subtree is keyed by, and is a frame that is not a paint patch (`Dirty::Layout`). The other states (a group, a focus, a
+/// press) come from the pointer and the focus, which move no revision: they are judged as any. `hasDisabled` and `hasEnabled` read
+/// the `ControlStyles` of the frame, which the build reads them from too and which walks up from the controls of the tree once: the
+/// scan runs inside the build (`Retain::can_be_patch_root`), so a `ControlStyles` made for each call would walk it again for every
+/// element that asks.
+fn state_restacks(tree: &RetainedTree, element: &RetainedElement, style: &StyleDesc, controls: &ControlStyles) -> bool {
+    crate::css::var_substitution::state_blocks(style).into_iter().any(|(key, block)| {
+        let Some(block) = block else {
+            return false;
+        };
+        if key == "hover" || key == "hasHover" || !block_restacks(block) {
+            return false;
+        }
+        match key {
+            "disabled" => element.control_disabled() == Some(true),
+            "enabled" => element.control_disabled() == Some(false),
+            "hasDisabled" => controls.has_disabled(tree, element.id),
+            "hasEnabled" => controls.has_enabled(tree, element.id),
+            _ => true,
+        }
+    })
+}
+
+/// Whether a block of a state declares something that could change what the element lifts or whether it forms a context: a
+/// key beyond `NON_LIFTING_KEYS` (the typed fields of those keys are kept and the block is compared with them alone, so
+/// a property this does not name counts), a block of a state in it that does, or a reset or a revert. A custom
+/// property is no key beyond them (a `var()` that reads it is a declaration that `holds_var_declarations_beyond` judges by its
+/// key, and a transform that reads one keeps its text, which `may_lift` reads from the base style).
+fn block_restacks(block: &StyleDesc) -> bool {
+    if block.reset.is_some() || block.revert.is_some() {
+        return true;
+    }
+    let mut kept = StyleDesc::default();
+    macro_rules! keep {
+        ($($field:ident),+ $(,)?) => { $(kept.$field = block.$field.clone();)+ };
+    }
+    keep!(
+        color, background_color, background, outline, outline_color, text_decoration_color, box_shadow, border, border_block,
+        border_inline, border_color, border_top, border_right, border_bottom, border_left, border_top_color, border_right_color,
+        border_bottom_color, border_left_color, outline_width, outline_style, outline_offset, cursor, pointer_events,
+        transition_duration, transition_timing_function, transition_delay, transition_behavior, custom_properties,
+        var_declarations, keeps_background, flex_or_grid_item, atomic_inline, measure_natural_width,
+        hover, active, focus, focus_visible, focus_within, group_hover, group_active, group_focus_within, has_hover,
+        has_active, has_focus, has_focus_visible, disabled, enabled, has_disabled, has_enabled,
+    );
+    kept != *block
+        || crate::css::var_substitution::state_blocks(block).into_iter().any(|(_, nested)| nested.is_some_and(block_restacks))
 }
 
 /// [`may_lift`] for what the element might be lifted as in any state it is built in, not only the one it declares: it
 /// lifts as declared, forms a stacking context as declared (a `transform-style`, a Motion transform key or a mask border
-/// forms one and lifts at `z-index` 0, which `may_lift` does not name), or [`restyles_beyond_hover`] (any restyle but a
-/// hover that paints only), which might
-/// give it any of those. What a scan of a patch root asks of an element below the root (`Retain::can_be_patch_root`).
+/// forms one and lifts at `z-index` 0, which `may_lift` does not name), or [`restyles_beyond_hover`] (a restyle other than a hover that paints
+/// only and a state block that restacks nothing), which might give it any of those. What a scan of a patch root asks of an element below the root (`Retain::can_be_patch_root`).
 pub(crate) fn may_lift_in_any_state(
+    tree: &RetainedTree,
     element: &RetainedElement,
     hover: Option<bool>,
     colors: &ColorContext,
     lengths: &LengthContext,
+    controls: &ControlStyles,
 ) -> bool {
     let style = element.style.as_deref();
     style.is_some_and(may_lift)
-        || restyles_beyond_hover(element, style, hover)
+        || restyles_beyond_hover(tree, element, style, hover, controls)
         || style.is_some_and(|style| declared_context(style, colors, lengths))
 }
 
 /// Whether the element forms a stacking context in every state it is built in: it does as declared, and nothing but a
-/// hover that paints only (which cannot change that) restyles it ([`restyles_beyond_hover`]). Not a flex or grid item with a `z-index`
+/// hover that paints only (which cannot change that), and no block of a state that restacks (`state_restacks`), restyles it
+/// ([`restyles_beyond_hover`]). Not a flex or grid item with a `z-index`
 /// alone: the scan does not know whether it is one, so it counts it as forming none, the safe side for a root that
 /// is refused when something is lifted out of it.
 pub(crate) fn forms_context_in_every_state(
+    tree: &RetainedTree,
     element: &RetainedElement,
     hover: Option<bool>,
     colors: &ColorContext,
     lengths: &LengthContext,
+    controls: &ControlStyles,
 ) -> bool {
     let style = element.style.as_deref();
-    !restyles_beyond_hover(element, style, hover) && style.is_some_and(|style| declared_context(style, colors, lengths))
+    !restyles_beyond_hover(tree, element, style, hover, controls) && style.is_some_and(|style| declared_context(style, colors, lengths))
 }
 
 fn declared_context(style: &StyleDesc, colors: &ColorContext, lengths: &LengthContext) -> bool {
@@ -755,7 +832,7 @@ mod tests {
         let element = &tree.elements[&id];
         let hover = element.style.as_deref().map(paint_hover_of);
         let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-        assert!(!may_lift_in_any_state(element, hover, &colors, &lengths));
+        assert!(!may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default()));
     }
 
     fn held_hover_paints(json: &str) -> bool {
@@ -816,7 +893,7 @@ mod tests {
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            may_lift_in_any_state(element, hover, &colors, &lengths)
+            may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default())
         };
         assert!(!lifts(r##"{"backgroundColor":"var(--a)","color":"var(--b)","hover":{"backgroundColor":"var(--c)"}}"##));
         assert!(lifts(r##"{"opacity":"var(--a)","hover":{"backgroundColor":"var(--c)"}}"##));
@@ -862,7 +939,7 @@ mod tests {
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            (may_lift_in_any_state(element, hover, &colors, &lengths), can_run_a_lift(element.style.as_deref().expect("a style")))
+            (may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default()), can_run_a_lift(element.style.as_deref().expect("a style")))
         };
         assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee"}}"##), (false, false));
         // A list that names more than colours lifts nothing until a run of an opacity or a transform is current, which
@@ -876,7 +953,7 @@ mod tests {
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            may_lift_in_any_state(element, hover, &colors, &lengths)
+            may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default())
         };
         assert!(!held(r##"{"transitionProperty":"opacity","transitionDuration":"var(--tw-duration, 150ms)","transitionTimingFunction":"var(--ease)"}"##));
         assert!(held(r##"{"transitionProperty":"var(--p)","transitionDuration":"150ms"}"##));
@@ -997,6 +1074,112 @@ mod tests {
         }
         for plain in [r##"{"position":"static"}"##, r##"{"opacity":1}"##, r##"{"transform":"none"}"##, r##"{"backgroundColor":"red"}"##] {
             assert!(!may_lift(&style(plain)), "{plain}");
+        }
+    }
+
+    /// Whether the element 1 of a tree whose style is `json` (a form control, as `control` says) may lift in some state.
+    fn lifts_in_any_state(json: &str, control: Option<&str>) -> bool {
+        let style = crate::css::var_substitution::parse(json.as_bytes()).unwrap();
+        let (mut tree, id) = tree_of(style);
+        if let Some(control) = control {
+            tree.set_custom_prop(id, "formControl".to_string(), serde_json::json!(control));
+        }
+        let element = &tree.elements[&id];
+        let hover = element.style.as_deref().map(paint_hover_of);
+        let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
+        let lifts = may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default());
+        assert_eq!(lifts, !forms_context_in_every_state(&tree, element, hover, &colors, &lengths, &Default::default()) && lifts);
+        lifts
+    }
+
+    #[test]
+    fn a_state_block_that_declares_only_what_cannot_lift_restacks_nothing() {
+        // shadcn's button: a focus ring that Tailwind v4 builds from custom properties, a pressed background, a border colour.
+        let button = r##"{
+            "--tw-ring-shadow":"0 0 0 3px var(--tw-ring-color)","--tw-ring-color":"#3b82f680",
+            "backgroundColor":"#111","color":"#fff","transitionProperty":"color, background-color, box-shadow",
+            "transitionDuration":"var(--tw-duration, 150ms)",
+            "focusVisible":{"outlineStyle":"solid","outlineWidth":2,"outlineOffset":2,"outlineColor":"#3b82f6",
+                "boxShadow":"var(--tw-ring-shadow)","borderColor":"var(--ring)"},
+            "focus":{"outline":"2px solid #3b82f6"},
+            "active":{"backgroundColor":"var(--primary-active)","color":"white"},
+            "hasFocus":{"borderColor":"red"},
+            "disabled":{"pointerEvents":"none","cursor":"default","opacity":0.5},
+            "hover":{"backgroundColor":"#222"}
+        }"##;
+        assert!(!lifts_in_any_state(button, Some("enabled")));
+        assert!(!lifts_in_any_state(button, None), "not a control: neither disabled nor enabled applies");
+    }
+
+    #[test]
+    fn a_state_block_that_declares_anything_that_can_lift_restacks() {
+        for block in [
+            r##""active":{"transform":"scale(.95)"}"##,
+            r##""active":{"scale":"0.95"}"##,
+            r##""focus":{"opacity":0.6}"##,
+            r##""focusVisible":{"position":"relative","zIndex":2}"##,
+            r##""focusWithin":{"filter":"blur(1px)"}"##,
+            r##""groupHover":{"opacity":0.5}"##,
+            r##""hasActive":{"clipPath":"inset(0)","backgroundColor":"red"}"##,
+            r##""focus":{"backgroundColor":"red","opacity":"var(--o)"}"##,
+            r##""focus":{"hover":{"transform":"scale(2)"}}"##,
+            r##""focus":{"backgroundColor":"red","width":4}"##,
+        ] {
+            assert!(lifts_in_any_state(&format!("{{{block}}}"), Some("enabled")), "{block}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_or_enabled_block_is_read_in_the_state_the_element_is_in() {
+        let faded = r##"{"disabled":{"opacity":0.5},"backgroundColor":"#111"}"##;
+        assert!(!lifts_in_any_state(faded, Some("enabled")), "an enabled button is not faded");
+        assert!(lifts_in_any_state(faded, Some("disabled")), "a disabled one is, as a declared opacity is");
+        assert!(!lifts_in_any_state(faded, None), "a div that is no control is neither");
+        let dimmed = r##"{"enabled":{"transform":"scale(1.02)"}}"##;
+        assert!(lifts_in_any_state(dimmed, Some("enabled")));
+        assert!(!lifts_in_any_state(dimmed, Some("disabled")));
+        // A var() in a state block is held as any state, whatever the control is.
+        assert!(lifts_in_any_state(r##"{"disabled":{"opacity":"var(--o)"}}"##, Some("enabled")));
+    }
+
+    #[test]
+    fn a_has_disabled_block_follows_the_controls_below() {
+        let wrapper = style(r##"{"hasDisabled":{"opacity":0.6},"hasEnabled":{"transform":"scale(1.01)"}}"##);
+        let mut tree = RetainedTree::new();
+        for id in 1..=3 {
+            tree.create_element(id, "div".to_string());
+        }
+        tree.set_root(1);
+        tree.append_child(1, 2);
+        tree.append_child(2, 3);
+        tree.set_style_desc(1, wrapper);
+        let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
+        let lifts = |tree: &RetainedTree| may_lift_in_any_state(tree, &tree.elements[&1], Some(false), &colors, &lengths, &Default::default());
+        assert!(!lifts(&tree), "no control below");
+        tree.set_custom_prop(3, "formControl".to_string(), serde_json::json!("enabled"));
+        assert!(lifts(&tree), "an enabled control below: the `hasEnabled` block applies");
+        tree.set_custom_prop(3, "formControl".to_string(), serde_json::Value::Null);
+        assert!(!lifts(&tree));
+        tree.set_custom_prop(3, "formControl".to_string(), serde_json::json!("disabled"));
+        assert!(lifts(&tree), "a disabled control below: the `hasDisabled` block applies");
+    }
+
+    #[test]
+    fn a_write_of_disabled_moves_the_revision_of_every_element_above() {
+        let mut tree = RetainedTree::new();
+        for id in 1..=3 {
+            tree.create_element(id, "div".to_string());
+        }
+        tree.set_root(1);
+        tree.append_child(1, 2);
+        tree.append_child(2, 3);
+        tree.set_custom_prop(3, "formControl".to_string(), serde_json::json!("enabled"));
+        let revisions = |tree: &RetainedTree| [1, 2, 3].map(|id| tree.elements[&id].subtree_revision);
+        for (key, value) in [("formControl", serde_json::json!("disabled")), ("formControl", serde_json::json!("enabled"))] {
+            let before = revisions(&tree);
+            tree.set_custom_prop(3, key.to_string(), value);
+            let after = revisions(&tree);
+            assert!(before.iter().zip(&after).all(|(before, after)| after > before), "{before:?} {after:?}");
         }
     }
 }

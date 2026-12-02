@@ -103,6 +103,8 @@ export interface BuildCounters {
   retainableElements: number
   retainableElementsLarge: number
   retainMismatches: number
+  /** Elements the build excluded for other reasons than the tree declares of them (`Exclusion::declared`), or the other way round: 0 unless the two drifted. */
+  declaredMismatches: number
   unitsBuilt: number
   unitsOversized: number
   motionsSynced: number

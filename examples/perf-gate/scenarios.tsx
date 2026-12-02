@@ -310,8 +310,26 @@ function idiomRowBackground(session: Session, x: number, y: number): string {
   throw new Error('the row has no computed background-color')
 }
 
-/** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour. */
-function idiomHover(name: string, section: SectionName, transitions: boolean): Scenario {
+/** The patch counters as numbers: the patched frames, and how many frames were built whole for each reason (`unpatchable`). */
+function patchOutcome(session: Session): { patchedFrames: number; unpatchable: Record<string, number> } {
+  const counters = session.renderer.getPatchCounters()
+  return { patchedFrames: counters.patchedFrames, unpatchable: JSON.parse(counters.unpatchable) }
+}
+
+function sortedEntries(counts: Record<string, number>): [string, number][] {
+  return Object.entries(counts).sort(([left], [right]) => left.localeCompare(right))
+}
+
+/** What the crossings of a section are drawn as, by `patch.patchedFrames` and `patch.unpatchable` over the span: `'patched'` is
+ *  every crossing a patched frame at least and none declined; an object is exactly that many patched frames and exactly those
+ *  frames built whole for each reason (every reason that moved is in it), so a recording that accepts the counts of a section
+ *  that patches more or less than it should cannot pass. */
+type Crossings = 'patched' | { patched: number; whole: Record<string, number> }
+
+/** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour.
+ *  `crossings` says how the span is drawn: every hover-idiom scenario names it, so a regression to whole frames fails here instead of being
+ *  re-recorded (a `patch.unpatchable` reason names the frames that were built whole). */
+function idiomHover(name: string, section: SectionName, transitions: boolean, crossings: Crossings): Scenario {
   return {
     name,
     fixture: { name: 'hover-idioms' },
@@ -324,6 +342,7 @@ function idiomHover(name: string, section: SectionName, transitions: boolean): S
       const last = at(hoverRow(STEPS))
       const before = idiomRowBackground(session, last.x, last.y)
       session.frame()
+      const outcomeBefore = patchOutcome(session)
       return {
         run() {
           let previous = 0
@@ -336,6 +355,21 @@ function idiomHover(name: string, section: SectionName, transitions: boolean): S
           }
         },
         verify() {
+          const outcome = patchOutcome(session)
+          const patched = outcome.patchedFrames - outcomeBefore.patchedFrames
+          const whole: Record<string, number> = {}
+          for (const [reason, count] of Object.entries(outcome.unpatchable)) {
+            const moved = count - (outcomeBefore.unpatchable[reason] ?? 0)
+            if (moved !== 0) whole[reason] = moved
+          }
+          if (crossings === 'patched') {
+            if (patched < STEPS) throw new Error(`${name}: ${patched} frames of the span were patched, expected at least ${STEPS}`)
+            if (Object.keys(whole).length > 0) throw new Error(`${name}: frames were built whole: ${JSON.stringify(whole)}`)
+          } else if (patched !== crossings.patched || JSON.stringify(sortedEntries(whole)) !== JSON.stringify(sortedEntries(crossings.whole))) {
+            throw new Error(
+              `${name}: ${patched} frames of the span were patched and ${JSON.stringify(whole)} built whole, expected ${crossings.patched} and ${JSON.stringify(crossings.whole)}`,
+            )
+          }
           // Outside the span: the runs that the crossings started finish.
           if (transitions) for (let i = 0; i < IDIOM_TRANSITION_FRAMES; i++) session.frame()
           const hovered = idiomRowBackground(session, last.x, last.y)
@@ -478,15 +512,21 @@ export const scenarios: Scenario[] = [
   },
   hover('hover', 'inline'),
   hover('hover-transition', 'transition'),
-  idiomHover('hover-idiom-baseline', 'baseline', false),
-  idiomHover('hover-positioned-child', 'positioned-child', false),
-  idiomHover('hover-positioned-child-static-row', 'positioned-child-static-row', false),
-  idiomHover('hover-transition-default', 'transition-default', true),
-  idiomHover('hover-transition-all', 'transition-all', true),
-  idiomHover('hover-listener', 'listener', false),
-  idiomHover('hover-table-row', 'table-row', false),
-  idiomHover('hover-row-transition-child', 'row-transition-child', false),
-  idiomHover('hover-transition-colors-var', 'transition-colors-var', true),
+  idiomHover('hover-idiom-baseline', 'baseline', false, 'patched'),
+  idiomHover('hover-positioned-child', 'positioned-child', false, { patched: STEPS - 1, whole: { Hover: 1 } }),
+  idiomHover('hover-positioned-child-static-row', 'positioned-child-static-row', false, { patched: 0, whole: { Hover: STEPS } }),
+  idiomHover('hover-transition-default', 'transition-default', true, 'patched'),
+  idiomHover('hover-transition-all', 'transition-all', true, 'patched'),
+  idiomHover('hover-listener', 'listener', false, 'patched'),
+  idiomHover('hover-table-row', 'table-row', false, { patched: 0, whole: { Hover: STEPS } }),
+  idiomHover('hover-row-transition-child', 'row-transition-child', false, 'patched'),
+  idiomHover('hover-transition-colors-var', 'transition-colors-var', true, 'patched'),
+  // The rows of a `div` scroller run a colour transition: a crossing is a patched frame, and so is each tick of the run it starts.
+  idiomHover('hover-scroller-transition', 'scroller-transition', true, 'patched'),
+  // The rows hold design-system buttons (`:focus-visible`, `:active`, `:disabled` blocks), and a row is a patch root while its button is enabled. Whole: the first
+  // crossing (the section lifts the disabled row out, so no root holds the rows it restyles, as for `hover-positioned-child`) and the four that enter or leave the
+  // row of the disabled button (steps 7, 8, 11 and 12: that button's opacity lifts out of its row).
+  idiomHover('hover-state-variants', 'state-variants', false, { patched: STEPS - 5, whole: { Hover: 5 } }),
   plainPage('scroll-feed', 'feed', ['divider', 'wrapper'], 0),
   plainPage('scroll-chat', 'chat', [], 200),
   {
@@ -522,8 +562,9 @@ function collectNumbers(prefix: string, value: unknown, into: Counts) {
 }
 
 /** Fields that are not a count the engine controls: ticks a session slept through depend on the wall clock of the host, and
- *  rasterized glyphs on the user's AppleFontSmoothing setting, which is in the glyph atlas key. */
-const EXCLUDED = new Set(['frameWork.dormantTicks', 'frameWork.rasterizedGlyphs'])
+ *  rasterized glyphs on the user's AppleFontSmoothing setting, which is in the glyph atlas key. `build.declaredMismatches` is
+ *  not a count either: it is 0 or the gate fails (`expectNoDeclaredMismatches`). */
+const EXCLUDED = new Set(['frameWork.dormantTicks', 'frameWork.rasterizedGlyphs', 'build.declaredMismatches'])
 
 /** A counter that the renderer reports as a JSON object of reason -> count: why a tick was drawn whole, or a recording could not be replayed. */
 function collectReasons(prefix: string, json: string, into: Counts) {
@@ -586,16 +627,24 @@ function reasonBaseline(name: string): number {
   return 0
 }
 
+/** The build excluded no element for other reasons than the tree declares of it (`Exclusion::declared`), or the other way round. */
+function expectNoDeclaredMismatches(session: Session, when: string) {
+  const mismatches = session.renderer.getBuildCounters().declaredMismatches
+  if (mismatches !== 0) throw new Error(`${mismatches} elements built ${when} were excluded for reasons that the tree does not declare of them (see "[retain]" on stderr)`)
+}
+
 /** The counts one scenario's measured span adds, from a session of its own. */
 export function measure(scenario: Scenario): Counts {
   const session = openWindow(scenario.fixture)
   try {
     const step = scenario.prepare(session)
+    expectNoDeclaredMismatches(session, 'while preparing')
     session.renderer.resetBuildCounters()
     const before = snapshot(session)
     step.run()
     const after = snapshot(session)
     step.verify()
+    expectNoDeclaredMismatches(session, 'in the measured span')
     return difference(before, after)
   } finally {
     session.dispose()

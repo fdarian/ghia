@@ -10086,7 +10086,6 @@ impl GpuixView {
         self.note_pass(window);
         let mut env = self.retain.unit(id)?.env.clone();
         env.start.now = now;
-        let in_div_scroller = env.start.scroller.is_some_and(|scroller| scroller.div);
         let doc = env.start.doc_path();
         let effects = crate::tape::build_effects_len();
         let tree_arc = self.tree.clone();
@@ -10119,7 +10118,6 @@ impl GpuixView {
             element: crate::tape::Taped::new(element, tape.clone()).into_any_element(),
             tape,
             dynamic,
-            in_div_scroller,
         })
     }
 
@@ -10625,8 +10623,6 @@ pub(crate) struct ScratchUnit {
     /// What running was found on the elements the build made (`Retain::take_unrecorded_dynamic`), for the patch that
     /// draws it to hand to `Retain::land_patch`.
     pub dynamic: Vec<(u64, u8)>,
-    /// Whether the root is inside a `div` scroller a scroll moves the content of from its recordings.
-    pub in_div_scroller: bool,
 }
 
 /// Whether an element can be left alone while nobody sees it, see `retain::Sources::dormant`.
@@ -11431,7 +11427,7 @@ fn build_element_in(
             )
         );
         let patch_root =
-            ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set);
+            ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set, &ctx.control_styles);
         let box_root = ctx.retain.makes_box_roots() && crate::layout::box_root::is_candidate(ctx.tree, known);
         let skip = ctx.retain.enter(crate::retain::Entry {
             id,
@@ -11469,10 +11465,7 @@ fn build_element_in(
             forced: false,
         });
         if unit.is_none() {
-            let scrolls = known.style.as_deref().is_some_and(|style| {
-                let axes = crate::scroll::Axes::of(style);
-                axes.x.scrolls_for_user() || axes.y.scrolls_for_user()
-            });
+            let scrolls = known.style.as_deref().is_some_and(|style| crate::scroll::Axes::of(style).scrolls_for_user());
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
             // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it.
             if scrolls {
@@ -12099,7 +12092,9 @@ pub(crate) fn animate_style_at(
                 },
         };
     }
-    if transitioned.as_ref().is_some_and(|declared| declared.transitions.is_some()) {
+    // A paused transition holds its value over an instant that no clock moves, so it is no run that a recording of the element is
+    // wrong about later (`CssTransitions::moves`); the style it gives is still applied.
+    if transitioned.as_ref().is_some_and(|declared| declared.transitions.is_some()) && ctx.css_transitions.moves(id) {
         dynamic |= Dynamic::Transition as u8;
     }
     let declared_style = transitioned.as_ref().map(|declared| &*declared.style).or(input.base);
@@ -12565,10 +12560,8 @@ fn build_element_unpumped(
     // republishes boxes of the content the frames skip, so it stays the escape it was.
     let escapes = position == Some("absolute") && !(places_absolute && !tree.relevance.any_forced());
     ctx.retain.containing_block(position.is_some_and(|position| position != "static"), escapes);
-    match position {
-        Some("sticky") => ctx.retain.exclude(crate::retain::Exclusion::Sticky),
-        Some("fixed") => ctx.retain.exclude(crate::retain::Exclusion::Fixed),
-        _ => {}
+    if let Some(reason) = crate::retain::Exclusion::of_position(position) {
+        ctx.retain.exclude(reason);
     }
 
     // Inheritable style resolves once here so both built-ins and custom
@@ -12643,6 +12636,7 @@ fn build_element_unpumped(
         style,
         stacking_root || lift_absorbed,
         &ctx.inherited,
+        &ctx.control_styles,
     );
     ctx.retain.stacking(|| {
         (
@@ -12973,6 +12967,8 @@ fn build_element_unpumped(
         }
         None => built,
     };
+    #[cfg(feature = "test-support")]
+    ctx.retain.check_declared(tree, element, style);
     let below = std::mem::replace(&mut ctx.subtree, enclosing);
     ctx.retain.subtree(below);
     ctx.subtree.merge(below);
