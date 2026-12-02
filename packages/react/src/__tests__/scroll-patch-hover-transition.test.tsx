@@ -310,6 +310,55 @@ describeNative("a row of a list with a colour transition under the hover", { tim
     })
   }
 
+  // A paused transition holds its value and is no run in the build, so a row of the list that holds one is built and translated as an idle row; the
+  // resume has to make it a run again, which the translates after it build at their instants.
+  const resumed = (variant: Variant, mode: Mode) => {
+    const { renderer, unmount, events } = open(variant, mode)
+    try {
+      const pictures: string[] = []
+      const done = (label: string) => pictures.push(`${label} ${picture(renderer)}`)
+      move(renderer, 1)
+      tick(renderer, undefined)
+      const row = renderer.findByTestId("row-1").id
+      const running = renderer.getAnimations(row)
+      for (const animation of running) renderer.pauseAnimation(animation.id)
+      tick(renderer, undefined)
+      done("paused")
+      for (let index = 0; index < 5; index++) {
+        tick(renderer, 2)
+        done("wheel while paused")
+      }
+      for (const animation of running) renderer.playAnimation(animation.id)
+      done("resumed")
+      for (const by of [undefined, 2, undefined, 2, -2, undefined, ...Array(14).fill(undefined)]) {
+        tick(renderer, by)
+        done(by === undefined ? "tick after the resume" : "wheel after the resume")
+      }
+      return { pictures, events: [...events], running: running.length, mismatches: renderer.getRetainedCounters().mismatches }
+    } finally {
+      unmount()
+    }
+  }
+
+  for (const variant of ["v3", "v4"] as Variant[]) {
+    it(`shows what patching off and the translate off show for a paused transition of a row, resumed after wheel steps, with ${variant}`, () => {
+      const on = resumed(variant, "on")
+      expect(on.running, "the hover started transitions to pause").toBeGreaterThanOrEqual(1)
+      for (const mode of ["patch-off", "translate-off"] as Mode[]) {
+        const off = resumed(variant, mode)
+        expect(on.pictures.length).toBe(off.pictures.length)
+        for (let index = 0; index < on.pictures.length; index++) {
+          const label = on.pictures[index].split(" ").slice(0, -1).join(" ")
+          expect(on.pictures[index] === off.pictures[index], `step ${index} (${label}) against ${mode}`).toBe(true)
+        }
+        expect(on.events).toEqual(off.events)
+      }
+      expect(on.events.filter((event) => event.includes("end ")).length, "the run ends").toBeGreaterThanOrEqual(1)
+      expect(new Set(on.pictures.map((shot) => shot.split(" ").at(-1))).size, "the colour moves with the run").toBeGreaterThanOrEqual(6)
+      expect(on.mismatches).toBe(0)
+    })
+  }
+
   it("keeps the box of the row that runs where the scroll puts it", () => {
     const boxes = (mode: Mode) => {
       const { renderer, unmount } = open("v3", mode)

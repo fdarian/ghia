@@ -489,7 +489,14 @@ impl CustomElement for ChoiceElement {
         if let (Some(toggled), false) = (ctx.toggled, explicit) {
             surface = surface.aria_toggled(toggled);
         }
-        super::custom_surface_with_role(surface, &ctx, Some(role)).into_any_element()
+        let mut surface = super::custom_surface_with_role(surface, &ctx, Some(role));
+        // Nothing is painted in the box: its own style is all it draws past it (a border, an
+        // outline in any state, a shadow), which the renderer vouched for. A culled control still
+        // reports its bounds and keeps its tab stop and its a11y actions (`Interactivity::paint_culled`).
+        if let Some(outset) = ctx.cull_outset {
+            surface = surface.cullable(outset);
+        }
+        surface.into_any_element()
     }
 
     fn set_prop(&mut self, _key: &str, _value: Value) {}

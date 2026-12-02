@@ -1,7 +1,16 @@
 import { fileURLToPath } from 'node:url'
+import type { JSX } from 'solid-js'
 import { createTestRoot } from '@ghia/solid/testing'
 import { decodeWireBatchForTest, type TestRenderer } from '@ghia/native/testing'
 import { App, type Message } from './app'
+import {
+  HoverIdioms,
+  ROW_HEIGHT as IDIOM_ROW_HEIGHT,
+  sectionLeft,
+  sectionTop,
+  type SectionName,
+} from './hover-idioms'
+import { App as PageApp, type FeedFlag, type PageHandle } from '../solid/plain-scroll/App'
 
 const FRAME_MS = 1000 / 120
 const MESSAGE_COUNT = 200
@@ -58,18 +67,29 @@ function makeMessages(): Message[] {
 
 type BatchCounts = { calls: number; ops: number; bytes: number }
 
-type Styling = 'inline' | 'sheet'
+type Styling = 'inline' | 'sheet' | 'transition'
+
+/** The app a scenario opens: the mailbox, styled as `styling` says, or the hover idioms of `hover-idioms.tsx`. */
+type Fixture = { name: 'mailbox'; styling: Styling } | { name: 'hover-idioms' }
+
+function mailbox(styling: Styling): Fixture {
+  return { name: 'mailbox', styling }
+}
 
 type Session = {
   renderer: TestRenderer
   messages: Message[]
   batches: BatchCounts
   mount(): void
+  /** What the fixture needs to be in the state its scenarios start from once it has settled: the mailbox focuses its search input. */
+  ready(): void
+  /** Mounts another app in the window instead of the mailbox. */
+  mountPage(page: () => JSX.Element): void
   frame(): void
   dispose(): void
 }
 
-function openWindow(styling: Styling): Session {
+function openWindow(fixture: Fixture): Session {
   const root = createTestRoot({ width: 1280, height: 800, scaleFactor: 1, appearance: 'light', fonts: [FONT_FILE] })
   const renderer = root.renderer
   // The accessibility tree holds every list scroll off the scroll-patch fast path, as it does in the profilers.
@@ -99,10 +119,22 @@ function openWindow(styling: Styling): Session {
     mount() {
       root.render(() => (
         <div style={{ width: '100%', height: '100%', fontFamily: FONT_FAMILY }}>
-          <App messages={messages} styling={styling} />
+          {fixture.name === 'mailbox' ? <App messages={messages} styling={fixture.styling} /> : <HoverIdioms />}
         </div>
       ))
     },
+    ready() {
+      if (fixture.name === 'hover-idioms') return
+      const input = renderer.findByType('input')[0]
+      if (!input) throw new Error('the mailbox has no search input')
+      if (renderer.getFocusedElementId() !== input.id) {
+        renderer.focusElement(input.id)
+        frame()
+        frame()
+      }
+      if (renderer.getFocusedElementId() !== input.id) throw new Error('the search input is not focused')
+    },
+    mountPage: (page) => root.render(page),
     dispose: () => root.unmount(),
   }
 }
@@ -116,14 +148,7 @@ function settle(session: Session) {
   session.renderer.clockAdvance(3000)
   session.renderer.advanceTime(3000)
   for (let i = 0; i < 5; i++) session.frame()
-  const input = session.renderer.findByType('input')[0]
-  if (!input) throw new Error('the mailbox has no search input')
-  if (session.renderer.getFocusedElementId() !== input.id) {
-    session.renderer.focusElement(input.id)
-    session.frame()
-    session.frame()
-  }
-  if (session.renderer.getFocusedElementId() !== input.id) throw new Error('the search input is not focused')
+  session.ready()
 }
 
 /** A frame after each input, the way the display link follows an event. */
@@ -134,7 +159,7 @@ function press(session: Session, keystrokes: string) {
 
 export type Scenario = {
   name: string
-  styling: Styling
+  fixture: Fixture
   /** Opens the session and warms it up. `run` is the measured span; `verify` runs after it, outside the span, and throws if the app did not do what the scenario is for. */
   prepare(session: Session): { run(): void; verify(): void }
 }
@@ -188,7 +213,7 @@ function hoverRow(step: number): number {
 function navigate(name: string, styling: Styling): Scenario {
   return {
     name,
-    styling,
+    fixture: mailbox(styling),
     prepare(session) {
       settle(session)
       for (let i = 0; i < WARMUP_PRESSES; i++) press(session, 'ArrowDown')
@@ -210,7 +235,7 @@ function navigate(name: string, styling: Styling): Scenario {
 
 const mount: Scenario = {
   name: 'mount',
-  styling: 'inline',
+  fixture: mailbox('inline'),
   prepare: (session) => ({
     run() {
       session.mount()
@@ -230,7 +255,7 @@ export const coldMount: Scenario = { ...mount, name: 'cold-mount' }
 function hover(name: string, styling: Styling): Scenario {
   return {
     name,
-    styling,
+    fixture: mailbox(styling),
     prepare(session) {
       settle(session)
       session.renderer.dispatchMouseMove(LIST_X, FIRST_ROW_Y)
@@ -262,11 +287,163 @@ function hover(name: string, styling: Styling): Scenario {
   }
 }
 
+const IDIOM_TRANSITION_FRAMES = 24
+
+function idiomPoint(section: SectionName, row: number): { x: number; y: number } {
+  return { x: sectionLeft(section) + 4, y: sectionTop(section) + row * IDIOM_ROW_HEIGHT + IDIOM_ROW_HEIGHT / 2 }
+}
+
+/** The background colour of the row (`div`, or the `tr` of a table) under the window point. */
+function idiomRowBackground(session: Session, x: number, y: number): string {
+  const renderer = session.renderer
+  const hit = renderer.getElementsAt(x, y)[0]
+  let element = hit === undefined ? undefined : renderer.getElement(hit)
+  while (element && element.type !== 'div' && element.type !== 'tr') {
+    element = element.parentId === null ? undefined : renderer.getElement(element.parentId)
+  }
+  if (!element) throw new Error(`no row at (${x}, ${y})`)
+  const style = renderer.getComputedStyle(element.id, null)
+  if (!style) throw new Error('the row has no computed style')
+  for (let i = 0; i < style.length; i += 2) {
+    if (style[i] === 'background-color') return style[i + 1]
+  }
+  throw new Error('the row has no computed background-color')
+}
+
+/** The patch counters as numbers: the patched frames, and how many frames were built whole for each reason (`unpatchable`). */
+function patchOutcome(session: Session): { patchedFrames: number; unpatchable: Record<string, number> } {
+  const counters = session.renderer.getPatchCounters()
+  return { patchedFrames: counters.patchedFrames, unpatchable: JSON.parse(counters.unpatchable) }
+}
+
+function sortedEntries(counts: Record<string, number>): [string, number][] {
+  return Object.entries(counts).sort(([left], [right]) => left.localeCompare(right))
+}
+
+/** What the crossings of a section are drawn as, by `patch.patchedFrames` and `patch.unpatchable` over the span: `'patched'` is
+ *  every crossing a patched frame at least and none declined; an object is exactly that many patched frames and exactly those
+ *  frames built whole for each reason (every reason that moved is in it), so a recording that accepts the counts of a section
+ *  that patches more or less than it should cannot pass. */
+type Crossings = 'patched' | { patched: number; whole: Record<string, number> }
+
+/** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour.
+ *  `crossings` says how the span is drawn: every hover-idiom scenario names it, so a regression to whole frames fails here instead of being
+ *  re-recorded (a `patch.unpatchable` reason names the frames that were built whole). */
+function idiomHover(name: string, section: SectionName, transitions: boolean, crossings: Crossings): Scenario {
+  return {
+    name,
+    fixture: { name: 'hover-idioms' },
+    prepare(session) {
+      settle(session)
+      const at = (row: number) => idiomPoint(section, row)
+      const first = at(0)
+      session.renderer.dispatchMouseMove(first.x, first.y)
+      for (let i = 0; i < 3; i++) session.frame()
+      const last = at(hoverRow(STEPS))
+      const before = idiomRowBackground(session, last.x, last.y)
+      session.frame()
+      const outcomeBefore = patchOutcome(session)
+      return {
+        run() {
+          let previous = 0
+          for (let i = 1; i <= STEPS; i++) {
+            const row = hoverRow(i)
+            const point = at(row)
+            session.renderer.dispatchMouseMove(point.x, point.y, undefined, { x: 0, y: (row - previous) * IDIOM_ROW_HEIGHT })
+            previous = row
+            session.frame()
+          }
+        },
+        verify() {
+          const outcome = patchOutcome(session)
+          const patched = outcome.patchedFrames - outcomeBefore.patchedFrames
+          const whole: Record<string, number> = {}
+          for (const [reason, count] of Object.entries(outcome.unpatchable)) {
+            const moved = count - (outcomeBefore.unpatchable[reason] ?? 0)
+            if (moved !== 0) whole[reason] = moved
+          }
+          if (crossings === 'patched') {
+            if (patched < STEPS) throw new Error(`${name}: ${patched} frames of the span were patched, expected at least ${STEPS}`)
+            if (Object.keys(whole).length > 0) throw new Error(`${name}: frames were built whole: ${JSON.stringify(whole)}`)
+          } else if (patched !== crossings.patched || JSON.stringify(sortedEntries(whole)) !== JSON.stringify(sortedEntries(crossings.whole))) {
+            throw new Error(
+              `${name}: ${patched} frames of the span were patched and ${JSON.stringify(whole)} built whole, expected ${crossings.patched} and ${JSON.stringify(crossings.whole)}`,
+            )
+          }
+          // Outside the span: the runs that the crossings started finish.
+          if (transitions) for (let i = 0; i < IDIOM_TRANSITION_FRAMES; i++) session.frame()
+          const hovered = idiomRowBackground(session, last.x, last.y)
+          if (hovered === before) throw new Error(`the hovered row's background did not change from ${before}`)
+          const left = at(hoverRow(STEPS - 1))
+          const behind = idiomRowBackground(session, left.x, left.y)
+          if (behind !== before) throw new Error(`the row the pointer left is ${behind}, expected ${before}`)
+        },
+      }
+    },
+  }
+}
+
+const PAGE_TICKS = 120
+const PAGE_WHEEL_DELTA = 60
+const PAGE_WHEEL_AT = { x: 400, y: 300 }
+
+/**
+ * An ordinary `overflow: auto` page of examples/solid/plain-scroll wheeled down PAGE_TICKS ticks and back, a frame after each:
+ * 7200 px each way, four of the 1800 px overscans of its retained cards. The fixture is the profile's own App, so the counts
+ * and the profile describe one page.
+ */
+function plainPage(name: string, page: 'feed' | 'chat', feedFlags: FeedFlag[], chatMessages: number): Scenario {
+  return {
+    name,
+    fixture: mailbox('inline'),
+    prepare(session) {
+      const renderer = session.renderer
+      let handle: (() => PageHandle) | undefined
+      session.mountPage(() => (
+        <PageApp page={page} feedFlags={new Set(feedFlags)} chatMessages={chatMessages} fontFamily={FONT_FAMILY} onReady={(ready) => (handle = ready)} />
+      ))
+      for (let i = 0; i < 5; i++) session.frame()
+      renderer.clockAdvance(3000)
+      renderer.advanceTime(3000)
+      for (let i = 0; i < 5; i++) session.frame()
+      if (!handle) throw new Error('the page did not call onReady')
+      const scroller = renderer.findByTestId('scroller')
+      if (!scroller) throw new Error('the page has no scroller')
+      const metrics = () => {
+        const read = renderer.getScrollMetrics(scroller.id)
+        if (!read) throw new Error('the scroller has no scroll metrics')
+        return read
+      }
+      const wheel = (delta: number) => {
+        renderer.dispatchScrollWheel(PAGE_WHEEL_AT.x, PAGE_WHEEL_AT.y, 0, delta, undefined, 'moved')
+        session.frame()
+      }
+      renderer.dispatchMouseMove(PAGE_WHEEL_AT.x, PAGE_WHEEL_AT.y)
+      for (let i = 0; i < 3; i++) session.frame()
+      const startTop = metrics()[1]
+      const reach = metrics()[3] - metrics()[5]
+      if (reach < PAGE_TICKS * PAGE_WHEEL_DELTA) throw new Error(`${name}: the page scrolls ${reach} px, the span wheels ${PAGE_TICKS * PAGE_WHEEL_DELTA}`)
+      const patchedBefore = renderer.getPatchCounters().scrollPatch.patched
+      return {
+        run() {
+          for (let i = 0; i < PAGE_TICKS; i++) wheel(PAGE_WHEEL_DELTA)
+          for (let i = 0; i < PAGE_TICKS; i++) wheel(-PAGE_WHEEL_DELTA)
+        },
+        verify() {
+          if (metrics()[1] !== startTop) throw new Error(`${name}: the page ended at ${metrics()[1]}, not where it started (${startTop})`)
+          // A page that only ever drew whole frames would end where it began too; how many ticks translate is what the counts pin.
+          if (renderer.getPatchCounters().scrollPatch.patched <= patchedBefore) throw new Error(`${name}: the wheel was not carried by the scroll patch`)
+        },
+      }
+    },
+  }
+}
+
 export const scenarios: Scenario[] = [
   mount,
   {
     name: 'mount-css',
-    styling: 'sheet',
+    fixture: mailbox('sheet'),
     prepare: (session) => ({
       run() {
         session.mount()
@@ -282,7 +459,7 @@ export const scenarios: Scenario[] = [
   navigate('navigate-css', 'sheet'),
   {
     name: 'type',
-    styling: 'inline',
+    fixture: mailbox('inline'),
     prepare(session) {
       settle(session)
       press(session, 'r')
@@ -306,7 +483,7 @@ export const scenarios: Scenario[] = [
   },
   {
     name: 'scroll',
-    styling: 'inline',
+    fixture: mailbox('inline'),
     prepare(session) {
       settle(session)
       session.renderer.dispatchMouseMove(LIST_X, 442)
@@ -335,9 +512,26 @@ export const scenarios: Scenario[] = [
   },
   hover('hover', 'inline'),
   hover('hover-transition', 'transition'),
+  idiomHover('hover-idiom-baseline', 'baseline', false, 'patched'),
+  idiomHover('hover-positioned-child', 'positioned-child', false, { patched: STEPS - 1, whole: { Hover: 1 } }),
+  idiomHover('hover-positioned-child-static-row', 'positioned-child-static-row', false, { patched: 0, whole: { Hover: STEPS } }),
+  idiomHover('hover-transition-default', 'transition-default', true, 'patched'),
+  idiomHover('hover-transition-all', 'transition-all', true, 'patched'),
+  idiomHover('hover-listener', 'listener', false, 'patched'),
+  idiomHover('hover-table-row', 'table-row', false, { patched: 0, whole: { Hover: STEPS } }),
+  idiomHover('hover-row-transition-child', 'row-transition-child', false, 'patched'),
+  idiomHover('hover-transition-colors-var', 'transition-colors-var', true, 'patched'),
+  // The rows of a `div` scroller run a colour transition: a crossing is a patched frame, and so is each tick of the run it starts.
+  idiomHover('hover-scroller-transition', 'scroller-transition', true, 'patched'),
+  // The rows hold design-system buttons (`:focus-visible`, `:active`, `:disabled` blocks), and a row is a patch root while its button is enabled. Whole: the first
+  // crossing (the section lifts the disabled row out, so no root holds the rows it restyles, as for `hover-positioned-child`) and the four that enter or leave the
+  // row of the disabled button (steps 7, 8, 11 and 12: that button's opacity lifts out of its row).
+  idiomHover('hover-state-variants', 'state-variants', false, { patched: STEPS - 5, whole: { Hover: 5 } }),
+  plainPage('scroll-feed', 'feed', ['divider', 'wrapper'], 0),
+  plainPage('scroll-chat', 'chat', [], 200),
   {
     name: 'idle',
-    styling: 'inline',
+    fixture: mailbox('inline'),
     prepare(session) {
       settle(session)
       return {
@@ -368,8 +562,27 @@ function collectNumbers(prefix: string, value: unknown, into: Counts) {
 }
 
 /** Fields that are not a count the engine controls: ticks a session slept through depend on the wall clock of the host, and
- *  rasterized glyphs on the user's AppleFontSmoothing setting, which is in the glyph atlas key. */
-const EXCLUDED = new Set(['frameWork.dormantTicks', 'frameWork.rasterizedGlyphs'])
+ *  rasterized glyphs on the user's AppleFontSmoothing setting, which is in the glyph atlas key. `build.declaredMismatches` is
+ *  not a count either: it is 0 or the gate fails (`expectNoDeclaredMismatches`). */
+const EXCLUDED = new Set(['frameWork.dormantTicks', 'frameWork.rasterizedGlyphs', 'build.declaredMismatches'])
+
+/** A counter that the renderer reports as a JSON object of reason -> count: why a tick was drawn whole, or a recording could not be replayed. */
+function collectReasons(prefix: string, json: string, into: Counts) {
+  const parsed: unknown = JSON.parse(json)
+  if (typeof parsed !== 'object' || parsed === null) throw new Error(`${prefix} is not a JSON object: ${json}`)
+  for (const entry of Object.entries(parsed)) {
+    if (typeof entry[1] !== 'number') throw new Error(`${prefix}.${entry[0]} is not a number: ${json}`)
+    into[`${prefix}.${entry[0]}`] = entry[1]
+  }
+}
+
+/** The fields that `collectReasons` reads, as `prefix.reason`. A reason is in the object once it was counted, so one can be
+ *  absent before a span and present after it. */
+const REASON_PREFIXES = ['patch.declines', 'patch.unpatchable', 'retained.nonReusable', 'retained.nonRelocatable', 'retained.relocationMisses']
+
+function isReason(field: string): boolean {
+  return REASON_PREFIXES.some((prefix) => field.startsWith(`${prefix}.`))
+}
 
 function snapshot(session: Session): Counts {
   const renderer = session.renderer
@@ -377,9 +590,16 @@ function snapshot(session: Session): Counts {
   collectNumbers('build', renderer.getBuildCounters(), counts)
   collectNumbers('layout', renderer.getLayoutCounters(), counts)
   collectNumbers('frameWork', renderer.getFrameWorkCounters(), counts)
-  collectNumbers('retained', renderer.getRetainedCounters(), counts)
-  collectNumbers('patch', renderer.getPatchCounters(), counts)
+  const retained = renderer.getRetainedCounters()
+  const patch = renderer.getPatchCounters()
+  collectNumbers('retained', retained, counts)
+  collectNumbers('patch', patch, counts)
   collectNumbers('applyBatch', session.batches, counts)
+  collectReasons('patch.declines', patch.declines, counts)
+  collectReasons('patch.unpatchable', patch.unpatchable, counts)
+  collectReasons('retained.nonReusable', retained.nonReusable, counts)
+  collectReasons('retained.nonRelocatable', retained.nonRelocatable, counts)
+  collectReasons('retained.relocationMisses', retained.relocationMisses, counts)
   counts.paintedFrames = renderer.getPaintedFrameCount()
   counts.layoutPasses = renderer.getLayoutPassCount()
   counts.culledSubtrees = renderer.getCulledSubtreeCount()
@@ -390,9 +610,10 @@ function snapshot(session: Session): Counts {
 function difference(before: Counts, after: Counts): Counts {
   const delta: Counts = {}
   for (const name of Object.keys(after).sort()) {
-    if (!(name in before)) throw new Error(`${name} is measured after the span but was not read before it`)
-    const change = after[name] - before[name]
+    const change = after[name] - (name in before ? before[name] : reasonBaseline(name))
     if (!Number.isFinite(change)) throw new Error(`${name} went from ${before[name]} to ${after[name]}`)
+    // Reasons that never happened are left out, so a scenario lists only the reasons it hit and a new one is a new field.
+    if (isReason(name) && change === 0) continue
     delta[name] = change
   }
   for (const name of Object.keys(before)) {
@@ -401,16 +622,29 @@ function difference(before: Counts, after: Counts): Counts {
   return delta
 }
 
+function reasonBaseline(name: string): number {
+  if (!isReason(name)) throw new Error(`${name} is measured after the span but was not read before it`)
+  return 0
+}
+
+/** The build excluded no element for other reasons than the tree declares of it (`Exclusion::declared`), or the other way round. */
+function expectNoDeclaredMismatches(session: Session, when: string) {
+  const mismatches = session.renderer.getBuildCounters().declaredMismatches
+  if (mismatches !== 0) throw new Error(`${mismatches} elements built ${when} were excluded for reasons that the tree does not declare of them (see "[retain]" on stderr)`)
+}
+
 /** The counts one scenario's measured span adds, from a session of its own. */
 export function measure(scenario: Scenario): Counts {
-  const session = openWindow(scenario.styling)
+  const session = openWindow(scenario.fixture)
   try {
     const step = scenario.prepare(session)
+    expectNoDeclaredMismatches(session, 'while preparing')
     session.renderer.resetBuildCounters()
     const before = snapshot(session)
     step.run()
     const after = snapshot(session)
     step.verify()
+    expectNoDeclaredMismatches(session, 'in the measured span')
     return difference(before, after)
   } finally {
     session.dispose()

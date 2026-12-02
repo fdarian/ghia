@@ -4,6 +4,7 @@
  * frame of a display-link tick.
  *
  *   bun profile-list-hover.tsx            # ROWS=1000 REPS=5
+ *   SCROLLER=div bun profile-list-hover.tsx   # the same rows in the flow of an `overflow: auto` div instead of a list
  *
  * Phases, each from a fresh list: `hover` (the pointer enters a row, then its run's ticks), `wheel in the run` (wheel steps
  * while the run goes on), `sweep across rows` (the pointer crosses a row between wheel steps, the run of each row going on)
@@ -22,6 +23,7 @@ const VIEWPORT = 400
 const VSYNC = 16
 const DURATION = 200
 const COUNTS = process.env.NATIVE_COUNTS === '1'
+const SCROLLER = process.env.SCROLLER ?? 'list'
 const COLORS = 'color, background-color, border-color, text-decoration-color, fill, stroke'
 
 // <sys/resource.h>: offsetof(struct rusage_info_v4, ri_instructions) = 248, sizeof = 296.
@@ -50,13 +52,18 @@ const rowStyle = {
 }
 
 function Page() {
+  const rows = Array.from({ length: ROWS }, (_, index) => (
+    <div key={index} testId={`row-${index}`} style={rowStyle}>{`row-${index} some text`}</div>
+  ))
   return (
     <div style={{ width: 400, height: VIEWPORT + 40, display: 'flex', flexDirection: 'column' }}>
-      <virtual-list testId="list" itemCount={ROWS} estimatedItemHeight={ROW} overdraw={200} style={{ width: 320, height: VIEWPORT, scrollbarWidth: 'none' }}>
-        {Array.from({ length: ROWS }, (_, index) => (
-          <div key={index} testId={`row-${index}`} style={rowStyle}>{`row-${index} some text`}</div>
-        ))}
-      </virtual-list>
+      {SCROLLER === 'div' ? (
+        <div testId="list" style={{ width: 320, height: VIEWPORT, overflow: 'auto', scrollbarWidth: 'none' }}>{rows}</div>
+      ) : (
+        <virtual-list testId="list" itemCount={ROWS} estimatedItemHeight={ROW} overdraw={200} style={{ width: 320, height: VIEWPORT, scrollbarWidth: 'none' }}>
+          {rows}
+        </virtual-list>
+      )}
     </div>
   )
 }

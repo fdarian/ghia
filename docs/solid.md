@@ -174,6 +174,8 @@ ghia build
 
 `ghia build` bundles the app and then compiles the bundle into `dist/app`, one executable. It embeds Bun and the native addon, so it runs on a machine with no Bun, no `node_modules` and no `@ghia/native` installed. It is about 128 MB, and the addon is 38 MB of that. With a [server Worker](#server-code) the compile carries the Worker too.
 
+A bare CSS import (`import './app.css'`) is part of the bundle: the CSS becomes code, applied as a stylesheet in every window, so there is no `.css` file in `dist` ([CSS imports](./reference.md#css-imports)).
+
 `dist/main.js` (and `dist/server.js`) are written before the compile. They run with plain `bun` when `node_modules/@ghia/native` is resolvable from `dist/`.
 
 - `ghia build --no-compile` stops after the bundle and writes no binary.

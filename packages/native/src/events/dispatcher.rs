@@ -938,21 +938,6 @@ impl HoverChange {
             (false, false) => Restyle::Whole,
         }
     }
-
-    /// Whether any boundary event of the change has a listener: on the path of the element it is
-    /// for, or on `window` or `document`.
-    fn emits(&self, tree: &RetainedTree, requests: &PointerRequests) -> bool {
-        let listens = |target: u64, event_type: &str| {
-            path_listens(tree, target, event_type) || requests.window_listens(event_type)
-        };
-        HOVER_EVENTS.iter().any(|(out, leave, over, enter)| {
-            self.left_target().is_some_and(|old| {
-                listens(old, out) || self.leaving.iter().any(|id| listens(*id, leave))
-            }) || self.entered_target().is_some_and(|new| {
-                listens(new, over) || self.entering.iter().any(|id| listens(*id, enter))
-            })
-        })
-    }
 }
 
 /// Moves the hover chain to `new_target` and emits the boundary events. Returns
@@ -993,8 +978,6 @@ pub(super) fn update_hover(state: &mut PointerState, emitter: &mut Emitter, new_
     let restyle = match change.restyle(tree, &state.hovered) {
         Restyle::None => false,
         Restyle::Whole => true,
-        // A hover that sends an event to a script is a frame built whole: the script may answer it.
-        Restyle::Paint(_) if change.emits(tree, &state.requests) => true,
         Restyle::Paint(ids) => {
             state.paint.extend(ids);
             false
@@ -2115,24 +2098,21 @@ mod tests {
     }
 
     #[test]
-    fn a_hover_that_paints_and_sends_an_event_is_a_frame_built_whole() {
+    fn a_hover_that_paints_and_sends_an_event_is_a_paint_hover_and_the_event_is_sent() {
+        let hover = r##"{"backgroundColor":"#fff","hover":{"backgroundColor":"#eee"}}"##;
+        for event_type in ["pointerenter", "mouseenter", "mouseover", "pointermove"] {
+            let mut tree = tree(&[(3, event_type)]);
+            styled_with(&mut tree, &[(3, hover)]);
+            let mut state = PointerState::default();
+            let entered = dispatch(&mut state, &tree, &mv(chain_of(&[3, 2, 1])));
+            assert!(!entered.restyle, "{event_type}");
+            assert_eq!(entered.paint, vec![3], "{event_type}");
+        }
         let mut tree = tree(&[(3, "pointerenter")]);
-        styled_with(&mut tree, &[(3, r##"{"backgroundColor":"#fff","hover":{"backgroundColor":"#eee"}}"##)]);
+        styled_with(&mut tree, &[(3, hover)]);
         let mut state = PointerState::default();
         let entered = dispatch(&mut state, &tree, &mv(chain_of(&[3, 2, 1])));
-        assert!(entered.restyle && entered.paint.is_empty());
         assert!(!entered.events.is_empty());
-        // A listener that is not for the gesture does not.
-        let mut tree = tree_listening_for("pointermove");
-        styled_with(&mut tree, &[(3, r##"{"backgroundColor":"#fff","hover":{"backgroundColor":"#eee"}}"##)]);
-        let mut state = PointerState::default();
-        let entered = dispatch(&mut state, &tree, &mv(chain_of(&[3, 2, 1])));
-        assert!(!entered.restyle);
-        assert_eq!(entered.paint, vec![3]);
-    }
-
-    fn tree_listening_for(event_type: &str) -> RetainedTree {
-        tree(&[(3, event_type)])
     }
 
     #[test]

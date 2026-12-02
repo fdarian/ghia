@@ -134,7 +134,8 @@ export function workerPlugin(environmentNames: readonly string[]): Plugin {
  * that the app and a Worker both import is in both bundles instead of in a chunk the app loads
  * before `@ghia/native/dom-globals`. The build is of the same environment, from the same config file, and its plugin builds
  * the Workers that this Worker starts in turn. The bundle is emitted as a prebuilt chunk: Vite drops every emitted asset
- * from the build of a `consumer: "server"` environment (`build.emitAssets`), and a prebuilt chunk is written as it is.
+ * from the build of a `consumer: "server"` environment unless `build.emitAssets` is on (it is off in `server`, on in `ghia`, see
+ * `css.ts`), and a prebuilt chunk is written as it is in either.
  */
 export class WorkerBundler {
   private readonly bundles = new Map<string, Promise<readonly BundledFile[]>>()

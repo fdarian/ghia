@@ -570,11 +570,7 @@ pub(crate) fn leaves_box_size(style: &StyleDesc) -> bool {
 /// how a transition runs and not on what, so it counts, unless it is all there is: with no property
 /// list written, the properties are `all`.
 fn declares_colour_transitions_only(style: &StyleDesc) -> bool {
-    use crate::css::var_substitution::{holds_family, holds_key};
-    if holds_key(style, &["transition", "transitionProperty"]) {
-        return false;
-    }
-    if holds_family(style, "transition") && style.transition.is_none() && style.transition_property.is_none() {
+    if holds_unknown_list(style) {
         return false;
     }
     TransitionList::parse(style).is_ok_and(|list| {
@@ -585,6 +581,15 @@ fn declares_colour_transitions_only(style: &StyleDesc) -> bool {
     })
 }
 
+/// Whether which properties `style` transitions is only known once its custom properties are: a `var()` in `transition` or
+/// `transition-property`, or a `var()` in another `transition*` declaration with no list written, which leaves the
+/// properties `all`.
+fn holds_unknown_list(style: &StyleDesc) -> bool {
+    use crate::css::var_substitution::{holds_family, holds_key};
+    holds_key(style, &["transition", "transitionProperty"])
+        || (holds_family(style, "transition") && style.transition.is_none() && style.transition_property.is_none())
+}
+
 /// [`declares_colour_transitions_only`] for `style` as it is, with the state styles it holds. What a hover
 /// that only paints may start, and the patch frames that follow it can draw (`events/hover_paint.rs`).
 pub(crate) fn transitions_only_colours(style: &StyleDesc) -> bool {
@@ -592,6 +597,37 @@ pub(crate) fn transitions_only_colours(style: &StyleDesc) -> bool {
         && crate::css::var_substitution::state_blocks(style)
             .into_iter()
             .all(|(_, state)| state.is_none_or(declares_colour_transitions_only))
+}
+
+/// Whether a transition of `style`, or of a state style it holds, can run on `z-index`: its list names it or says `all`, or is
+/// not known yet or does not parse, which matches every property. A run is a `z-index` between the value it left and the one it
+/// goes to, which the style does not declare at the instant the run starts.
+pub(crate) fn can_transition_z_index(style: &StyleDesc) -> bool {
+    crate::layout::stacking::any_block(style, &|block| {
+        if holds_unknown_list(block) {
+            return true;
+        }
+        TransitionList::parse(block).map_or(true, |list| list.matching(PropKey::Style(AnimProp::ZIndex)).is_some())
+    })
+}
+
+/// Whether a change of the properties `changed` starts only transitions of colours under `style` and the state styles
+/// it holds: a transition starts for a property whose computed value changed and which the list matches
+/// (CSS Transitions, 3), so a list that names more than colours says nothing of a change that is only of colours. A list that
+/// is not known yet (`holds_unknown_list`) or does not parse matches every property. A colour in `changed` is never a
+/// reason, so `changed` need only hold the properties that are not.
+pub(crate) fn transitions_start_only_colours(style: &StyleDesc, changed: &[AnimProp]) -> bool {
+    starts_only_colours(style, changed)
+        && crate::css::var_substitution::state_blocks(style)
+            .into_iter()
+            .all(|(_, state)| state.is_none_or(|state| starts_only_colours(state, changed)))
+}
+
+fn starts_only_colours(style: &StyleDesc, changed: &[AnimProp]) -> bool {
+    let list = if holds_unknown_list(style) { None } else { TransitionList::parse(style).ok() };
+    changed.iter().all(|prop| {
+        prop.is_colour() || list.as_ref().is_some_and(|list| list.matching(PropKey::Style(*prop)).is_none())
+    })
 }
 
 /// Whether `style` sets a `transition*` field that is more than `none`, or holds a `transition*`
@@ -1268,6 +1304,11 @@ impl ElementState {
     /// Some transition is running, or one the style let go of is playing.
     fn drives(&self) -> bool {
         !self.running.is_empty() || self.disowned.iter().any(|(_, running)| !running.clock.is_idle())
+    }
+
+    /// Some transition's time is moving: `Self::drives` without the ones a pause holds.
+    fn moves(&self) -> bool {
+        self.running.values().any(|running| running.clock.moves()) || self.disowned.iter().any(|(_, running)| running.clock.moves())
     }
 
     /// The style lets go of `running`, which stays for a command to bring back if JS holds it.
@@ -2002,6 +2043,20 @@ impl CssTransitions {
             })
     }
 
+    /// [`CssAnimations::stacking_runs`] for the transitions that are running.
+    pub(crate) fn stacking_runs(&self, into: &mut Vec<(u64, u8)>) {
+        for (id, state) in &self.states {
+            let bits = state
+                .running
+                .keys()
+                .chain(state.disowned.iter().map(|(key, _)| key))
+                .fold(0, |bits, key| bits | key.stacking_run());
+            if bits != 0 {
+                into.push((*id, bits));
+            }
+        }
+    }
+
     /// Whether every transition running on `id` is on a property that only changes what it paints.
     pub(crate) fn paints_only(&self, id: u64) -> bool {
         self.states.get(&id).is_none_or(|state| {
@@ -2169,6 +2224,12 @@ impl CssTransitions {
                 .find(|(_, running)| running.clock.id() == id)
                 .map(|(key, running)| running.handed_info(*key, now))
         })
+    }
+
+    /// Whether the time of a transition on `id` is moving, whether or not a frame has stepped it since it was culled. A paused one
+    /// is not: it holds its value, so a recording of it is the same at any later instant.
+    pub(crate) fn moves(&self, id: u64) -> bool {
+        self.states.get(&id).is_some_and(|state| state.moves())
     }
 
     /// Whether the last frame left `id` dormant.
@@ -2367,6 +2428,32 @@ mod tests {
         ] {
             assert!(!transitions_only_colours(&held_style(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_change_starts_only_colours_when_nothing_it_changes_is_a_colour_the_list_names() {
+        let tailwind = r#"{ "transitionProperty": "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, opacity, box-shadow, transform, translate, scale, rotate, filter, -webkit-backdrop-filter, backdrop-filter, display, content-visibility, overlay, pointer-events", "transitionDuration": "var(--tw-duration, 150ms)" }"#;
+        let starts = |json: &str, changed: &[AnimProp]| transitions_start_only_colours(&held_style(json), changed);
+        // Only colours change: nothing the list names starts more than a colour's.
+        assert!(starts(tailwind, &[]));
+        assert!(starts(r#"{ "transition": "all 1s" }"#, &[]));
+        assert!(starts(r#"{ "transition": "opacity 1s" }"#, &[]));
+        // An opacity or a shadow that changes is started by a list that names it, and by `all`.
+        assert!(!starts(tailwind, &[AnimProp::Opacity]));
+        assert!(!starts(tailwind, &[AnimProp::BoxShadow]));
+        assert!(!starts(r#"{ "transition": "all 1s" }"#, &[AnimProp::Opacity]));
+        assert!(!starts(r#"{ "transition": "box-shadow 1s" }"#, &[AnimProp::BoxShadow]));
+        // A list that does not name the property starts nothing.
+        assert!(starts(r#"{ "transition": "opacity 1s" }"#, &[AnimProp::BoxShadow]));
+        assert!(starts(r#"{ "transition": "background-color 1s" }"#, &[AnimProp::Opacity]));
+        assert!(starts(r#"{ "transition": "none" }"#, &[AnimProp::Opacity]));
+        // A list that is not known matches everything, as does one that does not parse; a state style's list counts too.
+        assert!(!starts(r#"{ "transitionProperty": "var(--p)" }"#, &[AnimProp::Opacity]));
+        assert!(!starts(r#"{ "transitionDuration": "var(--d)" }"#, &[AnimProp::Opacity]));
+        assert!(!starts(r#"{ "transition": "var(--t)" }"#, &[AnimProp::BoxShadow]));
+        assert!(starts(r#"{ "transitionProperty": "var(--p)" }"#, &[]));
+        assert!(!starts(r#"{ "hover": { "transition": "opacity 1s" } }"#, &[AnimProp::Opacity]));
+        assert!(starts(r#"{ "hover": { "transition": "color 1s" } }"#, &[AnimProp::Opacity]));
     }
 
     #[test]
@@ -5067,11 +5154,13 @@ mod tests {
     fn pause_holds_the_time_and_the_value() {
         let (mut clock, target, id) = moving();
         close(width_of(&clock.frame(500, &target)), 40.0);
+        assert!(clock.transitions.moves(1), "a transition that runs moves");
         command(&mut clock, 500, id, Command::Pause);
         let held = only(&clock, 500);
         assert_eq!(held.status, Status::Paused);
         close(held.current_time, 400.0);
         close(width_of(&clock.frame(900, &target)), 40.0);
+        assert!(!clock.transitions.moves(1), "a paused transition holds its time: a recording of it is right at any instant");
         close(width_of(&clock.frame(2000, &target)), 40.0);
         assert_eq!(only(&clock, 2000).status, Status::Paused);
         clock.transitions.take_active();
