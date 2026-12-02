@@ -7,6 +7,7 @@ import {
   runAll,
   runSteps,
   runThenAlways,
+  throwThenAlways,
   runMotionReleases,
   syncWindowEventListeners,
   syncWindowSelectionChange,
@@ -196,26 +197,32 @@ export function createRoot(
   // Detaching gives up the document's pre-render elements this root took: the next root gets the same ones, with what the entry
   // wrote, if this one had bound none, else new ones, since the document's are torn down with this root as an unmount does.
   const abandon = (error: unknown): never => {
-    return runThenAlways(
-      () => {
-        throw error
-      },
-      () => runSteps([() => container.destroyDocumentElements(), () => mutations.flushMutations(), detach], "Releasing a root that failed to start failed"),
-      "Releasing a root that failed to start failed"
+    return throwThenAlways(
+      error,
+      () => runSteps([() => container.destroyDocumentElements(), () => mutations.flushMutations(), detach], "Releasing a root that failed to start failed")
     )
   }
 
   const detach = () => {
-    if (!binding?.detach()) return
-    renderer.setWindowKeyEvents?.(false, false, binding.windowKeyEventId)
-    stopWindowEventListeners?.()
-    stopWindowEventListeners = undefined
-    stopElementSource?.()
-    stopElementSource = undefined
-    selectionChange?.stop()
-    selectionChange = undefined
-    renderer.setWindowAppearanceChange?.(false, binding.windowAppearanceEventId)
+    const releasing = binding
+    if (!releasing?.detach()) return
+    // Cleared before the steps: one that throws must not leave a binding a later attach or detach would release again.
     binding = undefined
+    const releasingKeyEventId = releasing.windowKeyEventId
+    const releasingAppearanceEventId = releasing.windowAppearanceEventId
+    const stopListeners = stopWindowEventListeners
+    const stopSource = stopElementSource
+    const stoppingSelection = selectionChange
+    stopWindowEventListeners = undefined
+    stopElementSource = undefined
+    selectionChange = undefined
+    runSteps([
+      () => renderer.setWindowKeyEvents?.(false, false, releasingKeyEventId),
+      () => stopListeners?.(),
+      () => stopSource?.(),
+      () => stoppingSelection?.stop(),
+      () => renderer.setWindowAppearanceChange?.(false, releasingAppearanceEventId),
+    ], "Releasing the window listeners failed")
   }
 
   attach()

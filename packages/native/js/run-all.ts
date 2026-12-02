@@ -47,3 +47,24 @@ export function runThenAlways<Result>(body: () => Result, after: () => void, mes
   if (!result) throw new Error("unreachable: body neither returned nor threw")
   return result.value
 }
+
+function flattened(failure: unknown): unknown[] {
+  return failure instanceof AggregateError ? failure.errors : [failure]
+}
+
+/**
+ * Runs `after`, then throws `error`. When `after` throws too, the throw is one `AggregateError` of
+ * both, flat, with `error`'s message and `error` (or, if it was an `AggregateError`, what it holds) first: the message
+ * of a failed start is still the failure that caused it.
+ */
+export function throwThenAlways(error: unknown, after: () => void): never {
+  try {
+    after()
+  } catch (cleanupFailure) {
+    throw new AggregateError(
+      [...flattened(error), ...flattened(cleanupFailure)],
+      error instanceof Error ? error.message : String(error)
+    )
+  }
+  throw error
+}

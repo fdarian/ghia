@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { runAll, runSteps, runThenAlways } from "../run-all.js"
+import { runAll, runSteps, runThenAlways, throwThenAlways } from "../run-all.js"
 
 describe("runAll", () => {
   it("runs every item and returns when none throws", () => {
@@ -100,5 +100,62 @@ describe("runThenAlways", () => {
       caught = error
     }
     expect((caught as AggregateError).errors).toEqual([first, second])
+  })
+})
+
+describe("throwThenAlways", () => {
+  it("runs after and throws the error alone when after does not throw", () => {
+    const boom = new Error("boom")
+    let ran = false
+    expect(() => throwThenAlways(boom, () => {
+      ran = true
+    })).toThrow(boom)
+    expect(ran).toBe(true)
+  })
+
+  it("throws an AggregateError with the error's message and the error first when after throws too", () => {
+    const first = new Error("first")
+    const second = new Error("second")
+    let caught: unknown
+    try {
+      throwThenAlways(first, () => {
+        throw second
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(AggregateError)
+    expect((caught as AggregateError).message).toBe("first")
+    expect((caught as AggregateError).errors).toEqual([first, second])
+  })
+
+  it("flattens the AggregateErrors of the error and of after", () => {
+    const original = new Error("original")
+    const inner = new Error("inner")
+    const a = new Error("a")
+    const b = new Error("b")
+    let caught: unknown
+    try {
+      throwThenAlways(new AggregateError([original, inner], "original"), () => {
+        throw new AggregateError([a, b], "releasing failed")
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect((caught as AggregateError).message).toBe("original")
+    expect((caught as AggregateError).errors).toEqual([original, inner, a, b])
+  })
+
+  it("names a thrown value that is not an Error by its text", () => {
+    let caught: unknown
+    try {
+      throwThenAlways("plain", () => {
+        throw new Error("second")
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect((caught as AggregateError).message).toBe("plain")
+    expect((caught as AggregateError).errors[0]).toBe("plain")
   })
 })

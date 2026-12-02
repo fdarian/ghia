@@ -547,6 +547,7 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
       })()
 
       expect(error).toBeInstanceOf(AggregateError)
+      expect((error as AggregateError).message).toBe("refused")
       expect((error as AggregateError).errors.map((cause: Error) => cause.message)).toEqual(["refused", "flush refused"])
     } finally {
       renderer.dispose()

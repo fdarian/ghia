@@ -12,9 +12,9 @@ import {
   registerWindowFactory,
   runAll,
   runSteps,
-  runThenAlways,
   syncWindowEventListeners,
   syncWindowSelectionChange,
+  throwThenAlways,
 } from "@ghia/native/host"
 import { GpuixContext, type GpuixContextValue } from "../hooks/use-gpuix.js"
 import type {
@@ -229,15 +229,9 @@ function createWindowRoot(
   try {
     gpuixContainer = installDocumentElements(documentless)
   } catch (error) {
-    return runThenAlways(
-      () => {
-        throw error
-      },
-      () => {
-        detachRoot(renderer, documentless as Container)
-      },
-      "Releasing a root that failed to start failed"
-    )
+    return throwThenAlways(error, () => {
+      detachRoot(renderer, documentless as Container)
+    })
   }
   // Sent on every root, so a remount without the option restores the default.
   batchedRenderer.setKeyboardFocusDim(rootEventHandlers.keyboardFocusDim !== false)
@@ -283,13 +277,7 @@ function createWindowRoot(
     )
   } catch (error) {
     // The elements are bound to this root: the next root of the window starts from new ones, as after an unmount.
-    return runThenAlways(
-      () => {
-        throw error
-      },
-      () => runSteps([() => destroyDocumentElements(gpuixContainer), detachWindow], "Releasing a root that failed to start failed"),
-      "Releasing a root that failed to start failed"
-    )
+    return throwThenAlways(error, () => runSteps([() => destroyDocumentElements(gpuixContainer), detachWindow], "Releasing a root that failed to start failed"))
   }
 
   const unregister = registerRoot(() => cleanup())
