@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import { join, posix } from "node:path"
+import { runInThisContext } from "node:vm"
 import type { Plugin } from "vite"
-import { parse, type DefaultTreeAdapterMap } from "parse5"
+import type { DefaultTreeAdapterMap } from "parse5"
 import { updateStyle } from "@ghia/native/imported-styles"
 import { APP_ID_MODULE, DOM_GLOBALS_MODULE, ENVIRONMENT_NAME } from "../plugin.js"
 
@@ -9,7 +10,10 @@ type Element = DefaultTreeAdapterMap["element"]
 type ParentNode = DefaultTreeAdapterMap["parentNode"]
 
 const SHELL_URL = "/index.html"
-const SHELL = "<!doctype html><html><head></head><body></body></html>"
+// A custom element, so Vite's dev HTML hook leaves it alone (it pre-transforms the module scripts of a page in the client environment).
+const ENTRY_TAG = "ghia-entry"
+const SHELL = `<!doctype html><html><head></head><body><${ENTRY_TAG}></${ENTRY_TAG}></body></html>`
+const SHELL_TAGS = new Set(["html", "head", "body", ENTRY_TAG])
 const INLINE_MODULE_PREFIX = "virtual:ghia/html-inline/"
 const RESOLVED_PREFIX = "\0"
 const CLASSIC_TYPES = new Set(["", "text/javascript", "application/javascript"])
@@ -18,9 +22,9 @@ const SHEET_HEADERS = { accept: "text/css,*/*;q=0.1", "sec-fetch-dest": "style" 
 const SCRIPT_HEADERS = { accept: "*/*", "sec-fetch-dest": "script" }
 
 export interface HtmlStart {
-  /** Serves the inline module scripts, which Vite proxies only in the HTML it reads from disk, as modules of the `ghia` environment. */
+  /** Serves the inline module scripts that Vite does not proxy (those of normal and post `transformIndexHtml` hooks) as modules of the `ghia` environment. */
   readonly plugin: Plugin
-  /** Runs before every start of the app: the first one and each full reload, so that a plugin's tags are evaluated again with the entry. */
+  /** One start of the app: the first one and each full reload, so that a plugin's tags are evaluated again with the entry, which runs where `<ghia-entry>` stands in the body. */
   start(options: HtmlStartOptions): Promise<void>
 }
 
@@ -30,9 +34,11 @@ export interface HtmlStartOptions {
     readonly config: { readonly base: string }
   }
   readonly runner: () => { import(id: string): Promise<unknown> }
+  readonly importEntry: () => Promise<unknown>
 }
 
 type Step =
+  | { readonly kind: "entry" }
   | { readonly kind: "sheet"; readonly element: Element }
   | { readonly kind: "classic"; readonly element: Element }
   | { readonly kind: "deferred"; readonly element: Element }
@@ -67,37 +73,72 @@ export function createHtmlStart(): HtmlStart {
   return {
     plugin,
     async start(options) {
+      inlineModules.clear()
       const html = await options.server.transformIndexHtml(SHELL_URL, SHELL)
       const viteClient = posix.join(options.server.config.base, "/@vite/client")
-      const steps: Step[] = []
-      for (const element of elementsOf(parse(html))) {
-        const step = classify(element, viteClient, warned)
-        if (step !== undefined) steps.push(step)
-      }
+      const steps = await stepsOf(html, viteClient, warned)
+      if (!steps.some((step) => step.kind === "entry")) throw new Error(`A plugin removed <${ENTRY_TAG}> from index.html, so the app entry has no place to run`)
       // An app whose plugins inject nothing starts as before, so a config without the entry transform still sees `window` undefined at load.
-      if (steps.length === 0) return
+      if (steps.length === 1) {
+        await options.importEntry()
+        return
+      }
       // What the entry gets in front of its own code, when the HTML has something to run: a script and a relative `fetch` need `window` and `location`, and the app id comes first.
       await options.runner().import(APP_ID_MODULE)
       await options.runner().import(DOM_GLOBALS_MODULE)
       const base = options.server.config.base
       await applySheets(steps)
+      let inlineScripts = 0
+      const nextInlineName = () => `index.html:inline-script-${inlineScripts++}`
       // A browser runs a classic script as the parser meets it and defers modules until the document is parsed.
-      for (const step of steps) if (step.kind === "classic") await runClassic(step.element)
+      for (const step of steps) if (step.kind === "classic") await runClassic(step.element, nextInlineName)
       const seen = new Map<string, number>()
       for (const step of steps) {
+        if (step.kind === "entry") {
+          await options.importEntry()
+          continue
+        }
         if (step.kind !== "deferred") continue
-        await runDeferred(step.element, base, options.runner(), (code) => {
-          // Named by its text, so a reload reuses the entries and the map and the module graph stay as large as the distinct scripts; the
-          // same text twice in one page is two scripts, and the query makes the second a module of its own.
-          const id = `${INLINE_MODULE_PREFIX}${createHash("sha1").update(code).digest("hex").slice(0, 16)}.js`
-          const repeats = seen.get(id) ?? 0
-          seen.set(id, repeats + 1)
-          inlineModules.set(id, code)
-          return repeats === 0 ? id : `${id}?n=${repeats}`
-        })
+        await runDeferred(
+          step.element,
+          base,
+          options.runner(),
+          (code) => {
+            // Named by its text, so a reload reuses the entries and the module graph stays as large as the distinct scripts; the
+            // same text twice in one page is two scripts, and the query makes the second a module of its own.
+            const id = `${INLINE_MODULE_PREFIX}${createHash("sha1").update(code).digest("hex").slice(0, 16)}.js`
+            const repeats = seen.get(id) ?? 0
+            seen.set(id, repeats + 1)
+            inlineModules.set(id, code)
+            return repeats === 0 ? id : `${id}?n=${repeats}`
+          },
+          nextInlineName
+        )
       }
     },
   }
+}
+
+async function stepsOf(html: string, viteClient: string, warned: Set<string>): Promise<Step[]> {
+  if (!holdsInjectedTags(html, viteClient)) return [{ kind: "entry" }]
+  // Parsing costs startup time that an app whose plugins inject no tags should not pay.
+  const parse5 = await import("parse5")
+  const steps: Step[] = []
+  for (const element of elementsOf(parse5.parse(html))) {
+    const step = classify(element, viteClient, warned)
+    if (step !== undefined) steps.push(step)
+  }
+  return steps
+}
+
+/** False when every tag in `html` is the shell's or the one Vite client script, which is dropped anyway. */
+function holdsInjectedTags(html: string, viteClient: string): boolean {
+  const escaped = viteClient.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const withoutClient = html.replace(new RegExp(`<script\\b[^>]*\\bsrc="${escaped}"[^>]*></script>`), "")
+  for (const match of withoutClient.matchAll(/<([a-zA-Z][^\s/>]*)/g)) {
+    if (!SHELL_TAGS.has(match[1].toLowerCase())) return true
+  }
+  return false
 }
 
 function elementsOf(parent: ParentNode): Element[] {
@@ -123,6 +164,8 @@ function classify(element: Element, viteClient: string, warned: Set<string>): St
     case "head":
     case "body":
       return undefined
+    case ENTRY_TAG:
+      return { kind: "entry" }
     case "style":
       return { kind: "sheet", element }
     case "link": {
@@ -207,9 +250,14 @@ async function fetchText(located: Located, headers: Record<string, string>): Pro
   return response.text()
 }
 
-/** What a browser does with a tag that fails: it logs the error and fires `error` on `window`, and the page goes on. */
+/** A tag that did not load: a browser logs it and goes on, and fires `error` at the element, which nothing here can listen on. */
 function reportFailure(tag: string, error: unknown): void {
   console.error(`ghia dev: ${tag} failed and was skipped`, error)
+}
+
+/** A classic script that threw while evaluating: also an `error` event on `window` (when `window.dispatchEvent` and `ErrorEvent` exist), as in a browser. */
+function reportEvaluationError(tag: string, error: unknown): void {
+  reportFailure(tag, error)
   const target = Reflect.get(globalThis, "window") as { dispatchEvent?: (event: Event) => boolean } | undefined
   const ErrorEventClass = Reflect.get(globalThis, "ErrorEvent") as (new (type: string, init: object) => Event) | undefined
   if (typeof target?.dispatchEvent !== "function" || ErrorEventClass === undefined) return
@@ -222,14 +270,20 @@ function describeScript(element: Element): string {
   return source === undefined ? "<script>" : `<script src="${source}">`
 }
 
-async function runClassic(element: Element): Promise<void> {
+async function runClassic(element: Element, nextInlineName: () => string): Promise<void> {
   const source = attribute(element, "src")
   const located = source === undefined ? undefined : locate(source)
+  let code: string
   try {
-    const code = located === undefined ? textOf(element) : await fetchText(located, SCRIPT_HEADERS)
-    ;(0, eval)(code)
+    code = located === undefined ? textOf(element) : await fetchText(located, SCRIPT_HEADERS)
   } catch (error) {
-    reportFailure(describeScript(element), error)
+    return reportFailure(describeScript(element), error)
+  }
+  try {
+    // Not `eval`: a classic script shares the global lexical scope, so a `const` of one script is visible to the next.
+    runInThisContext(code, { filename: located === undefined ? nextInlineName() : located.url.href })
+  } catch (error) {
+    reportEvaluationError(describeScript(element), error)
   }
 }
 
@@ -237,9 +291,10 @@ async function runDeferred(
   element: Element,
   base: string,
   runner: ReturnType<HtmlStartOptions["runner"]>,
-  registerInline: (code: string) => string
+  registerInline: (code: string) => string,
+  nextInlineName: () => string
 ): Promise<void> {
-  if (attribute(element, "type")?.trim().toLowerCase() !== "module") return runClassic(element)
+  if (attribute(element, "type")?.trim().toLowerCase() !== "module") return runClassic(element, nextInlineName)
   const source = attribute(element, "src")
   let id: string
   if (source === undefined) {
@@ -252,6 +307,7 @@ async function runDeferred(
   try {
     await runner.import(id)
   } catch (error) {
+    // The runner does not say whether its error came from loading the module or from running its code, so no `error` event on `window`.
     reportFailure(describeScript(element), error)
   }
 }

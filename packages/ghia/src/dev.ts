@@ -50,10 +50,8 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
     const api = findPluginApi(server.config.plugins)
     const entry = requireEntry(api, "dev")
     if (api.server !== undefined) worker = startServerWorker(api, api.server)
-    const start = async () => {
-      await htmlStart.start({ server, runner: () => environment.runner })
-      await environment.runner.import(entry)
-    }
+    const start = () =>
+      htmlStart.start({ server, runner: () => environment.runner, importEntry: () => environment.runner.import(entry) })
     api.uiChannel.onFullReload = createFullReload({
       enqueue: createSerialQueue(),
       runner: () => environment.runner,

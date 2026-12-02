@@ -93,15 +93,19 @@ describe("the walk over the injected tags", () => {
     clearImportedStyles()
   })
 
+  const ENTRY = "ghia-entry"
+
   function options(html: string): HtmlStartOptions {
     return {
-      server: { transformIndexHtml: async () => html, config: { base: "/" } },
+      // What Vite's transforms leave of the shell: the placeholder, where the page's own tags are put around.
+      server: { transformIndexHtml: async () => `${html}<ghia-entry></ghia-entry>`, config: { base: "/" } },
       runner: () => ({
         import: async (id) => {
           imported.push(id)
           return undefined
         },
       }),
+      importEntry: async () => void imported.push(ENTRY),
     }
   }
 
@@ -193,13 +197,18 @@ describe("the walk over the injected tags", () => {
   test("reports a script whose source does not load, and a module that fails to load", async () => {
     stubFetch({ "/gone.js": new Response("nope", { status: 404, statusText: "Not Found" }) })
     const failing: HtmlStartOptions = {
-      server: { transformIndexHtml: async () => '<head><script src="/gone.js"></script><script type="module" src="/bad"></script><script type="module" src="/good"></script></head>', config: { base: "/" } },
+      server: {
+        transformIndexHtml: async () =>
+          '<head><script src="/gone.js"></script><script type="module" src="/bad"></script><script type="module" src="/good"></script></head><ghia-entry></ghia-entry>',
+        config: { base: "/" },
+      },
       runner: () => ({
         import: async (id) => {
           imported.push(id)
           if (id === "/bad") throw new Error("bad module")
         },
       }),
+      importEntry: async () => void imported.push(ENTRY),
     }
     await createHtmlStart().start(failing)
     expect(imported.filter((id) => id.startsWith("/"))).toEqual(["/bad", "/good"])
@@ -279,6 +288,80 @@ describe("the walk over the injected tags", () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
+  test("runs classic scripts in the global lexical scope, named after their source", async () => {
+    stubFetch({ "/b.js": new Response('__html_test_log.push("b sees " + SHARED_BY_A); throw new Error("from b")') })
+    await run(`<head><script>const SHARED_BY_A = 5</script><script src="/b.js"></script><script>throw new Error("from inline")</script></head>`)
+    expect(evaluated).toEqual(["b sees 5"])
+    const stacks = error.mock.calls.map((call: unknown[]) => String((call[1] as Error).stack))
+    expect(stacks[0]).toContain("http://localhost/b.js")
+    expect(stacks[1]).toContain("index.html:inline-script-1")
+  })
+
+  test("fires error on window for a script that throws, and not for a failure to load", async () => {
+    const events: string[] = []
+    Object.defineProperty(globalThis, "window", { value: globalThis, configurable: true })
+    const listener = (event: Event) => events.push((event as ErrorEvent).message)
+    globalThis.addEventListener("error", listener)
+    stubFetch({ "/gone.js": new Response("nope", { status: 404, statusText: "Not Found" }), "/gone.css": new Response("nope", { status: 500 }) })
+    const failing: HtmlStartOptions = {
+      ...options('<head><script src="/gone.js"></script><link rel="stylesheet" href="/gone.css"><script type="module" src="/bad"></script><script type="module" src="/throws"></script></head>'),
+      runner: () => ({
+        import: async (id) => {
+          if (id === "/bad") throw new Error("failed to load")
+          if (id === "/throws") throw new Error("thrown by the module")
+        },
+      }),
+    }
+    try {
+      await createHtmlStart().start(failing)
+    } finally {
+      globalThis.removeEventListener("error", listener)
+    }
+    expect(events).toEqual([])
+    expect(error).toHaveBeenCalledTimes(4)
+  })
+
+  test("runs the entry where the placeholder stands: head and body-prepend modules before it, body modules after it", async () => {
+    const html =
+      '<head><script type="module" src="/head"></script></head><body><script type="module" src="/prepended"></script><ghia-entry></ghia-entry><script type="module" src="/appended"></script></body>'
+    const base = options("")
+    await createHtmlStart().start({ ...base, server: { ...base.server, transformIndexHtml: async () => html } })
+    expect(imported.filter((id) => id.startsWith("/") || id === ENTRY)).toEqual(["/head", "/prepended", ENTRY, "/appended"])
+  })
+
+  test("imports the entry without the app id and DOM globals when the page holds nothing to run", async () => {
+    const start = createHtmlStart()
+    const base = options("")
+    for (const html of [
+      "<!doctype html><html><head></head><body><ghia-entry></ghia-entry></body></html>",
+      '<!doctype html><html><head><script type="module" src="/@vite/client"></script></head><body><ghia-entry></ghia-entry></body></html>',
+      '<html><head><meta name="x"></head><body><ghia-entry></ghia-entry></body></html>',
+    ]) {
+      imported.length = 0
+      await start.start({ ...base, server: { ...base.server, transformIndexHtml: async () => html } })
+      expect(imported).toEqual([ENTRY])
+    }
+  })
+
+  test("rejects when a plugin removed the entry placeholder", async () => {
+    const base = options("")
+    await expect(
+      createHtmlStart().start({ ...base, server: { ...base.server, transformIndexHtml: async () => "<html><head><script>1</script></head><body></body></html>" } })
+    ).rejects.toThrow("ghia-entry")
+    expect(imported).toEqual([])
+  })
+
+  test("forgets the inline modules of the previous start", async () => {
+    const start = createHtmlStart()
+    await start.start(options('<head><script type="module">export const a = 1</script></head>'))
+    const first = imported.find((id) => id.startsWith("virtual:ghia/html-inline/"))!
+    await start.start(options('<head><script type="module">export const a = 2</script></head>'))
+    const second = imported.filter((id) => id.startsWith("virtual:ghia/html-inline/"))[1]
+    const load = (id: string) => (start.plugin.load as (id: string) => unknown)(`\0${id}`)
+    expect(load(first)).toBeUndefined()
+    expect(load(second)).toBe("export const a = 2")
+  })
+
   test("warns once per tag name, for every tag it does not apply", async () => {
     const start = createHtmlStart()
     const html = '<head><meta name="a"><meta name="b"><title>t</title><link rel="icon" href="/i.png"><!-- comment --></head><body><div></div></body>'
@@ -310,11 +393,13 @@ describe("the injected tags against a real Vite server", () => {
     globalThis.fetch = originalFetch
     Reflect.deleteProperty(globalThis, "location")
     Reflect.deleteProperty(globalThis, "__html_server_log")
+    Reflect.deleteProperty(globalThis, "__html_order")
     rmSync(root, { recursive: true, force: true })
     clearImportedStyles()
   })
 
   async function start(injected: Plugin): Promise<void> {
+    Reflect.set(globalThis, "__html_order", [])
     const htmlStart = createHtmlStart()
     const server = await createServer({
       root,
@@ -336,6 +421,7 @@ describe("the injected tags against a real Vite server", () => {
       server,
       // The app id and DOM globals modules belong to the ghia plugin, which this server does not have.
       runner: () => ({ import: (id) => (id === APP_ID_MODULE || id === DOM_GLOBALS_MODULE ? Promise.resolve() : runnable.runner.import(id)) }),
+      importEntry: async () => void Reflect.get(globalThis, "__html_order").push("entry"),
     })
   }
 
@@ -356,5 +442,35 @@ describe("the injected tags against a real Vite server", () => {
       transformIndexHtml: () => [{ tag: "script", attrs: { type: "module" }, children: 'import "./src/setup.ts"', injectTo: "head" }],
     })
     expect(Reflect.get(globalThis, "__html_server_log")).toBe("setup ran")
+  })
+
+  test("puts the injected tags of the head and of body-prepend before the entry, and those of body after it", async () => {
+    const push = (name: string) => `globalThis.__html_order.push("${name}")`
+    await start({
+      name: "inject-order",
+      transformIndexHtml: () => [
+        { tag: "script", attrs: { type: "module" }, children: push("head"), injectTo: "head" },
+        { tag: "script", attrs: { type: "module" }, children: push("body"), injectTo: "body" },
+        { tag: "script", attrs: { type: "module" }, children: push("body-prepend"), injectTo: "body-prepend" },
+        { tag: "script", attrs: { type: "module" }, children: push("head-prepend"), injectTo: "head-prepend" },
+      ],
+    })
+    expect(Reflect.get(globalThis, "__html_order")).toEqual(["head-prepend", "head", "body-prepend", "entry", "body"])
+  })
+
+  test("runs the inline module of a pre hook, which Vite proxies, and imports the entry once", async () => {
+    await start({
+      name: "inject-pre",
+      transformIndexHtml: {
+        order: "pre",
+        handler: () => [{ tag: "script", attrs: { type: "module" }, children: 'globalThis.__html_order.push("pre")', injectTo: "head" }],
+      },
+    })
+    expect(Reflect.get(globalThis, "__html_order")).toEqual(["pre", "entry"])
+  })
+
+  test("starts with the entry alone when nothing is injected", async () => {
+    await start({ name: "inject-nothing" })
+    expect(Reflect.get(globalThis, "__html_order")).toEqual(["entry"])
   })
 })
