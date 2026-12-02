@@ -264,6 +264,8 @@ function counters(renderer) {
   }
 }
 
+const unpatchable = (renderer): Record<string, number> => JSON.parse(renderer.getPatchCounters().unpatchable)
+
 function frames(renderer, step: () => void) {
   const before = counters(renderer)
   step()
@@ -732,6 +734,7 @@ describeNative("a row of a div scroller with a colour transition under the hover
         pictures,
         events: [...events],
         mismatches: renderer.getRetainedCounters().mismatches,
+        outside: unpatchable(renderer)["Hover:OutsideClip"] ?? 0,
         translated: ended.translated - before.translated,
         translatedAfter: after.translated - ended.translated,
         clockAfter: after.clock - ended.clock,
@@ -767,18 +770,40 @@ describeNative("a row of a div scroller with a colour transition under the hover
   }
 
   // A shape's run is a bit on its `<svg>` while its state is under the shape's id: the run of a culled row is held by the shape, not by the host
-  // (`Retain::runs_outside_rows`, which a unit test there fails without). Not run under the verifier, which finds one frame of "out and stay out" and
-  // "out, one tick, back" patched where a build records nothing (a tick of a culled `<svg>`'s run, the one `OutsideClip` asks of a div): the same
-  // with or without the gate's shape check.
+  // (`Retain::runs_outside_rows`, which a unit test there fails without). The row is no patch root (an `<svg>` is no element a patch root may hold
+  // a run of), so the `<svg>` is a unit, and a tick of it outside the clip is declined `OutsideClip` as a row's is (`plan_patch` asks units too).
   for (const layout of ["flow", "absolute"] as Layout[]) {
     for (const [name, steps] of Object.entries(sleepSteps)) {
-      unverified(`shows what patching off and the translate off show for an svg shape's run that sleeps in the scroller: ${name}, rows in the ${layout}`, () => {
+      it(`shows what patching off and the translate off show for an svg shape's run that sleeps in the scroller: ${name}, rows in the ${layout}`, () => {
         const on = asleep("on", layout, steps, "svg")
         sameAsOff(on, asleep("patch-off", layout, steps, "svg"), "patching off")
         sameAsOff(on, asleep("translate-off", layout, steps, "svg"), "the translate off")
-        expect(on.translated, "no step in the run is a translate").toBe(0)
+        expect(on.mismatches).toBe(0)
+        if (!verifying) {
+          expect(on.translated, "no step in the run is a translate").toBe(0)
+          if (name === "out and stay out") expect(on.outside, "the ticks of the run outside the clip").toBeGreaterThanOrEqual(1)
+        }
       })
     }
+  }
+
+  // The last tick of the run of an `<svg>` shape is a frame built whole whichever tick of the frames it is: the frame records the row that
+  // holds the `<svg>` once nothing runs in it, which leaves the `<svg>`, a unit, no recording of its own to compare a patch with.
+  for (const lag of [16, 32, 48, 64, 80]) {
+    it(`ends the run of an svg shape in view as a frame built whole, ticks ${lag} ms in`, () => {
+      const { renderer, unmount } = open("svg", "on")
+      try {
+        tint(1)
+        renderer.dispatchNativeEvents()
+        renderer.drawFrame()
+        tick(renderer, undefined, lag)
+        for (let index = 0; index < 20; index++) tick(renderer, undefined)
+        expect(renderer.getRetainedCounters().mismatches).toBe(0)
+        if (!verifying && lag === 48) expect(unpatchable(renderer).RunEnded, "the tick that ends the run").toBe(1)
+      } finally {
+        unmount()
+      }
+    })
   }
 
   it("runs a transition on the circle of the tinted row", () => {
@@ -838,8 +863,6 @@ describeNative("a row of a div scroller with a colour transition under the hover
       expect(on.clock).toBe(0)
     }
   })
-
-  const unpatchable = (renderer): Record<string, number> => JSON.parse(renderer.getPatchCounters().unpatchable)
 
   // gpui asks OutsideClip of a root beyond the overscan the scroller keeps recorded, which a few dozen pixels of scroll do not reach.
   const ROUNDS = 250

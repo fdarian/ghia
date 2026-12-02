@@ -302,7 +302,7 @@ impl GpuixView {
             }
         };
         let by_commit = !self.tree.lock().unwrap().pending_restyles().is_empty();
-        for &id in ids.iter().filter(|id| self.retain.is_patch_root(**id) || self.retain.is_anchor(**id) || self.retain.is_box_root(**id)) {
+        for &id in ids.iter().filter(|id| self.retain.is_patch_root(**id) || self.retain.is_unit(**id) || self.retain.is_anchor(**id) || self.retain.is_box_root(**id)) {
             let retained = crate::renderer::retained_id(id);
             // A root that lies outside its clip is declined only where a run in it is what is painted again: a root that runs,
             // or one a hover may start a run in. An idle root there (a row of the overdraw that data updates, the row a hover
@@ -371,6 +371,14 @@ impl GpuixView {
                     return None;
                 }
             }
+            // A tick that ends the run of an `<svg>` is a frame built whole. The row that holds it is no patch root (a shape's run is not one
+            // a patch root may hold), so nothing records it while the run goes on, and the frame after the end records it: a root recorded
+            // around the `<svg>` leaves it, a unit, no recording of its own, and the patch of the last tick has none for the verifier to
+            // compare. A unit that is the row itself has no root above it.
+            if self.retain.is_unit(id) && self.ends_an_svg_run(id, &unit.dynamic) {
+                self.patch.decline(declining.key("RunEnded".to_owned()));
+                return None;
+            }
             tapes.push((id, unit.tape));
             units.push((unit.id, unit.element));
             // A patch root holds the runs that a hover or a commit started in it and that no frame found, so what it finds is
@@ -383,6 +391,13 @@ impl GpuixView {
             }
         }
         Some(Built { units, tapes, anchors, dynamic, started, stepped })
+    }
+
+    /// Whether the unit `id`, an `<svg>`, found no transition running that it was found running when the frame was built whole.
+    fn ends_an_svg_run(&self, id: u64, found: &[(u64, u8)]) -> bool {
+        let tree = self.tree.lock().unwrap();
+        tree.elements.get(&id).is_some_and(|element| element.element_type == "svg")
+            && found.iter().any(|&(element, bits)| element == id && bits & TRANSITION == 0 && self.retain.runs_a_transition(element))
     }
 
     /// Lays out and prepaints the patch the tree is waiting for, ahead of the draw, so that a read of
