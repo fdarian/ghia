@@ -532,7 +532,7 @@ const commit = (renderer) => {
 }
 
 describeNative("a colour transition that runs in a root that a patch builds", { timeout: TIMEOUT }, () => {
-  for (const layout of ["column", "unit", "list"] as const) {
+  for (const layout of ["column", "unit", "list", "scroller", "flow-scroller", "wrapped-scroller"] as const) {
     for (const [start, started] of [
       [hover, "hover"],
       [commit, "commit"],
@@ -627,12 +627,10 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
     )
   })
 
-  // A run in a root inside a `div` scroller is not recorded by a frame built whole (`Node::holds_only_a_run_a_patch_follows`), so a patch
-  // that would start one is declined (`RunningInScroller`) and the frame is built whole, whether the scroller is absolute or in the flow:
-  // an element above an in-flow scroller is no patch root candidate (`PatchRootScan::excludes`), so the rows are roots of their own as they
-  // are in an absolute one. The rows of a `<virtual-list>` are the exception:
-  // a frame that moves the rows builds the ones that run again, and records them while they do.
-  it("builds the hover that starts a colour transition in the rows of a div scroller whole, and shows what patching off shows", async () => {
+  // A run in a root inside a `div` scroller is recorded by a frame built whole and ticked by patches, as one outside a scroller: what could
+  // move the recording of a root that runs, a scroll, is a frame built whole while a run goes on (the clock gate, `scroll-patch-div-hover-transition.test.tsx`).
+  // An element above an in-flow scroller is no patch root candidate (`PatchRootScan::excludes`), so the rows are roots of their own as they are in an absolute one.
+  it("patches the hover that starts a colour transition in the rows of a div scroller, and shows what patching off shows", async () => {
     const shown = await played("scroller", (renderer, snap) => {
       hover(renderer)
       snap("hovered")
@@ -642,8 +640,10 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       snap("end")
     })
     sameAsOff(shown)
-    expect(shown.on.unpatchable.RunningInScroller, "the hover").toBeGreaterThanOrEqual(1)
-    expect(shown.off.unpatchable.RunningInScroller).toBeUndefined()
+    expect(shown.on.unpatchable.RunningInScroller, "no such decline is left").toBeUndefined()
+    expect(shown.on.unpatchable.Outside).toBeUndefined()
+    if (!verifying) expect(shown.on.patched, "the hover and the ticks of its run").toBeGreaterThanOrEqual(10)
+    expect(shown.off.patched).toBe(0)
   })
 
   for (const layout of ["flow-scroller", "wrapped-scroller"] as const) {
@@ -667,7 +667,7 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       expect(shown.off.patched).toBe(0)
     })
 
-    it(`builds the hover that starts a colour transition in the rows of a div scroller in the flow of the ${layout === "flow-scroller" ? "page" : "wrapper"} whole, as one in an absolute scroller`, async () => {
+    it(`patches the hover that starts a colour transition in the rows of a div scroller in the flow of the ${layout === "flow-scroller" ? "page" : "wrapper"}, and shows what patching off shows`, async () => {
       const shown = await played(layout, (renderer, snap) => {
         hover(renderer)
         snap("hovered")
@@ -677,8 +677,10 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
         snap("end")
       })
       sameAsOff(shown)
-      expect(shown.on.unpatchable.RunningInScroller, "the hover").toBeGreaterThanOrEqual(1)
-      expect(shown.off.unpatchable.RunningInScroller).toBeUndefined()
+      expect(shown.on.unpatchable.RunningInScroller, "no such decline is left").toBeUndefined()
+      expect(shown.on.unpatchable.Outside).toBeUndefined()
+      if (!verifying) expect(shown.on.patched, "the hover and the ticks of its run").toBeGreaterThanOrEqual(10)
+      expect(shown.off.patched).toBe(0)
     })
   }
 
@@ -700,7 +702,7 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
     expect(shown.off.patched).toBe(0)
   })
 
-  it("builds the commit that starts a colour transition in the rows of a div scroller whole, and shows what patching off shows", async () => {
+  it("patches the commit that starts a colour transition in the rows of a div scroller, and shows what patching off shows", async () => {
     const shown = await played("scroller", (renderer, snap) => {
       commit(renderer)
       snap("committed")
@@ -710,7 +712,8 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       snap("end")
     })
     sameAsOff(shown)
-    expect(shown.on.unpatchable.RunningInScroller, "the commit").toBeGreaterThanOrEqual(1)
+    expect(shown.on.unpatchable.RunningInScroller, "no such decline is left").toBeUndefined()
+    if (!verifying) expect(shown.on.patched, "the commit and the ticks of its run").toBeGreaterThanOrEqual(10)
   })
 
   it("patches the hover and the commit that start a colour transition in the rows of a list, and shows what patching off shows", async () => {
@@ -804,8 +807,7 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
     sameAsOff(shown)
   })
 
-  // A unit in a scroll container whose run was found by a frame built whole keeps its ticks as patches of it (`RunningInScroller` is for a patch
-  // root, whose run no frame found): the frame that found the run recorded it as a unit.
+  // A unit in a scroll container whose run was found by a frame built whole keeps its ticks as patches of it: the frame that found the run recorded it as a unit.
   unverified("draws the ticks of a run in a unit of a scroll container as patches, after a frame built whole found it", async () => {
     const root = await openPage(<Layouts layout="unit-scroller" />, true)
     const renderer = root.renderer

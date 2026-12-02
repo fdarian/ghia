@@ -352,16 +352,6 @@ impl GpuixView {
                 return None;
             };
             let patch_root = self.retain.is_patch_root(id);
-            // A frame built whole records no run in a `div` scroller (`Node::holds_only_a_run_a_patch_follows`), so a patch root there
-            // that left one would be a frame the verifier finds no root to compare with, and its ticks would paint what a scroll
-            // moved from where the build left it. The frame is built whole instead. Only a patch root in a `div` scroller: a patch
-            // root there never holds a run a frame found, so what it finds is what the patch started, where a unit in a scroller holds
-            // the run a frame found in it and its ticks patch it. A row of a list is no such root: a frame that moves the rows builds
-            // the ones that hold a run again where it puts them.
-            if patch_root && unit.in_div_scroller && unit.dynamic.iter().any(|&(_, bits)| bits & TRANSITION != 0) {
-                self.patch.decline(declining.key("RunningInScroller".to_owned()));
-                return None;
-            }
             // An anchor or a box root is not among the roots the ticks of a run select (`Retain::root_holding`), and the frame
             // built whole after the patch does not record one while a run is in it, so a run that a patch started in one
             // would have no root to tick. The frame is built whole, which records it as the unit it is then.

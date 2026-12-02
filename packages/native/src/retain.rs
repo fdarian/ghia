@@ -812,14 +812,14 @@ impl Node {
     }
 
     /// Whether what runs in the element and below it, if anything does, is what a patch of the element as a root follows: transitions
-    /// that only paint ([`Self::runs_a_paint_transition`]). Not in a `div` scroller: a scroll moves what a scroller holds without a
-    /// build, and a run in a root that is recorded is left at the instant it was recorded. A row of a list is the exception: a frame
-    /// that moves the rows builds the ones that hold a run again at their new place (`Retain::running_rows`).
+    /// that only paint ([`Self::runs_a_paint_transition`]). That holds in a scroller too: a scroll is not what moves a recording of a
+    /// root that runs, since the clock gate holds every translate while a transition runs outside the rows of a list (`ScrollGate`,
+    /// `Retain::running_rows`), and a row of a list is built again by the translate.
     fn holds_only_a_run_a_patch_follows(&self, below: &Below) -> bool {
         if self.vol.dynamic == 0 && !below.dynamic {
             return true;
         }
-        !self.scroller.is_some_and(|scroller| scroller.div) && !below.busy && (self.vol.dynamic == 0 || self.runs_a_paint_transition())
+        !below.busy && (self.vol.dynamic == 0 || self.runs_a_paint_transition())
     }
 
     /// Whether something below is handed to a stacking context around the element, which a patch of the element
@@ -7652,6 +7652,29 @@ mod tests {
         retain.dynamic.remove(&5);
         retain.dynamic.insert(4, TRANSITION | Dynamic::Animation as u8);
         assert_eq!(retain.running_rows(&tree), None, "an animation in the row");
+    }
+
+    #[test]
+    fn a_run_in_a_patch_root_of_a_div_scroller_is_no_row_of_a_list_and_is_not_built_again_by_a_translate() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        // 1 > [2 (a div scroller) > 3 (a root of it) > 4, 5 (virtual-list) > 6 (a row) > 7]
+        let tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "div", None),
+            (3, Some(2), "div", None),
+            (4, Some(3), "div", None),
+            (5, Some(1), "virtual-list", None),
+            (6, Some(5), "div", None),
+            (7, Some(6), "div", None),
+        ]);
+        let mut retain = Retain::new();
+        retain.plan.patch_root_ids.extend([3, 6]);
+        retain.dynamic.insert(4, TRANSITION);
+        assert_eq!(retain.running_rows(&tree), None, "a patch root of a div scroller that runs holds every translate (`Clock`), as a root outside any scroller does");
+        retain.dynamic.insert(7, TRANSITION);
+        assert_eq!(retain.running_rows(&tree), None, "the run in the row does not make the run in the div root a row's");
+        retain.dynamic.remove(&4);
+        assert_eq!(retain.running_rows(&tree), Some(vec![6]), "the row alone is built again by a translate of its list");
     }
 
     #[test]
