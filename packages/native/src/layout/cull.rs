@@ -84,7 +84,15 @@ impl Subtree {
         let Some(style) = style else {
             return Subtree { escapes: below.escapes || escapes, ..below };
         };
-        let positioned = style.position.as_deref().is_some_and(|position| position != "static");
+        // A state style that sets `position` makes this a different box while it applies: it may be an `absolute` box
+        // placed from above, and a box that holds what escapes may stop holding it. `painted` is not told what that
+        // reaches, so such an element is an escape, and is not the containing block of one.
+        let state_position = variants(style)
+            .filter_map(|variant| variant.position.as_deref())
+            .any(|position| style.position.as_deref() != Some(position));
+        let escapes = escapes || state_position;
+        let positioned =
+            !state_position && style.position.as_deref().is_some_and(|position| position != "static");
         let axes = crate::scroll::Axes::of(style);
         // A clip on one axis cuts what is built in it on that axis only, but `painted` does not say which axis an
         // escape reaches along, so the escape is given up when either axis clips.
@@ -398,6 +406,40 @@ mod tests {
         below.merge(wrapper);
         let root = of(below, r#"{"position": "relative"}"#, false);
         assert_eq!((root.painted, root.painted_outset()), (None, None));
+    }
+
+    #[test]
+    fn a_state_that_changes_position_makes_the_element_an_escape() {
+        let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
+        let lengths = LengthContext::for_tests();
+        let of = |below: Subtree, json: &str, escapes: bool| {
+            Subtree::of_element(below, Some(&style(json)), escapes, &colors, &lengths)
+        };
+        let button = of(Subtree::empty(), r#"{"focusWithin": {"position": "absolute", "left": -40}}"#, false);
+        assert!(button.escapes);
+        let mut inside = Subtree::empty();
+        inside.merge(button);
+        let wrapper = of(inside, r#"{"overflow": "hidden"}"#, false);
+        assert_eq!(wrapper.painted, None);
+        // The same without the state gives a reach.
+        let plain = of(Subtree::empty(), r#"{}"#, false);
+        let mut inside = Subtree::empty();
+        inside.merge(plain);
+        assert_eq!(of(inside, r#"{"overflow": "hidden"}"#, false).painted, Some(0.0));
+    }
+
+    #[test]
+    fn a_state_that_makes_a_containing_block_static_does_not_hold_an_escape() {
+        let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
+        let lengths = LengthContext::for_tests();
+        let of = |below: Subtree, json: &str, escapes: bool| {
+            Subtree::of_element(below, Some(&style(json)), escapes, &colors, &lengths)
+        };
+        let span = of(Subtree::empty(), r#"{"position": "absolute"}"#, true);
+        let mut inside = Subtree::empty();
+        inside.merge(span);
+        let wrapper = of(inside, r#"{"position": "relative", "overflow": "hidden", "hover": {"position": "static"}}"#, false);
+        assert_eq!(wrapper.painted, None);
     }
 
     #[test]
