@@ -162,12 +162,14 @@ if (import.meta.hot) {
           // The prefix is a line of its own: the source map gets an unmapped line after the shebang, or at the top.
           const map = chunk.map
           if (map !== undefined && map !== null) map.mappings = insertUnmappedLine(map.mappings, shebang !== "")
-          const mapAsset = bundle[`${chunk.fileName}.map`]
-          if (mapAsset !== undefined && mapAsset.type === "asset") {
-            // Rolldown serialized the map before `generateBundle`; the file written is this string, not `chunk.map`.
-            const written = JSON.parse(assetText(mapAsset)) as { mappings: string }
-            written.mappings = insertUnmappedLine(written.mappings, shebang !== "")
-            mapAsset.source = JSON.stringify(written)
+          if (chunk.sourcemapFileName !== null) {
+            const mapAsset = bundle[chunk.sourcemapFileName]
+            if (mapAsset !== undefined && mapAsset.type === "asset") {
+              // Rolldown serialized the map before `generateBundle`; the file written is this string, not `chunk.map`.
+              const written = JSON.parse(assetText(mapAsset)) as { mappings: string }
+              written.mappings = insertUnmappedLine(written.mappings, shebang !== "")
+              mapAsset.source = JSON.stringify(written)
+            }
           }
         }
         for (const file of consumed) delete bundle[file]
