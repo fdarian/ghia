@@ -25,11 +25,12 @@ function textImports(): Plugin {
 
 // StyleX collects the CSS of the files that import it (and only those: the plugin skips every other file). A build needs nothing
 // more: the plugin appends that CSS to a CSS asset the app's bare `import "./x.css"` produced (the web's rule too), and `ghia build`
-// turns CSS assets into code. `ghia dev` still needs this bridge until it gets a web-like dev origin: StyleX's dev runtime fetches
-// `/virtual:stylex.css` over HTTP, and `ghia dev` (a Vite server in middleware mode, no listener) never serves it, so the CSS the
-// plugin collected is handed over as a module: `import css from "virtual:stylex-css"` in the file that renders it. `ghia dev`'s
-// module runner loads modules in import order, so a file that imports the StyleX files before the virtual module reads the CSS whole
-// at load time. A build exports an empty string, since the stylesheet already comes from the CSS asset.
+// turns CSS assets into code. `ghia dev` serves StyleX's dev origin (its runtime, the CSS route and its update event), but the runtime
+// writes its `<style>` into `document.head`, which cannot be written before the first `render()`, so an entry that awaits before
+// rendering would lose StyleX's CSS until an edit. This bridge stays until the document can be written before the first render: the
+// CSS the plugin collected is handed over as a module, `import css from "virtual:stylex-css"` in the file that renders it.
+// `ghia dev`'s module runner loads modules in import order, so a file that imports the StyleX files before the virtual module reads
+// the CSS whole at load time. A build exports an empty string, since the stylesheet already comes from the CSS asset.
 const stylexPlugin = stylex.vite({ useCSSLayers: true })
 const STYLEX_CSS_ID = "virtual:stylex-css"
 const STYLEX_CSS_MODULE_ID = `\0${STYLEX_CSS_ID}`

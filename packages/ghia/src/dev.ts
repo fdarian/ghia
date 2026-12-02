@@ -7,7 +7,6 @@ import { clearImportedStyles } from "@ghia/native/imported-styles"
 import { unmountAllRoots } from "@ghia/native/roots"
 import { installDevFetch } from "./dev-origin/fetch.js"
 import { createHtmlStart } from "./dev-origin/html.js"
-import { devSocketPlugin } from "./dev-origin/ws.js"
 import { SERVER_PORT_SLOT, type WorkerInit } from "./protocol.js"
 
 export interface DevHandle {
@@ -28,7 +27,7 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
     root: options.root,
     appType: "custom",
     environments: entryEnvironments(options.entry),
-    plugins: [devSocketPlugin(), htmlStart.plugin],
+    plugins: [htmlStart.plugin],
     server: { middlewareMode: true, ws: false },
   })
   const environment = server.environments[ENVIRONMENT_NAME]

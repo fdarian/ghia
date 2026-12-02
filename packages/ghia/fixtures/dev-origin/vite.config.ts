@@ -3,6 +3,15 @@ import { ghia } from "ghia"
 
 export default defineConfig({
   plugins: [
+    {
+      name: "dev-origin-fixture-first",
+      configureServer: {
+        order: "pre",
+        handler(server) {
+          server.ws.on("pre-ping", (data) => console.log(`PRE_RECEIVED ${JSON.stringify(data)}`))
+        },
+      },
+    },
     ghia({ entry: "main.ts" }),
     {
       name: "dev-origin-fixture",

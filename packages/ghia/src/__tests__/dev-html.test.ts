@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { clearImportedStyles, importedStyleSnapshot } from "@ghia/native/imported-styles"
+import { createRunnableDevEnvironment, createServer, type Plugin } from "vite"
+import { installDevFetch } from "../dev-origin/fetch.js"
 import { createHtmlStart, type HtmlStartOptions } from "../dev-origin/html.js"
+import { APP_ID_MODULE, DOM_GLOBALS_MODULE, ENVIRONMENT_NAME } from "../plugin.js"
 
 const PACKAGE_ROOT = join(import.meta.dirname, "..", "..")
 const CLI = join(PACKAGE_ROOT, "dist", "cli.js")
@@ -68,19 +71,25 @@ describe("the walk over the injected tags", () => {
   let imported: string[]
   let evaluated: string[]
   let warn: ReturnType<typeof spyOn>
+  let error: ReturnType<typeof spyOn>
 
   beforeEach(() => {
     imported = []
     evaluated = []
     Object.defineProperty(globalThis, "__html_test_log", { value: evaluated, configurable: true })
+    Object.defineProperty(globalThis, "location", { value: new URL("http://localhost/"), configurable: true })
     warn = spyOn(console, "warn").mockImplementation(() => {})
+    error = spyOn(console, "error").mockImplementation(() => {})
     clearImportedStyles()
   })
 
   afterEach(() => {
     globalThis.fetch = originalFetch
     Reflect.deleteProperty(globalThis, "__html_test_log")
+    Reflect.deleteProperty(globalThis, "location")
+    Reflect.deleteProperty(globalThis, "window")
     warn.mockRestore()
+    error.mockRestore()
     clearImportedStyles()
   })
 
@@ -96,8 +105,12 @@ describe("the walk over the injected tags", () => {
     }
   }
 
+  let fetched: { url: string; headers: Record<string, string> }[]
+
   function stubFetch(responses: Record<string, Response>): void {
-    globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
+    fetched = []
+    globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+      fetched.push({ url: String(input), headers: Object.fromEntries(new Headers(init?.headers)) })
       const response = responses[String(input)]
       if (response === undefined) throw new Error(`unexpected fetch of ${String(input)}`)
       return response
@@ -157,9 +170,52 @@ describe("the walk over the injected tags", () => {
     expect(evaluated).toEqual([])
   })
 
-  test("rejects an import map and a script that fails", async () => {
+  test("rejects an import map", async () => {
     await expect(run('<head><script type="importmap">{}</script></head>')).rejects.toThrow("importmap")
-    await expect(run('<head><script>throw new Error("from script")</script></head>')).rejects.toThrow("from script")
+  })
+
+  test("reports a classic script that throws, fires error on window, and runs the rest", async () => {
+    const events: string[] = []
+    Object.defineProperty(globalThis, "window", { value: globalThis, configurable: true })
+    const listener = (event: Event) => events.push((event as ErrorEvent).message)
+    globalThis.addEventListener("error", listener)
+    try {
+      await run(`<head><script>throw new Error("from script")</script>${log("after")}<script type="module" src="/m1"></script></head>`)
+    } finally {
+      globalThis.removeEventListener("error", listener)
+    }
+    expect(evaluated).toEqual(["after"])
+    expect(imported.filter((id) => id.startsWith("/"))).toEqual(["/m1"])
+    expect(events).toEqual(["from script"])
+    expect(String(error.mock.calls[0][0])).toContain("<script>")
+  })
+
+  test("reports a script whose source does not load, and a module that fails to load", async () => {
+    stubFetch({ "/gone.js": new Response("nope", { status: 404, statusText: "Not Found" }) })
+    const failing: HtmlStartOptions = {
+      server: { transformIndexHtml: async () => '<head><script src="/gone.js"></script><script type="module" src="/bad"></script><script type="module" src="/good"></script></head>', config: { base: "/" } },
+      runner: () => ({
+        import: async (id) => {
+          imported.push(id)
+          if (id === "/bad") throw new Error("bad module")
+        },
+      }),
+    }
+    await createHtmlStart().start(failing)
+    expect(imported.filter((id) => id.startsWith("/"))).toEqual(["/bad", "/good"])
+    const reported = error.mock.calls.map((call: unknown[]) => String(call[0]))
+    expect(reported).toHaveLength(2)
+    expect(reported[0]).toContain('<script src="/gone.js">')
+    expect(reported[1]).toContain('<script src="/bad">')
+  })
+
+  test("fetches a script with the headers of a script, and a link with those of a stylesheet", async () => {
+    stubFetch({ "/s.js": new Response(""), "/a.css": new Response("a{}") })
+    await run('<head><script src="/s.js"></script><link rel="stylesheet" href="/a.css"></head>')
+    expect(fetched).toEqual([
+      { url: "/a.css", headers: { accept: "text/css,*/*;q=0.1", "sec-fetch-dest": "style" } },
+      { url: "/s.js", headers: { accept: "*/*", "sec-fetch-dest": "script" } },
+    ])
   })
 
   test("registers style and link sheets in document order, before any script", async () => {
@@ -175,9 +231,52 @@ describe("the walk over the injected tags", () => {
     ])
   })
 
-  test("rejects a link that does not answer 200", async () => {
-    stubFetch({ "/missing.css": new Response("nope", { status: 404, statusText: "Not Found" }) })
-    await expect(run('<head><link rel="stylesheet" href="/missing.css"></head>')).rejects.toThrow("/missing.css answered 404")
+  test("reports a link that does not answer 200 and keeps the other sheets", async () => {
+    stubFetch({ "/missing.css": new Response("nope", { status: 404, statusText: "Not Found" }), "/b.css": new Response("b{}") })
+    await run('<head><link rel="stylesheet" href="/missing.css"><link rel="stylesheet" href="/b.css"></head>')
+    expect(importedStyleSnapshot()).toEqual([{ id: "html:link:/b.css", css: "b{}" }])
+    expect(String(error.mock.calls[0][0])).toContain('<link rel="stylesheet" href="/missing.css">')
+    expect(String(error.mock.calls[0][1])).toContain("/missing.css answered 404")
+  })
+
+  test("reports a link whose fetch rejects", async () => {
+    globalThis.fetch = Object.assign(async () => {
+      throw new TypeError("network down")
+    }, originalFetch)
+    await run('<head><link rel="stylesheet" href="/a.css"></head>')
+    expect(importedStyleSnapshot()).toEqual([])
+    expect(error).toHaveBeenCalledTimes(1)
+  })
+
+  test("resolves a src as a browser does: relative to location, with the base stripped for the module graph", async () => {
+    stubFetch({ "/app/classic.js": new Response('__html_test_log.push("classic")'), "https://cdn.test/x.js": new Response('__html_test_log.push("cdn")') })
+    const start = createHtmlStart()
+    const base = options(
+      '<head><script type="module" src="src/x.ts?v=1"></script><script type="module" src="/app/@id/y"></script><script type="module" src="/other/z"></script>' +
+        '<script src="/app/classic.js"></script><script src="https://cdn.test/x.js"></script></head>'
+    )
+    await start.start({ ...base, server: { ...base.server, config: { base: "/app/" } } })
+    expect(imported.filter((id) => id.startsWith("/"))).toEqual(["/src/x.ts?v=1", "/@id/y", "/other/z"])
+    expect(evaluated).toEqual(["classic", "cdn"])
+    expect(fetched.map((request) => request.url)).toEqual(["/app/classic.js", "https://cdn.test/x.js"])
+  })
+
+  test("leaves a base of / alone and resolves against the document URL", async () => {
+    await run('<head><script type="module" src="src/x.ts"></script></head>')
+    expect(imported.filter((id) => id.startsWith("/"))).toEqual(["/src/x.ts"])
+  })
+
+  test("rejects a module script of another origin", async () => {
+    await expect(run('<head><script type="module" src="https://cdn.test/m.js"></script></head>')).rejects.toThrow("another origin")
+  })
+
+  test("skips a nomodule script and an alternate stylesheet", async () => {
+    stubFetch({ "/a.css": new Response("a{}") })
+    await run(`<head><script nomodule>__html_test_log.push("nomodule")</script><script nomodule type="module" src="/m"></script>${log("kept")}<link rel="alternate stylesheet" href="/alt.css"><link rel="stylesheet" href="/a.css"></head>`)
+    expect(evaluated).toEqual(["kept"])
+    expect(imported.filter((id) => id.startsWith("/"))).toEqual([])
+    expect(fetched.map((request) => request.url)).toEqual(["/a.css"])
+    expect(warn).not.toHaveBeenCalled()
   })
 
   test("warns once per tag name, for every tag it does not apply", async () => {
@@ -187,5 +286,75 @@ describe("the walk over the injected tags", () => {
     await start.start(options(html))
     const names = warn.mock.calls.map((call: unknown[]) => /<(\w+)>/.exec(String(call[0]))?.[1])
     expect(names).toEqual(["meta", "title", "link", "div"])
+  })
+})
+
+describe("the injected tags against a real Vite server", () => {
+  const originalFetch = globalThis.fetch
+  let root: string
+  let uninstall: (() => void) | undefined
+  let close: (() => Promise<void>) | undefined
+
+  beforeEach(() => {
+    mkdirSync(SCRATCH_ROOT, { recursive: true })
+    root = mkdtempSync(join(SCRATCH_ROOT, "dev-html-server-"))
+    Object.defineProperty(globalThis, "location", { value: new URL("http://localhost/"), configurable: true })
+    clearImportedStyles()
+  })
+
+  afterEach(async () => {
+    uninstall?.()
+    uninstall = undefined
+    await close?.()
+    close = undefined
+    globalThis.fetch = originalFetch
+    Reflect.deleteProperty(globalThis, "location")
+    Reflect.deleteProperty(globalThis, "__html_server_log")
+    rmSync(root, { recursive: true, force: true })
+    clearImportedStyles()
+  })
+
+  async function start(injected: Plugin): Promise<void> {
+    const htmlStart = createHtmlStart()
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      appType: "custom",
+      server: { middlewareMode: true, ws: false },
+      plugins: [htmlStart.plugin, injected],
+      environments: {
+        [ENVIRONMENT_NAME]: { consumer: "server", dev: { createEnvironment: (name, config) => createRunnableDevEnvironment(name, config) } },
+      },
+    })
+    close = () => server.close()
+    uninstall = installDevFetch(server)
+    const environment = server.environments[ENVIRONMENT_NAME]
+    if (environment === undefined || !("runner" in environment)) throw new Error("no runnable environment")
+    const runnable = environment as ReturnType<typeof createRunnableDevEnvironment>
+    await htmlStart.start({
+      server,
+      // The app id and DOM globals modules belong to the ghia plugin, which this server does not have.
+      runner: () => ({ import: (id) => (id === APP_ID_MODULE || id === DOM_GLOBALS_MODULE ? Promise.resolve() : runnable.runner.import(id)) }),
+    })
+  }
+
+  test("fetches a stylesheet of the root as CSS, not as the module Vite makes of it for a script", async () => {
+    writeFileSync(join(root, "global.css"), ".from-file { color: green }\n")
+    await start({
+      name: "inject-link",
+      transformIndexHtml: () => [{ tag: "link", attrs: { rel: "stylesheet", href: "/global.css" }, injectTo: "head" }],
+    })
+    expect(importedStyleSnapshot()).toEqual([{ id: "html:link:/global.css", css: ".from-file { color: green }\n" }])
+  })
+
+  test("resolves the relative imports of an injected inline module against the root's index.html", async () => {
+    mkdirSync(join(root, "src"))
+    writeFileSync(join(root, "src", "setup.ts"), 'Reflect.set(globalThis, "__html_server_log", "setup ran")\n')
+    await start({
+      name: "inject-module",
+      transformIndexHtml: () => [{ tag: "script", attrs: { type: "module" }, children: 'import "./src/setup.ts"', injectTo: "head" }],
+    })
+    expect(Reflect.get(globalThis, "__html_server_log")).toBe("setup ran")
   })
 })

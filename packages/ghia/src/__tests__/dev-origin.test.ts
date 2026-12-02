@@ -400,7 +400,7 @@ describe("the forwarded dev socket", () => {
     try {
       const fake = createHot()
       const socket = server.ws
-      forwardDevSocket(server, fake.hot)
+      forwardDevSocket(server.ws, fake.hot)
       expect(server.ws).toBe(socket)
 
       server.ws.send({ type: "custom", event: "x", data: 1 })
@@ -417,7 +417,7 @@ describe("the forwarded dev socket", () => {
     const server = await createViteServer()
     try {
       const fake = createHot()
-      forwardDevSocket(server, fake.hot)
+      forwardDevSocket(server.ws, fake.hot)
       const listener = () => {}
 
       server.ws.on("my-event", listener)
@@ -474,6 +474,8 @@ describe("ghia dev as a dev origin", () => {
       expect(output).toContain("FETCH_MISSING 404")
       expect(output).toContain('PLUGIN_RECEIVED {"n":1}')
       expect(output).toContain('APP_RECEIVED {"n":1}')
+      // A listener registered by a `configureServer` of order "pre", before any other plugin's.
+      expect(output).toContain('PRE_RECEIVED {"n":2}')
     },
     TIMEOUT_MS * 2
   )

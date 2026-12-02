@@ -1,5 +1,4 @@
-import type { HotPayload, NormalizedHotChannel, Plugin, ViteDevServer } from "vite"
-import { ENVIRONMENT_NAME } from "../plugin.js"
+import type { HotPayload, NormalizedHotChannel, WebSocketServer } from "vite"
 
 type Listener = (data: unknown, client: unknown) => void
 
@@ -15,12 +14,13 @@ function isViteEvent(event: string): boolean {
  * Lets a plugin talk to the app through `server.ws` as it does to a browser: `server.ws.send({ type: "custom", ... })` reaches the app's
  * `import.meta.hot.on`, and the app's `import.meta.hot.send` reaches `server.ws.on`. Payloads of any other type are dropped, as before.
  *
- * `server.ws` is changed in place, not replaced: plugins captured `server` in `configureServer` and read `.ws` when they use it, and with
- * `server.ws: false` Vite makes this object for this server alone and nothing else uses it, because the app's `ghia` environment (`hot`) is the
- * only client `ghia dev` has.
+ * `ws` is changed in place, not replaced: plugins captured `server` in `configureServer` and read `.ws` when they use it. With `server.ws: false`
+ * Vite makes this one object for the server and hands it to every environment, and the `client` environment keeps it as its hot channel
+ * (`server.environments.client.hot === server.ws`). So an environment-aware plugin that sends to every environment reaches the app twice, once
+ * through `ghia` and once through `client`, and a listener on `environments.client.hot` receives the app's messages. It runs when the `ghia`
+ * environment is created, which is before any plugin's `configureServer`, so every `server.ws.on` a plugin registers there reaches the app.
  */
-export function forwardDevSocket(server: Pick<ViteDevServer, "ws">, hot: NormalizedHotChannel): void {
-  const socket = server.ws
+export function forwardDevSocket(socket: WebSocketServer, hot: NormalizedHotChannel): void {
   const viteOn: (event: string, listener: Listener) => void = socket.on.bind(socket)
   const viteOff: (event: string, listener: Listener) => void = socket.off.bind(socket)
 
@@ -41,22 +41,4 @@ export function forwardDevSocket(server: Pick<ViteDevServer, "ws">, hot: Normali
     if (isViteEvent(event)) viteOff(event, listener)
     else hot.off(event, listener)
   }) as typeof socket.off
-}
-
-/**
- * Forwards the socket before the `configureServer` hooks of the other plugins run: a plugin registers its `server.ws.on` listeners there, and
- * Vite's noop `on` would drop them if the socket were changed after `createServer` returned.
- */
-export function devSocketPlugin(): Plugin {
-  return {
-    name: "ghia:dev-socket",
-    configureServer: {
-      order: "pre",
-      handler(server) {
-        const environment = server.environments[ENVIRONMENT_NAME]
-        if (environment === undefined) throw new Error(`The "${ENVIRONMENT_NAME}" environment is missing`)
-        forwardDevSocket(server, environment.hot)
-      },
-    },
-  }
 }

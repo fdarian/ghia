@@ -4,6 +4,7 @@ import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createRunnableDevEnvironment, DevEnvironment, type Plugin, type ResolvedConfig } from "vite"
 import { cssPlugins } from "./css.js"
+import { forwardDevSocket } from "./dev-origin/ws.js"
 import { inlineDevFontUrls } from "./font-urls.js"
 import { SERVER_PORT_SLOT_KEY } from "./protocol.js"
 import { createUiHotChannel, type UiHotChannel } from "./ui-channel.js"
@@ -130,8 +131,12 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
               consumer: "server",
               dev: {
                 moduleRunnerTransform: true,
-                createEnvironment: (name, config) =>
-                  createRunnableDevEnvironment(name, config, { hot: true, transport: uiChannel }),
+                createEnvironment: (name, config, context) => {
+                  const environment = createRunnableDevEnvironment(name, config, { hot: true, transport: uiChannel })
+                  // `ghia dev` is the only server with `ws: false`. This runs before any `configureServer`, so a plugin's `server.ws.on` is never dropped.
+                  if (config.server.ws === false) forwardDevSocket(context.ws, environment.hot)
+                  return environment
+                },
               },
               resolve: {
                 conditions: UI_CONDITIONS,
