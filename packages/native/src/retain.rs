@@ -586,6 +586,8 @@ pub(crate) struct Scroller {
     pub overscan: gpui::Pixels,
     /// The scroller is a `div` whose content is its children, and not a virtual list that asks for its rows.
     pub div: bool,
+    /// What gpui calls the scroller where it says which one a translate moved (`ScrollHandle::scroll_key`, `ListState::scroll_key`).
+    pub key: gpui::ScrollKey,
 }
 
 /// Roots of at most this many viewports (per axis) are recorded to be moved by their scroller. A
@@ -606,8 +608,10 @@ impl Scroller {
     /// A root is recorded when it is built, up to the clip of the scroller, and replayed while it is
     /// shown, at most a viewport of the scroller (its height, its width, or the larger, as it
     /// scrolls) and its own height further (a root is at most `ROOT_VIEWPORTS` viewports tall). The
-    /// region that covers the clip after that travel is the overscan, so a root is not built again
-    /// for `RelocationMiss::Region` while it is shown.
+    /// overscan is how far past the clip a root is kept (the cull lead); gpui sizes the region that
+    /// the recording is valid in from it and from the clip and the root
+    /// (`Relocation::new`), so that a root is not built again for `RelocationMiss::Region` over
+    /// that trip.
     ///
     /// The first frame, before the scroller has a box, keeps half of the reach of its window-sized
     /// viewport (`UNLAID_OVERSCAN_VIEWPORTS`): the window is several times the real viewport of a
@@ -639,7 +643,7 @@ impl Scroller {
             (true, true) => viewport.width.max(viewport.height),
         };
         let overscan = if unlaid { reach * UNLAID_OVERSCAN_VIEWPORTS } else { reach * (1.0 + ROOT_VIEWPORTS) };
-        Some(Self { window, viewport, overscan, div: true })
+        Some(Self { window, viewport, overscan, div: true, key: handle.scroll_key() })
     }
 
     /// The scroller a virtual list is for its rows: it always scrolls, by its height. Before its
@@ -648,16 +652,17 @@ impl Scroller {
     /// A row is recorded when the list builds it, up to `overdraw` outside the clip, and replayed
     /// while it is shown, at most a viewport and its own height further (a root is at most
     /// `ROOT_VIEWPORTS` viewports tall, and the box of a row that has never painted is not known).
-    /// The region that covers the clip after that travel is the overscan, so a row is not built
-    /// again for `RelocationMiss::Region` while it is shown.
+    /// The overscan is how far past the clip a row is kept; the region it is valid in is sized by
+    /// gpui from it, the clip and the row (`Relocation::new`), see `Scroller::of`.
     pub(crate) fn of_list(
         window: gpui::WindowId,
+        key: gpui::ScrollKey,
         viewport: gpui::Size<gpui::Pixels>,
         overdraw: gpui::Pixels,
         window_size: gpui::Size<gpui::Pixels>,
     ) -> Self {
         let viewport = if viewport.width <= gpui::px(0.0) || viewport.height <= gpui::px(0.0) { window_size } else { viewport };
-        Self { window, viewport, overscan: viewport.height * (1.0 + ROOT_VIEWPORTS) + overdraw, div: false }
+        Self { window, viewport, overscan: viewport.height * (1.0 + ROOT_VIEWPORTS) + overdraw, div: false, key }
     }
 
     /// Whether the element's last box is small enough to be recorded to move: one that has no box
@@ -1237,6 +1242,12 @@ struct Relocation {
     /// `Sources::lazy_builds` and `Sources::relocations` at the first pass before.
     lazy_builds: u64,
     relocations: u64,
+    /// The scrollers whose roots gpui built late since the last first pass (`Retain::note_late_build`).
+    late: Vec<gpui::ScrollKey>,
+    /// The scrollers a frame moved in place since the last first pass (`Retain::note_translated`).
+    translated: Vec<gpui::ScrollKey>,
+    /// The scrollers whose roots made the late builds that the rest in force was judged by.
+    judged: Vec<gpui::ScrollKey>,
     /// Frames still to go without planning to move roots.
     rest: u32,
     /// The length of the next stretch: 0 while the roots that were planned to move did.
@@ -1801,6 +1812,8 @@ impl Retain {
         let moved = relocations.wrapping_sub(relocation.relocations);
         relocation.lazy_builds = lazy_builds;
         relocation.relocations = relocations;
+        let late = std::mem::take(&mut relocation.late);
+        let translated = std::mem::take(&mut relocation.translated);
         if relocation.planned > 0 {
             // A root put elsewhere is a build that was not made, and one built late costs about a
             // fifth of a build more than building it in the frame: a few that are put are worth
@@ -1808,13 +1821,42 @@ impl Retain {
             if moved * 4 < built {
                 relocation.gap = (relocation.gap * 2).clamp(1, BACKOFF_CAP);
                 relocation.rest = relocation.gap;
+                relocation.judged = late;
             } else {
                 relocation.gap = 0;
+                relocation.judged.clear();
             }
         }
         relocation.planned = 0;
+        // A frame drawn by moving the roots a scroll carried is the proof that they move: a page that
+        // scrolls by translates never has a frame that plans and finds the moves worth the builds (it
+        // draws none whole), and the ticks do not run this, so what a burst of late builds set would
+        // otherwise count down only in the whole frames after it, each built unrecorded. Only the
+        // translate of a scroller whose roots were built late proves it: another scroller of the window
+        // moving says nothing of roots that cannot move.
+        if translated.iter().any(|key| relocation.judged.contains(key)) {
+            relocation.gap = 0;
+            relocation.rest = 0;
+            relocation.judged.clear();
+        }
         relocation.resting = relocation.rest > 0;
         relocation.rest = relocation.rest.saturating_sub(1);
+    }
+
+    /// gpui built a root of `scroller` late, see [`Self::learn_relocation`]. A root of no scroller is not
+    /// one a translate moves.
+    pub(crate) fn note_late_build(&mut self, scroller: Option<Scroller>) {
+        let Some(scroller) = scroller else { return };
+        if !self.relocation.late.contains(&scroller.key) {
+            self.relocation.late.push(scroller.key);
+        }
+    }
+
+    /// A frame moved the content of the scroller `key` in place.
+    fn note_translated(&mut self, key: gpui::ScrollKey) {
+        if !self.relocation.translated.contains(&key) {
+            self.relocation.translated.push(key);
+        }
     }
 
     /// Forgets the elements the tree destroyed. A record of one is never read again (ids are not
@@ -1975,6 +2017,7 @@ impl Retain {
     /// frame shown has, so a tick or a build after it does not find the scroller moved again (`Unpatchable::Sourced`). The
     /// other scrollers are as the frame shown has them: one that script moved meanwhile is moved for the next frame that builds.
     pub(crate) fn note_scrolls_translated(&mut self, scrolls: &HashMap<u64, gpui::ScrollHandle>, translated: gpui::ScrollKey) {
+        self.note_translated(translated);
         for (id, handle) in scrolls {
             if handle.scroll_key() == translated {
                 self.seen.scrolls.insert(*id, offset_bits(handle));
@@ -5706,6 +5749,51 @@ mod tests {
         assert_eq!(retain.relocation.gap, 0);
     }
 
+    #[test]
+    fn a_translate_after_a_burst_of_late_builds_ends_the_rest() {
+        let cards = 7;
+        let mut retain = Retain::new();
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.learn_relocation(40, 5);
+        assert!(retain.relocation.resting, "a burst of late builds rests");
+        // Frames drawn by moving the roots of the scroller whose roots were built late happened since: the
+        // next frames plan again, and the next burst starts from a stretch of one.
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.relocation.translated.push(cards);
+        retain.learn_relocation(80, 5);
+        assert!(!retain.relocation.resting);
+        assert_eq!((retain.relocation.gap, retain.relocation.rest), (0, 0));
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.learn_relocation(120, 5);
+        assert_eq!(retain.relocation.gap, 1, "no translate since: the back-off is kept for a page whose roots do not move");
+        assert!(retain.relocation.resting);
+    }
+
+    #[test]
+    fn a_translate_of_another_scroller_does_not_end_the_rest() {
+        let (cards, elsewhere) = (7, 8);
+        let mut retain = Retain::new();
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.learn_relocation(40, 5);
+        assert!(retain.relocation.resting);
+        // A list or another scroller of the window moved in place, and the cards that cannot move were not part of it.
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.relocation.translated.push(elsewhere);
+        retain.learn_relocation(80, 5);
+        assert_eq!(retain.relocation.gap, 2, "the stretch doubles as if nothing moved");
+        assert!(retain.relocation.resting);
+        // The roots that were built late belonged to no scroller: no translate proves they move.
+        retain.relocation.planned = 20;
+        retain.relocation.translated.push(cards);
+        retain.learn_relocation(120, 5);
+        assert_eq!(retain.relocation.gap, 4);
+    }
+
     #[gpui::test]
     fn a_page_that_does_not_move_is_one_retainable_root(cx: &mut gpui::TestAppContext) {
         let scene = Scene::new(cx, page([CARD; 3]));
@@ -6574,18 +6662,18 @@ mod tests {
     #[test]
     fn a_list_records_its_rows_to_cover_the_travel_of_a_row_that_is_shown() {
         let window = gpui::WindowId::from(4);
-        let list = Scroller::of_list(window, gpui::size(gpui::px(900.0), gpui::px(780.0)), gpui::px(512.0), gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        let list = Scroller::of_list(window, 0, gpui::size(gpui::px(900.0), gpui::px(780.0)), gpui::px(512.0), gpui::size(gpui::px(1000.0), gpui::px(600.0)));
         // Built at the far side of the overdraw, a row of at most `ROOT_VIEWPORTS` viewports is shown until it
         // leaves across the viewport.
         assert_eq!(list.overscan, gpui::px(780.0 * 3.0 + 512.0));
-        let unlaid = Scroller::of_list(window, gpui::size(gpui::px(0.0), gpui::px(0.0)), gpui::px(512.0), gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        let unlaid = Scroller::of_list(window, 0, gpui::size(gpui::px(0.0), gpui::px(0.0)), gpui::px(512.0), gpui::size(gpui::px(1000.0), gpui::px(600.0)));
         assert_eq!(unlaid.overscan, gpui::px(600.0 * 3.0 + 512.0));
     }
 
     #[test]
     fn a_pass_that_only_lays_out_skips_a_root_with_the_overscan_it_was_wrapped_with() {
         let window = gpui::WindowId::from(1);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         // A list laid out empty is no scroller, and the entry is wrapped to stay where it is.
@@ -6603,7 +6691,7 @@ mod tests {
     #[test]
     fn the_content_under_a_scroller_first_found_in_a_painted_frame_is_still_recorded_to_be_moved() {
         let window = gpui::WindowId::from(2);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         assert!(page_in(&mut page, false, Some(list)).is_none());
@@ -6627,7 +6715,7 @@ mod tests {
     #[test]
     fn a_record_made_to_be_moved_is_built_again_where_its_scroller_moves_nothing_now() {
         let window = gpui::WindowId::from(3);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         assert!(page_in(&mut page, false, Some(list)).is_none());
@@ -7634,7 +7722,7 @@ mod tests {
     #[test]
     fn a_row_root_is_relocatable_whatever_is_lifted_inside_its_context_and_whether_it_lifts_itself() {
         let window = gpui::WindowId::from(4);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 3, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         // `None` is what the renderer decides for the root of a row: the list's lift barrier takes its own
         // position. A row is a stacking context, so the absolute children of a mailbox row stay in it.
@@ -7650,7 +7738,7 @@ mod tests {
     #[test]
     fn a_root_is_relocatable_unless_it_is_watched_and_lifts_itself() {
         let window = gpui::WindowId::from(5);
-        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         // `watched`: 0 nothing, 1 the root carries the relevance watch, 2 an element two levels below it does.
         let root_skip = |lift_z: Option<i32>, forms_context: bool, child_lifted: bool, watched: u8| {
@@ -7755,7 +7843,7 @@ mod tests {
     #[test]
     fn a_root_that_hands_a_retained_root_of_its_own_to_the_context_is_not_moved_unless_a_context_is_between() {
         let window = gpui::WindowId::from(6);
-        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let overscan = Some(gpui::px(390.0));
         // A lifted element that is a root of its own is a hole in the recording of the root, and one that is

@@ -40,6 +40,7 @@
     "tanstack-virtual": "ghia dev solid/tanstack-virtual/main.tsx",
     "tanstack-virtual-measured": "MEASURED=1 ghia dev solid/tanstack-virtual/main.tsx",
     "profile-mailbox": "ghia dev solid/mailbox-scroll-hover/profile.tsx",
+    "profile-plain-scroll": "ghia dev solid/plain-scroll/profile.tsx",
     "profile-mailbox-keys": "ghia dev solid/mailbox-scroll-hover/profile-keys.tsx",
     "profile-row-cost": "ghia dev solid/row-cost/profile.tsx",
     "profile-stylesheet-cost": "ghia dev solid/stylesheet-cost/profile.tsx",
