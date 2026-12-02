@@ -7,7 +7,7 @@ const STYLES_MODULE = "@ghia/native/imported-styles"
 
 /** The requests whose result is not a stylesheet to apply: Vite turns them into a string, a URL or a Worker, or serves them as plain CSS text. */
 const NOT_A_SHEET = /[?&](?:inline|raw|url|worker|sharedworker|direct)\b|[?&]commonjs-proxy/
-const CSS_MODULE = /\.module\.\w+(?:\?|$)/
+const PLAIN_CSS_CODE = "export {}"
 
 function isImportedStyle(id: string): boolean {
   return isCSSRequest(id) && !NOT_A_SHEET.test(id)
@@ -54,9 +54,10 @@ export function cssPlugins(environmentName: string): [Plugin, Plugin, Plugin] {
         if (css === undefined) throw new Error(`The CSS of ${id} was not captured before vite:css-post ran`)
         compiled.delete(id)
         // Vite's own client does the same for a browser: a plain sheet accepts itself, a CSS module leaves the update to the
-        // modules that import its class map. `vite:css-analysis` marks plain CSS as self-accepting, and the runner needs the
-        // `accept()` to know what to re-import.
-        const hot = CSS_MODULE.test(id) ? "" : "import.meta.hot.accept()\n  "
+        // modules that import its class map. `vite:css-post` gives a plain sheet exactly `export {}` for a server consumer
+        // and a CSS module its class map, whatever the file is called (`css.modules` can match any name). `vite:css-analysis`
+        // marks plain CSS as self-accepting, and the runner needs the `accept()` to know what to re-import.
+        const hot = code.trim() === PLAIN_CSS_CODE ? "import.meta.hot.accept()\n  " : ""
         const idJson = JSON.stringify(id)
         return {
           code: `${code}
