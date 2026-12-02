@@ -882,7 +882,7 @@ keeps what builds it again.
   As for any row, the first hover after the row was built is a frame built whole (`Registrations`: the recording the frames that built the page made holds
   its cells as roots of their own) and the hovers after it are patched. A collapsed table paints the borders of its parts, so what a patch of a part cannot
   repaint is whole: a hover or a commit that changes any border of a part (`hover_restyles_collapsed_borders`), and the ticks of a run of a border colour on one
-  (its `paints_only` is false, the refusal is `LayoutAnimation`); a background is a patch, as in a separate table (`table-collapsed-retain.test.tsx`,
+  (the table is the unit of the run, `Retain::borders_run`); a background is a patch, as in a separate table (`table-collapsed-retain.test.tsx`,
   [retention.md](retention.md#tables-with-collapsed-borders)).
 - **What is built inside a patch root is built whole and recorded by no root of its own** (`Retain::patch_root_unit`, as in a unit:
   nothing inside is skipped, and no node inside is recorded), so that a patch, which builds the root as one piece, lays out,

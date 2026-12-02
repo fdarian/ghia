@@ -665,6 +665,35 @@ mod tests {
         assert!(!hover_paints(r##"{"hover":{"border":"1px solid red"}}"##), "a border that appears takes room");
     }
 
+    /// Whether the hover of `json` gives a part of a collapsed table (an element with a border record) other borders.
+    fn hover_restyles_a_collapsed_part(json: &str, part_of_a_collapsed_table: bool) -> bool {
+        let style = style(json);
+        let (tree, id) = tree_of(style.clone());
+        if part_of_a_collapsed_table {
+            let colors = ColorContext::root(Scheme::Light);
+            let lengths = LengthContext::initial(0.0, 0.0);
+            tree.resolved.borrow_mut().record_borders(id, crate::css::border::sides(&style, &colors, &lengths));
+        }
+        hover_restyles_collapsed_borders(&tree, id, &style, PointerStates { hovered: true, ..Default::default() })
+    }
+
+    #[test]
+    fn a_hover_that_changes_a_border_of_a_part_of_a_collapsed_table_is_not_a_patch_of_the_part() {
+        let base = r##""borderBottom":"1px solid #f4f4f5""##;
+        for (what, refinement) in [
+            ("a colour", r##""borderBottomColor":"red""##),
+            ("a shorthand", r##""borderBottom":"1px solid red""##),
+            ("a width", r##""borderBottom":"2px solid #f4f4f5""##),
+            ("a style", r##""borderBottomStyle":"dashed""##),
+        ] {
+            let json = format!(r##"{{{base},"backgroundColor":"#fff","hover":{{{refinement}}}}}"##);
+            assert!(hover_restyles_a_collapsed_part(&json, true), "{what}");
+            assert!(!hover_restyles_a_collapsed_part(&json, false), "{what} on an element no collapsed table paints");
+        }
+        let background = format!(r##"{{{base},"backgroundColor":"#fff","hover":{{"backgroundColor":"#eee"}}}}"##);
+        assert!(!hover_restyles_a_collapsed_part(&background, true), "a background leaves the part a patch");
+    }
+
     #[test]
     fn layout_font_transform_and_cursor_are_not() {
         for refinement in [
