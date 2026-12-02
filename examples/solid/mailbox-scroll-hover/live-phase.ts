@@ -16,6 +16,11 @@
 //                      thread) around those phases only, started 0.3 s before the harness; the number is the sample's length in seconds
 //                      (the phase plus about a second of slack). SAMPLE_PREFIX is required with it. Samplers perturb: the phase's counters
 //                      are those of a sampled run.
+//   XCTRACE_PHASES="type@steady:9,navigate@steady:8"  record `xcrun xctrace record --attach <pid>` around those phases only: the number is the recording's
+//                      time limit in seconds, counted from the moment xctrace reports tracing started (--notify-tracing-started, awaited with
+//                      notifyutil), so the harness starts after the recording has. Output <XCTRACE_PREFIX>.<phase@label>.trace; XCTRACE_PREFIX is
+//                      required with it. XCTRACE_TEMPLATE="CPU Counters" is the template, XCTRACE_OPTIONS=<file> its --recording-options JSON.
+//                      xctrace perturbs the phase as `sample` does: the counters printed for it are those of a traced run.
 //   PHASE_LOG=<path>   append "name t0 t1 cpu_ms=.. main_ms=.. instr_m=.." per phase (seconds on the mach_absolute_time clock)
 // Per thread and tier (tier 0 = Super, 1 = Performance on an M-series Pro/Max with Super cores), from
 // proc_pidinfo(PROC_PIDTHREADCOUNTS): instructions, cycles, CPU time, energy. Process totals come from proc_pid_rusage
@@ -40,6 +45,14 @@ const samplePhases = new Map<string, number>(
 )
 const samplePrefix = process.env.SAMPLE_PREFIX
 if (samplePhases.size > 0 && !samplePrefix) throw new Error("SAMPLE_PHASES needs SAMPLE_PREFIX")
+const xctracePhases = new Map<string, number>(
+  (process.env.XCTRACE_PHASES ?? "").split(",").filter(Boolean).map((entry) => {
+    const [name, seconds] = entry.split(":")
+    return [name!, Number(seconds)] as [string, number]
+  }),
+)
+const xctracePrefix = process.env.XCTRACE_PREFIX
+if (xctracePhases.size > 0 && !xctracePrefix) throw new Error("XCTRACE_PHASES needs XCTRACE_PREFIX")
 const runMeta: Record<string, unknown> = process.env.RUN_META ? JSON.parse(process.env.RUN_META) : {}
 
 const PROC_PIDTASKINFO = 4
@@ -276,6 +289,22 @@ function helperCommand(base: string): string[] {
   return [helper, "phase", "--pid", String(pid), "--name", base, ...(base === "idle" ? ["--seconds", IDLE_SECONDS] : [])]
 }
 
+// Starts an xctrace recording of the app and returns once tracing has started (xctrace posts a Darwin notification then).
+async function startXctrace(spec: string) {
+  const seconds = xctracePhases.get(spec)
+  if (seconds === undefined) return undefined
+  const notification = `ghia.xctrace.started.${process.pid}.${spec.replace(/[^a-z0-9]/gi, "")}`
+  const waiter = Bun.spawn(["notifyutil", "-1", notification], { stdout: "ignore", stderr: "ignore" })
+  await Bun.sleep(300)
+  const output = `${xctracePrefix}.${spec}.trace`
+  const args = ["xctrace", "record", "--template", process.env.XCTRACE_TEMPLATE ?? "CPU Counters", "--attach", String(pid), "--time-limit", `${seconds}s`, "--no-prompt", "--notify-tracing-started", notification, "--output", output]
+  if (process.env.XCTRACE_OPTIONS) args.push("--recording-options", process.env.XCTRACE_OPTIONS)
+  const tracer = Bun.spawn(["xcrun", ...args], { stdout: "ignore", stderr: "pipe" })
+  const started = await Promise.race([waiter.exited.then(() => true), tracer.exited.then(() => false)])
+  if (!started) throw new Error(`xctrace exited before tracing started: ${await new Response(tracer.stderr).text()}`)
+  return tracer
+}
+
 async function runPhase(spec: string) {
   const separator = spec.indexOf("@")
   const base = separator < 0 ? spec : spec.slice(0, separator)
@@ -291,11 +320,13 @@ async function runPhase(spec: string) {
       ? undefined
       : Bun.spawn(["sample", String(pid), String(sampleSeconds), "1", "-file", `${samplePrefix}.${spec}.txt`], { stdout: "ignore", stderr: "ignore" })
   if (sampler) await Bun.sleep(300)
+  const tracer = await startXctrace(spec)
   const child = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" })
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   clearInterval(timer)
   snapshots.push(snapshot())
   if (sampler) await sampler.exited
+  if (tracer) await tracer.exited
   if (code !== 0) throw new Error(`${command.join(" ")} failed: ${stderr.trim()}`)
   const result: PhaseResult = own ? fromPoster(base, JSON.parse(stdout)) : (JSON.parse(stdout) as PhaseResult)
 

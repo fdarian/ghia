@@ -21,6 +21,9 @@
 #   SAMPLE=1           also run `sample` (1 ms) on the app pid during type@steady and navigate@steady, plus an extra idle@post (the idle
 #                      baseline), writing <arm>-<pair>.<phase@label>.txt next to the tables (live-phase.ts SAMPLE_PHASES)
 #   SAMPLE_REPS=1      with SAMPLE=1, how many sampled repetitions of type@steady, navigate@steady (the extra ones are type@steady2, ...)
+#   XCTRACE_PHASES="type@steady:9,navigate@steady:8"  record an xctrace trace of the app around those phases (live-phase.ts XCTRACE_PHASES), written to
+#                      ${XCTRACE_DIR:-<output dir>}/<arm>-<pair>.<phase>.trace; XCTRACE_TEMPLATE ("CPU Counters", "CPU Profiler") and XCTRACE_OPTIONS
+#                      (a --recording-options JSON file) pick what is recorded. xctrace-report.py reads the traces.
 #   --smoke            one Ghia launch with idle (3 s) and type only; prints the tables, no summary
 #   --env-check        one launch of the ghia-env arm that only checks GHIA_ENV reaches the process (ps eww), then quits
 set -euo pipefail
@@ -135,6 +138,9 @@ session() {
   meta="$(jq -cn --arg arm "$arm" --argjson pair "$pair" --arg env "${GHIA_ENV:-}" '{arm: $arm, pair: $pair, env: (if $arm == "ghia-env" then $env else "" end)}')"
   if [ "${SAMPLE:-0}" = 1 ]; then
     export SAMPLE_PREFIX="$out/$arm-$pair" SAMPLE_PHASES="$(sample_phases)"
+  fi
+  if [ -n "${XCTRACE_PHASES:-}" ]; then
+    export XCTRACE_PREFIX="${XCTRACE_DIR:-$out}/$arm-$pair"
   fi
   RUN_META="$meta" JSONL="$out/runs.jsonl" bun "$here/live-phase.ts" "$pid" $phases | tee "$out/$arm-$pair.txt"
 }
