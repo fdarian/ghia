@@ -8,7 +8,10 @@ import type { ReactNode } from "react"
 import { document, documentOf, getComputedStyle, registerNodeFactory } from "@ghia/native/host"
 import { clearImportedStyles, updateStyle } from "@ghia/native/imported-styles"
 import { REACT_ADAPTER, reactNodeFactory } from "../reconciler/pre-render-document.js"
+import { containerOf } from "../reconciler/host-nodes.js"
+import { createPortal } from "../reconciler/portal.js"
 import { createRoot, flushSync } from "../reconciler/reconciler.js"
+import type { PublicInstance } from "../types/host.js"
 import { createTestRoot, hasNativeTestRenderer, TestRenderer, type TestRoot } from "../testing.js"
 
 describe.skipIf(!hasNativeTestRenderer)("the document written before the first root, in React", () => {
@@ -474,6 +477,110 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
       }
     })
 
+    it("portals into a host that outlived its root through the next root's container", () => {
+      const renderer = new TestRenderer(size)
+      try {
+        const host = portalHost(renderer)
+        const onClick = vi.fn()
+        const App = () => createPortal(<button style={{ width: 30, height: 10 }} onClick={onClick} />, host as unknown as PublicInstance)
+        documentOf(renderer).body.appendChild(host)
+        const first = createRoot(renderer)
+        flushSync(() => first.render(<App />))
+        renderer.flush()
+        renderer.nativeSimulateClick(5, 5)
+        expect(onClick).toHaveBeenCalledTimes(1)
+        first.unmount()
+        renderer.flush()
+
+        documentOf(renderer).body.appendChild(host)
+        const second = createRoot(renderer)
+        flushSync(() => second.render(<App />))
+        renderer.flush()
+        const button = host.firstElementChild!
+        expect(documentOf(renderer).elementFromPoint(5, 5)).toBe(button)
+        renderer.nativeSimulateClick(5, 5)
+        expect(onClick).toHaveBeenCalledTimes(2)
+        second.unmount()
+      } finally {
+        renderer.dispose()
+      }
+    })
+
+    it("reports a node released at the unmount as in no window", () => {
+      const renderer = new TestRenderer(size)
+      try {
+        const first = createRoot(renderer)
+        render(first, renderer)
+        const host = portalHost(renderer)
+        documentOf(renderer).body.appendChild(host)
+        renderer.flush()
+        host.remove()
+        first.unmount()
+        renderer.flush()
+        expect(containerOf(host as never)).toBeNull()
+        expect(nativeIdOf(host)).toBe(0)
+      } finally {
+        renderer.dispose()
+      }
+    })
+
+    it("lets a panel whose root unmounted take a node of a live window, as a node in no window does", () => {
+      const renderer = new TestRenderer(size)
+      const other = mount()
+      try {
+        const first = createRoot(renderer)
+        render(first, renderer)
+        const panel = portalHost(renderer)
+        documentOf(renderer).body.appendChild(panel)
+        renderer.flush()
+        panel.remove()
+        renderer.flush()
+        first.unmount()
+        renderer.flush()
+        const node = documentOf(other.renderer).createElement("div")
+        documentOf(other.renderer).body.appendChild(node)
+        other.renderer.flush()
+        panel.appendChild(node)
+        expect(node.parentNode).toBe(panel)
+        expect(node.isConnected).toBe(false)
+      } finally {
+        renderer.dispose()
+      }
+    })
+
+    it("refuses a node of a live window in a panel kept from a closed root once the panel is in another window's pre-render tree", () => {
+      const live = new TestRenderer(size)
+      const preRender = new TestRenderer(size)
+      try {
+        const first = createRoot(live)
+        render(first, live)
+        const panel = portalHost(live)
+        documentOf(live).body.appendChild(panel)
+        live.flush()
+        panel.remove()
+        live.flush()
+        first.unmount()
+        live.flush()
+        const second = createRoot(live)
+        render(second, live)
+        const node = documentOf(live).createElement("div")
+        documentOf(live).body.appendChild(node)
+        live.flush()
+
+        documentOf(preRender).body.appendChild(panel)
+        expect(() => panel.appendChild(node)).toThrow(expect.objectContaining({ name: "HierarchyRequestError" }))
+        expect(node.parentNode).toBe(documentOf(live).body)
+        const root = createRoot(preRender)
+        render(root, preRender)
+        expect(panel.isConnected).toBe(true)
+        root.unmount()
+        second.unmount()
+      } finally {
+        live.dispose()
+        preRender.dispose()
+      }
+    })
+
     it("has its input members read the window it is in now", () => {
       const renderer = new TestRenderer(size)
       try {
@@ -560,6 +667,34 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     mount()
     expect(document.documentElement).toBe(fresh)
     expect(getComputedStyle(document.body).opacity).toBe("1")
+  })
+
+  it("tears the document down when the root fails after it bound the elements, so the next root draws what is appended", () => {
+    const renderer = new TestRenderer({ width: 400, height: 300 })
+    try {
+      let calls = 0
+      const setWindowKeyEvents = renderer.setWindowKeyEvents.bind(renderer)
+      renderer.setWindowKeyEvents = (...args) => {
+        if (calls++ === 0) throw new Error("refused once")
+        return setWindowKeyEvents(...args)
+      }
+      const host = documentOf(renderer).createElement("div")
+      host.style.width = "30px"
+      host.style.height = "10px"
+      documentOf(renderer).body.appendChild(host)
+      expect(() => createRoot(renderer)).toThrow("refused once")
+
+      const root = createRoot(renderer)
+      flushSync(() => root.render(<div style={{ width: 40, height: 20 }} />))
+      renderer.flush()
+      documentOf(renderer).body.appendChild(host)
+      renderer.flush()
+      expect(host.isConnected).toBe(true)
+      expect(host.getBoundingClientRect().width).toBe(30)
+      root.unmount()
+    } finally {
+      renderer.dispose()
+    }
   })
 
   it("keeps what was written before render when the root that took the elements fails before it bound any", () => {

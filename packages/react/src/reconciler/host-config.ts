@@ -86,6 +86,7 @@ import {
   isInTree,
   isHostInstance,
   linkChild,
+  liveContainerFor,
   livePropEntries,
   liveStyleOf,
   propOf,
@@ -118,9 +119,9 @@ function hostOf(instance: Instance) {
       return instance.nativeId
     },
     get nativeRenderer() {
-      return containerFor(instance).nativeRenderer
+      return liveContainerFor(instance).nativeRenderer
     },
-    flushMutations: () => containerFor(instance).renderer.flushMutations(),
+    flushMutations: () => liveContainerFor(instance).renderer.flushMutations(),
     inputType: () => propOf(instance, "type"),
   }
 }
@@ -396,12 +397,18 @@ export function installDocumentElements(base: Omit<Container, "html" | "head" | 
   container.html = html
   container.head = head
   container.body = body
-  materialize(html)
-  materialize(head)
-  materialize(body)
-  container.renderer.appendChild(html.nativeId, head.nativeId)
-  container.renderer.appendChild(html.nativeId, body.nativeId)
-  container.renderer.setRoot(html.nativeId)
+  try {
+    materialize(html)
+    materialize(head)
+    materialize(body)
+    container.renderer.appendChild(html.nativeId, head.nativeId)
+    container.renderer.appendChild(html.nativeId, body.nativeId)
+    container.renderer.setRoot(html.nativeId)
+  } catch (error) {
+    // The elements are bound to this container now: a root that does not start must not leave nodes code holds bound to it.
+    destroyDocumentElements(container)
+    throw error
+  }
   return container
 }
 
@@ -434,12 +441,14 @@ const portalContainers = new WeakMap<Instance, Container>()
  *
  * Cached per target because React compares a portal's `containerInfo` by
  * identity, and a new object on every render would unmount and remount the
- * portal's whole subtree.
+ * portal's whole subtree. A target that outlived its window's root and was placed in the next one
+ * gets a new container: the cached one stands on the closed window's queue and maps.
  */
 export function portalContainerFor(target: Instance): Container {
+  const windowContainer = liveContainerFor(target)
   let container = portalContainers.get(target)
-  if (!container) {
-    container = Object.assign(Object.create(boundContainer(stateFor(target))) as Container, {
+  if (container === undefined || Object.getPrototypeOf(container) !== windowContainer) {
+    container = Object.assign(Object.create(windowContainer) as Container, {
       portalTarget: target,
     })
     portalContainers.set(target, container)

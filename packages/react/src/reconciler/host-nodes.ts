@@ -129,6 +129,22 @@ export function containerOf(node: HostNode | HostFragment): Container | null {
   return stateFor(node).container
 }
 
+/**
+ * The window a node is in, or `null` when it has none or its window's root unmounted: a node code kept
+ * past that (it had been taken out of the document before, so the unmount did not reach it) is as free as a new one.
+ */
+export function liveContainerOf(node: HostNode | HostFragment): Container | null {
+  const container = containerOf(node)
+  return container !== null && container.closed ? null : container
+}
+
+/** The window a node is in for code that needs one: a node in none, or whose window's root unmounted, throws. */
+export function liveContainerFor(node: HostNode | HostFragment): Container {
+  const container = liveContainerOf(node)
+  if (container === null) throw new Error("The node is in no window: it was made before the first root, or its window's root unmounted, and no root has mounted it since")
+  return container
+}
+
 export function boundContainer(state: HostNodeState): Container {
   if (state.container === null) throw new Error("The node has no window yet: it was made before the first root and no root has mounted it")
   return state.container
@@ -233,11 +249,11 @@ class ReactHostElement extends HTMLElement implements Instance {
   }
 
   blur(): void {
-    blurHostElement(containerOf(this)?.nativeRenderer, this.nativeId)
+    blurHostElement(liveContainerOf(this)?.nativeRenderer, this.nativeId)
   }
 
   getBoundingClientRect(): BoundingClientRect {
-    const container = containerOf(this)
+    const container = liveContainerOf(this)
     return container === null ? toBoundingClientRect(null) : readBoundingClientRect(container.nativeRenderer, this.nativeId)
   }
 
@@ -250,7 +266,7 @@ class ReactHostElement extends HTMLElement implements Instance {
 }
 
 defineScrollMembers(ReactHostElement.prototype, (instance: ReactHostElement) => ({
-  renderer: containerOf(instance)?.nativeRenderer,
+  renderer: liveContainerOf(instance)?.nativeRenderer,
   id: instance.nativeId,
 }))
 defineDomMembers(ReactHostElement.prototype, (instance: ReactHostElement) => ({

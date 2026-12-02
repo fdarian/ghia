@@ -6,9 +6,9 @@ import type { Document } from "@ghia/native/host"
 import type { Container, Instance } from "../types/host.js"
 import { nextId } from "./host-config.js"
 import {
-  containerOf,
   createHostElement,
   linkChild,
+  liveContainerOf,
   stateFor,
   UNBOUND_NATIVE_ID,
   type HostFragment,
@@ -46,15 +46,6 @@ export function unbindSubtree(node: HostNode | HostFragment): void {
     unbindSubtree(child)
     if ("elementType" in child) delete child.parentId
   }
-}
-
-/**
- * The window a node is in, or `null` when it has none or its window's root unmounted: a node code kept
- * past that (it had been taken out of the document before, so the unmount did not reach it) is as free as a new one.
- */
-export function liveContainerOf(node: HostNode | HostFragment): Container | null {
-  const container = containerOf(node)
-  return container !== null && container.closed ? null : container
 }
 
 function assertBindable(container: Container, node: HostNode | HostFragment): void {

@@ -264,7 +264,8 @@ function createWindowRoot(
       createDomFactory(gpuixContainer)
     )
   } catch (error) {
-    detachRoot(renderer, gpuixContainer)
+    // The elements are bound to this root: the next root of the window starts from new ones, as after an unmount.
+    runSteps([() => destroyDocumentElements(gpuixContainer), () => detachRoot(renderer, gpuixContainer)], "Releasing a root that failed to start failed")
     throw error
   }
 
@@ -293,7 +294,7 @@ function createWindowRoot(
           reconciler.updateContainer(null, activeContainer, null, () => {})
         })
       },
-      () => releaseDetachedNodes(gpuixContainer),
+      () => releaseDetachedNodes(gpuixContainer, true),
       () => destroyDocumentElements(gpuixContainer),
       () => {
         if (!detachRoot(renderer, gpuixContainer)) return
