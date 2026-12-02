@@ -645,6 +645,54 @@ describe("the dev fetch with a chain that fails", () => {
     uninstall()
   })
 
+  test("answers asynchronously when the chain calls out synchronously", async () => {
+    Object.defineProperty(globalThis, "location", { value: new URL("http://localhost/"), configurable: true })
+    const timeout = (ms: number) => new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("fetch hung")), ms))
+
+    const destroyed = installDevFetch({
+      middlewares: {
+        handle: (request, _response, out) => {
+          request.destroy()
+          out()
+        },
+      },
+    })
+    const destroyedFailure = await Promise.race([fetch("/destroyed"), timeout(1000)]).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+    expect(destroyedFailure).toBeInstanceOf(TypeError)
+    destroyed()
+
+    const notFound = installDevFetch({
+      middlewares: {
+        handle: (_request, response, out) => {
+          out()
+          response.setHeader("x", "1")
+        },
+      },
+    })
+    expect((await Promise.race([fetch("/missing"), timeout(1000)])).status).toBe(404)
+    notFound()
+
+    const failed = installDevFetch({
+      middlewares: {
+        handle: (_request, response, out) => {
+          out(new Error("boom"))
+          response.writeHead(200)
+        },
+      },
+    })
+    // The head is answered by writeHead; the error after it aborts the body instead of leaving it open.
+    const response = await Promise.race([fetch("/failed"), timeout(1000)])
+    const failure = await Promise.race([response.text(), timeout(1000)]).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+    expect(failure).toBeInstanceOf(TypeError)
+    failed()
+  })
+
   test("uses the original fetch for everything when there is no location", async () => {
     const stub = Object.assign(async () => new Response("original"), originalFetch)
     globalThis.fetch = stub as typeof fetch
