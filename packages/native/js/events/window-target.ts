@@ -24,6 +24,12 @@ import { documentCommands } from "../editing/document-commands.js"
 import { caretFromPoint, setElementLookup } from "../editing/geometry.js"
 import { createSelection, holdsNodeSelection, type Selection } from "../dom/selection.js"
 import { bumpTreeVersion } from "../dom/tree-version.js"
+import {
+  preRenderDocumentElements,
+  preRenderDocumentElementsOf,
+  registeredNodeFactory,
+  releasePreRenderDocumentElements,
+} from "../dom/pre-render-document.js"
 import { mountImportedStyles, unmountImportedStyles, type StyleDocument } from "../css/imported-styles.js"
 import { createTreeWalker, type NodeFilterLike, type TreeWalker } from "../dom/tree-walker.js"
 import {
@@ -123,6 +129,8 @@ const elementSources: Map<object, ElementSourceEntry> = (() => {
 type StandInDocument = {
   /** The `<html>`, `<head>` and `<body>` a document answers with while no root of its window is mounted. */
   elements: (document: GpuixDocument) => DocumentElements
+  /** Whether `elements` made them for the document already. */
+  has: (document: GpuixDocument) => boolean
   /** A root of the document's window mounted: the stand-ins give what was written to them to its elements and stop being the document's. */
   replace: (document: GpuixDocument, mounted: DocumentElements) => void
 }
@@ -229,18 +237,22 @@ export class GpuixDocument<Element = unknown> extends Document {
     return entry === undefined || entry.windowGone ? undefined : entry
   }
 
-  /** @internal The `<html>`, `<head>` and `<body>` of the window's root, or the document's stand-ins while it has none. */
+  /**
+   * @internal The `<html>`, `<head>` and `<body>` of the window's root, or, while it has none, the ones
+   * the registered adapter made for this document, or the document's stand-ins when none is loaded.
+   */
   documentElements(): DocumentElements {
     const mounted = this.liveEntry()?.source.documentElements() ?? null
-    return mounted ?? installedStandIn().elements(this)
+    if (mounted !== null) return mounted
+    const standIn = installedStandIn()
+    // Stand-ins read before an adapter registered stay the document's until a root mounts and carries them.
+    return preRenderDocumentElements(this as unknown as Document, !standIn.has(this)) ?? standIn.elements(this)
   }
 
-  /** @internal The way this window's root makes nodes; throws while nothing is mounted. */
+  /** @internal The way this window's root makes nodes; the registered adapter's while nothing is mounted. */
   private nodeFactory(method: string): DomNodeFactory {
     const entry = this.liveEntry()
-    if (entry === undefined) {
-      throw new Error(`document.${method} needs a mounted Ghia root. Call it after render().`)
-    }
+    if (entry === undefined) return registeredNodeFactory(method)
     const factory = entry.source.nodeFactory
     if (factory === null) {
       throw new Error(`The root of this window cannot make nodes, so document.${method} is unavailable`)
@@ -746,6 +758,7 @@ export function installElementSource(
   const mounted = entry.source.documentElements()
   // Not installed: nothing could have read a stand-in, which throws.
   if (mounted !== null) {
+    releasePreRenderDocumentElements(owner.document as unknown as Document)
     standInDocument?.replace(owner.document, mounted)
     mountImportedStyles(owner.document as unknown as StyleDocument)
   }
@@ -758,6 +771,17 @@ export function installElementSource(
       owner.syncResize()
     }
   }
+}
+
+/**
+ * @internal For an adapter making the elements of `renderer`'s root: the `<html>`, `<head>` and `<body>`
+ * its window's document has before the root (what `document.documentElement` answered, with everything
+ * written into them), if `adapter` made them, else `undefined` and the adapter makes new ones. The
+ * adapter mounts them as the root's own and then calls `installElementSource`, which ends their
+ * time as the document's: until then the document answers with them.
+ */
+export function takePreRenderDocumentElements(renderer: NativeRenderer, adapter: string): DocumentElements | undefined {
+  return preRenderDocumentElementsOf(windowOf(renderer).document as unknown as Document, adapter)
 }
 
 /**

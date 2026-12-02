@@ -69,12 +69,15 @@ export {
   installElementSource,
   syncWindowEventListeners,
   syncWindowSelectionChange,
+  takePreRenderDocumentElements,
   window,
   windowOf,
   type AddEventListenerOptions,
+  type DocumentElements,
   type DomNodeFactory,
   type WindowEventListener,
 } from "./events/window-target.js"
+export { registerNodeFactory, type PreRenderNodeFactory } from "./dom/pre-render-document.js"
 export { type GpuixWindow } from "./events/window-targets.js"
 export { registerWindowFactory, type OpenedWindowOptions, type WindowFactory } from "./window-open.js"
 export { registerWindowDisposer } from "./window-lifecycle.js"
