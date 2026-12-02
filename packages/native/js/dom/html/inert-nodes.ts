@@ -13,6 +13,7 @@
 
 import { bumpTreeVersion } from "../tree-version.js"
 import { defineDetachedElementMembers } from "../stand-in-document.js"
+import { defineWindowHandlerMembers } from "../window-handler-members.js"
 import { ElementListeners } from "../../events/element-listeners.js"
 import { hasMutationObservers, queueCharacterDataMutation, queueChildListMutation, recordAttributeChanges } from "../mutation-observer.js"
 import { hasLiveRanges, liveRangesAfterInsert, liveRangesBeforeRemove } from "../live-ranges.js"
@@ -263,6 +264,7 @@ export class InertElement extends HTMLElement {
   ) {
     super()
     this[INERT_DOCUMENT] = document
+    defineWindowHandlerMembers(this, elementType)
   }
 
   [DOM_BINDING](): ElementBinding {

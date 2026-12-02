@@ -558,6 +558,9 @@ describe.skipIf(!hasNativeTestRenderer)("document.body reflects the window's eve
 
       // Any other element has no such property: an own one comes with the first write, as it would on a plain object.
       const own = () => {}
+      expect("onscroll" in page.scroller).toBe(false)
+      expect("onscroll" in document.createElement("div")).toBe(false)
+      expect("onfocus" in page.html).toBe(false)
       expect(page.scroller.onscroll).toBeUndefined()
       expect(Object.hasOwn(page.scroller, "onscroll")).toBe(false)
       page.scroller.onscroll = own

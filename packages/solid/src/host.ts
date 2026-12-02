@@ -8,6 +8,7 @@ import {
   crossRootError,
   cssNamedStyle,
   defineDomMembers,
+  defineWindowHandlerMembers,
   documentOf,
   DocumentFragment,
   DOM_BINDING,
@@ -285,6 +286,7 @@ export class HostElement extends HTMLElement {
 
   constructor(readonly elementType: ElementType) {
     super()
+    defineWindowHandlerMembers(this, elementType)
   }
 
   [DOM_BINDING](): ElementBinding {
