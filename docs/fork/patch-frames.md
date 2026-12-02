@@ -893,7 +893,7 @@ keeps what builds it again.
     `scan_patch_root` keeps per element whether it lifts itself (`PatchRootScan::lifts`, what its parent sees) and whether something lifts
     out of it (`PatchRootScan::lifts_out`, which refuses it): `lifts_out` is a lifted child (or one lifting out of the child) while the
     element forms no context. The scan reads the declared style, and the build lays out another one when an animation, a transition, Motion,
-    a `var()` (one held by a state block too), an `@container` block, a state other than `hover` and `hasHover` (`active`, `focus`, `focusWithin`, `focusVisible`, a group, `disabled`)
+    a `var()` in a property outside `NON_LIFTING_KEYS` (one held by a state block too), an `@container` block, a block of a state other than `hover` and `hasHover` (`active`, `focus`, `focusWithin`, `focusVisible`, a group, `disabled`) **that declares a key outside `NON_LIFTING_KEYS`** (`hover_paint::state_restacks`)
     or a `hover` or `hasHover` that is more than paint (an opacity that crosses 1, a transform, a size: `hover_paint::paint_hover_of` says `No`)
     restyles the element (an animation that ends at opacity 1 forms no context, `active: { opacity: 1 }` over a lower opacity none while pressed), so both
     answers are given as the safe side: an element **forms a context** only when it does as declared and nothing but a hover that paints only restyles it
@@ -909,6 +909,21 @@ keeps what builds it again.
     on a `z-index` or a `visibility` that no style of the subtree says, a script's `element.animate()` (`Retain::stacking_runs`, taken from the animation and transition stores
     when the first pass of a draw begins, as the runs that lift are). A static root
     that holds a `relative` descendant is not this (the descendant lifts out of it): that is the `hover-positioned-child-static-row` scenario, whole.
+    **A state block restacks only if it can.** A design-system button declares `:focus-visible` (an outline, or Tailwind v4's `ring` as a `box-shadow` over `var()`s and
+    custom properties), `:active` (a background) and `:disabled` (an opacity), and a row that paints on hover and holds one was built whole, because any block but a hover
+    was counted as a restyle that might lift. A block restacks (`hover_paint::block_restacks`) only if it declares something that is not in `NON_LIFTING_KEYS`: the
+    colours and what draws one (`PAINT_KEYS`), the timing of a transition (`TIMING_KEYS`) and `INERT_KEYS` (`outline-width`, `outline-style`, `outline-offset`, `cursor`,
+    `pointer-events`: an outline is painted over the box out of the flow and neither of the others reaches a paint order). The block is compared with the
+    same block cut down to those typed fields, so a property the check does not name counts, and so does a reset or a revert; custom properties do not (a `var()` that reads one is
+    judged by its key, and a transform that reads one keeps its text in the base style, which `may_lift` reads), and a block of a state inside the block is asked the same.
+    `opacity`, `transform` and its parts, `filter`, `position`, `z-index` and the rest of what `may_lift` names stay restacking (`active: { transform: scale(.95) }`, `focus: { opacity }`).
+    `disabled`, `enabled`, `hasDisabled` and `hasEnabled` are read **in the state the control is in**, as the build reads them (`ControlSource::states`): `disabled: { opacity: .5 }` on an
+    enabled button restacks nothing, on a disabled one it lifts as a declared opacity does (`hasDisabled` and `hasEnabled` look through the descendants, which a subtree too big to look through
+    answers as restacking). That is sound because the state is a prop (`disabled`, `formControl`) and a write of one (`RetainedTree::set_custom_prop`) moves the `subtree_revision` of the element
+    and of every element above it, which the cached scan of a subtree is keyed by, and is `Dirty::Layout`: a frame built whole or a relayout patch that builds the roots from the live tree, never a
+    paint patch drawn from a record made for the other state (`hover-state-variants-patch.test.tsx` toggles `disabled` between hovers and under the pointer). The states that the pointer and the focus decide (`active`,
+    `focus*`, a group) move no revision and are judged as any. The gate's `hover-state-variants` records it: 15 of its 20 crossings are patched, and the five built whole are the first (the section holds the row of the disabled
+    button, which lifts out of it, so no root holds the rows the first crossing restyles) and the four that enter or leave that row.
     A root is refused too often, never too seldom; the build re-decides with the real flags. `Recording::patch_root` and `Record::patch_root` then ask `Node::hands_lifts_out` (`!forms_context && below.lifts`),
     the clause that a relocation does not share (`Node::blocks_move` is the one a relocation asks: the relevance watch, and a hole among what the root hands out; a
     recording that is moved takes plain boxes along): a patch prepaints the watch itself. A lifted row that forms no context and holds a lifted child, and an element above a lifted row, are not patch roots;
