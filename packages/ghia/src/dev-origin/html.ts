@@ -60,9 +60,6 @@ export function createHtmlStart(): HtmlStart {
   return {
     plugin,
     async start(options) {
-      // What the entry gets in front of its own code: a script and a relative `fetch` need `window` and `location`, and the app id comes first.
-      await options.runner().import(APP_ID_MODULE)
-      await options.runner().import(DOM_GLOBALS_MODULE)
       const html = await options.server.transformIndexHtml(SHELL_URL, SHELL)
       const viteClient = posix.join(options.server.config.base, "/@vite/client")
       const steps: Step[] = []
@@ -70,6 +67,11 @@ export function createHtmlStart(): HtmlStart {
         const step = classify(element, viteClient, warned)
         if (step !== undefined) steps.push(step)
       }
+      // An app whose plugins inject nothing starts as before, so a config without the entry transform still sees `window` undefined at load.
+      if (steps.length === 0) return
+      // What the entry gets in front of its own code, when the HTML has something to run: a script and a relative `fetch` need `window` and `location`, and the app id comes first.
+      await options.runner().import(APP_ID_MODULE)
+      await options.runner().import(DOM_GLOBALS_MODULE)
       await applySheets(steps)
       // A browser runs a classic script as the parser meets it and defers modules until the document is parsed.
       for (const step of steps) if (step.kind === "classic") await runClassic(step.element)
