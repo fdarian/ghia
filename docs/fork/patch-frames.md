@@ -1574,16 +1574,18 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
 
 - **A culled root that comes into reach is built where it is.** A root that culling left out is a run with an empty recording, and a translate that puts it where culling would
   keep it builds it again at the box it has in the layout, as a row of a list that is built again is, instead of holding the frame (`runsRebuilt` counts them, and they are
-  not `rowsBuilt`). The window asks the embedder for the element of the root by its id (`Window::set_scroll_patch_builder`, installed with the scroll gate, before the first
-  frame: a scroller captures the surroundings its children are prepainted and painted in only while a builder is installed); `retain/scroll_roots.rs` answers from
-  `Plan::scroll_roots`, which the frame built whole fills with each child of a `div` scroller it recorded to be put elsewhere (`retained_root` for one it skipped,
-  `recorded_root` for one it built): the token of the recording, how the root was marked (relocatable, cull outset, `lift_z`, patchable), and the `FrameEnv` that builds its subtree
-  again. The element is the one `retained_root` hands gpui, built from the tree as it is, under the place the root has among its siblings now. The window lays it out onto
-  the node the root has and declines the translate when the build asks for another (`Height`), builds it as a whole frame does (not replayed from the culled recording), and
-  splices its operations in the place of the empty run (`Splice` when the place cannot be found). A child that is no relocatable root, or a page without a builder, is
-  `NotRelocatable.entered` as before. Only the roots that are children of the scroller are kept: gpui captures the surroundings a root is built in (the element ids above it, the
-  offset, the clip, the hitbox parent) once for the scroller, where its children begin (zed `window/scroll_patch/div.rs`, `DivMark::surroundings`), so a root inside another box
-  (the messages of a chat are children of one column) is not built where it is, and is `applyDeclines.Row`: the frame is built whole, as it was.
+  not `rowsBuilt`). The window asks the embedder for the element of the root by its id (`Window::set_scroll_patch_builder`, a `ScrollPatchBuilder`, installed with the scroll
+  gate, before the first frame). When a scroll is classified, `knows(id)` says whether the embedder has an element for a culled root that would come into reach; if it does not,
+  the root is `NotRelocatable.entered` as before and nothing is attempted, so an id the embedder cannot build costs no declined build. `retain/scroll_roots.rs` answers from
+  `Plan::scroll_roots`, which the frame built whole fills with each root in a `div` scroller it recorded to be put elsewhere, whichever box holds it (`retained_root` for one
+  it skipped, `recorded_root` for one it built): the token of the recording, how the root was marked (relocatable, cull outset, `lift_z`, patchable), and the `FrameEnv` that builds
+  its subtree again. The element is the one `retained_root` hands gpui, built from the tree as it is, under the place the root has among its siblings now. The window lays it out
+  onto the node the root has and declines the translate when the build asks for another (`Height`), builds it as a whole frame does (not replayed from the culled recording),
+  and splices its operations in the place of the empty run (`Splice` when the place cannot be found). The surroundings a root is built in (the element ids above it, the offset,
+  the clip, the hitbox parent) are captured at the root: at the child culling leaves out (zed `elements/div.rs`, `prepaint_unlifted_child`, and where its box paints its children),
+  once per box that holds culled roots, kept with the run (`DivFrame::places`), and only while a builder is installed. The root can be in any box of the scroller (the messages
+  of a chat are in one column). The code is zed `window/scroll_patch/rebuild.rs`. A child that is no relocatable root, an id the builder does not know, or a page without a builder
+  is `NotRelocatable.entered`.
 
 - **Roots with differing z-indexes decline.** Roots that differ in `z-index` and are lifted into a stacking context outside the scroller are painted where that
   context paints them, ordered by it, so what a run left in the frame is not the recording's operations placed one after the other. The classifier calls such a frame

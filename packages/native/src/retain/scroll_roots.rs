@@ -1,7 +1,8 @@
 //! The roots of a `div` scroller that the last frame built whole recorded to be put elsewhere when the scroller moves them, kept to be
 //! built again by a translate of the scroller (`Window::set_scroll_patch_builder`): a root that culling left out and a scroll puts into
-//! reach is built where it is, and not the frame whole. Only the roots that are children of the scroller are kept, since those are the
-//! ones culling leaves out; see [patch-frames.md](../../../../docs/fork/patch-frames.md).
+//! reach is built where it is, and not the frame whole. Every root in the scroller is kept, whichever box holds it (the messages of a
+//! chat are in a column): gpui captures the surroundings of each culled root itself; see
+//! [patch-frames.md](../../../../docs/fork/patch-frames.md).
 //!
 //! What the window asks for is the element the last frame built for the root's id. It is the element `retained_root` hands gpui for
 //! a root the frame skipped: the token of the recording the root has, and the build of the subtree from what the frame around it
@@ -54,11 +55,11 @@ pub(crate) struct ScrollRoot {
 pub(crate) struct ScrollRoots(FxHashMap<u64, ScrollRoot>);
 
 impl Retain {
-    /// The key the element on top of the stack was entered with, if it is a child of a `div` scroller: the element a frame is
-    /// building, which may be recorded to be put elsewhere.
+    /// The key the element on top of the stack was entered with, if it is in a `div` scroller: the element a frame is building,
+    /// which may be recorded to be put elsewhere.
     pub(crate) fn scroll_root_entry(&self) -> Option<EnterKey> {
         let node = &self.nodes[*self.stack.last()? as usize];
-        node.scroll_child.then_some(EnterKey(node.enter))
+        node.scroller.is_some_and(|scroller| scroller.div).then_some(EnterKey(node.enter))
     }
 
     /// Keeps the root `id` that the frame recorded to be put elsewhere.
@@ -127,10 +128,29 @@ impl GpuixView {
     }
 }
 
-/// Gives the window the builder of the roots (`Window::set_scroll_patch_builder`).
-pub(super) fn install(window: &mut gpui::Window, view: gpui::WeakEntity<GpuixView>) {
-    window.set_scroll_patch_builder(Some(Rc::new(move |id: &gpui::ElementId, window: &mut gpui::Window, cx: &mut gpui::App| {
+/// The builder of the roots a window asks for (`Window::set_scroll_patch_builder`).
+struct Roots {
+    view: gpui::WeakEntity<GpuixView>,
+}
+
+impl gpui::ScrollPatchBuilder for Roots {
+    fn knows(&self, id: &gpui::ElementId, cx: &gpui::App) -> bool {
+        let Some(root) = crate::renderer::retained_name_root_of(id) else {
+            return false;
+        };
+        // A view that is being updated cannot be read; the frame is held whole, as the gate holds it.
+        let Some(view) = self.view.upgrade().filter(|view| !view.is_updating(cx)) else {
+            return false;
+        };
+        view.read(cx).retain.scroll_root(root).is_some()
+    }
+
+    fn build(&self, id: &gpui::ElementId, window: &mut gpui::Window, cx: &mut gpui::App) -> Option<gpui::AnyElement> {
         let root = crate::renderer::retained_name_root_of(id)?;
-        view.update(cx, |view, cx| view.scroll_root_element(root, window, cx)).ok().flatten()
-    })));
+        self.view.update(cx, |view, cx| view.scroll_root_element(root, window, cx)).ok().flatten()
+    }
+}
+
+pub(super) fn install(window: &mut gpui::Window, view: gpui::WeakEntity<GpuixView>) {
+    window.set_scroll_patch_builder(Some(Rc::new(Roots { view })));
 }

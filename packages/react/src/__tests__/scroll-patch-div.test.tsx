@@ -344,24 +344,27 @@ describeNative("the content of a div scroller moved by a wheel", { timeout: TIME
     expect(on.counters.held["Thumb.appear"]).toBeLessThanOrEqual(1)
   })
 
-  it("builds a root that culling left out where it is when a scroll brings it into reach, never an empty one, and the picture is the build's", () => {
-    // Rows in the flow are left out of the frame far from the view; a scroll that brings one within the overscan builds it where it is.
-    const steps = Array.from({ length: 30 }, () => 40)
-    const on = run(true, "flow", steps, points)
-    const off = run(false, "flow", steps, points)
-    expect(on.frames).toEqual(off.frames)
-    expect(on.counters.mispredicted).toBe(0)
-    // The verifier compares each of these translates with the frame built whole (a mismatch fails `unmount`).
-    expect(on.counters.runsRebuilt, "a culled row came into reach and was built where it is").toBeGreaterThan(0)
-    if (verifying) return
-    expect(on.counters.held["NotRelocatable.entered"]).toBe(0)
-    expect(on.translated, "every step is a translate").toEqual(steps.map(() => true))
-    expect(Object.values(on.counters.applyDeclines).filter((count) => count > 0), "no build declined").toEqual([])
-  })
-
-  // gpui captures the surroundings a root is built in (element ids, offset, clip, hitbox parent) once for the scroller, where its children
-  // begin: a root in a box that is not the scroller (a chat's column of messages, too big to be a root) would be built without that box.
-  it.todo("builds a root in a box that holds all the rows where it is, once gpui captures the surroundings at the child that culling leaves out")
+  // The rows in a box with a background that holds all of them (a chat's column of messages, too big to be a root) are built in the
+  // surroundings gpui captured at each row, which include that box.
+  for (const [what, options] of [
+    ["the flow", {}],
+    ["a box that holds all the rows", { wrapper: true }],
+  ] as const) {
+    it(`builds a root that culling left out in ${what} where it is when a scroll brings it into reach, never an empty one, and the picture is the build's`, () => {
+      // Rows in the flow are left out of the frame far from the view; a scroll that brings one within the overscan builds it where it is.
+      const steps = Array.from({ length: 30 }, () => 40)
+      const on = run(true, "flow", steps, points, false, options)
+      const off = run(false, "flow", steps, points, false, options)
+      expect(on.frames).toEqual(off.frames)
+      expect(on.counters.mispredicted).toBe(0)
+      // The verifier compares each of these translates with the frame built whole (a mismatch fails `unmount`).
+      expect(on.counters.runsRebuilt, "a culled row came into reach and was built where it is").toBeGreaterThan(0)
+      if (verifying) return
+      expect(on.counters.held["NotRelocatable.entered"]).toBe(0)
+      expect(on.translated, "every step is a translate").toEqual(steps.map(() => true))
+      expect(Object.values(on.counters.applyDeclines).filter((count) => count > 0), "no build declined").toEqual([])
+    })
+  }
 
   it("is a whole frame while the accessibility tree is built, and the same picture", () => {
     const frame = (translate: boolean) => {
