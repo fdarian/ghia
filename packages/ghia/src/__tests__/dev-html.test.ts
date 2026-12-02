@@ -1,0 +1,177 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { clearImportedStyles, importedStyleSnapshot } from "@ghia/native/imported-styles"
+import { createHtmlStart, type HtmlStartOptions } from "../dev-origin/html.js"
+
+const PACKAGE_ROOT = join(import.meta.dirname, "..", "..")
+const CLI = join(PACKAGE_ROOT, "dist", "cli.js")
+const SCRATCH_ROOT = join(PACKAGE_ROOT, "fixtures", "tmp")
+const TIMEOUT_MS = 30_000
+
+describe("the tags a plugin injects with transformIndexHtml, in ghia dev", () => {
+  let appDir: string
+  let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined
+
+  beforeEach(() => {
+    mkdirSync(SCRATCH_ROOT, { recursive: true })
+    appDir = mkdtempSync(join(SCRATCH_ROOT, "dev-html-"))
+    cpSync(join(PACKAGE_ROOT, "fixtures", "html-tags"), appDir, { recursive: true })
+  })
+
+  afterEach(async () => {
+    child?.kill("SIGKILL")
+    await child?.exited
+    rmSync(appDir, { recursive: true, force: true })
+  })
+
+  test(
+    "run in a browser's order before the entry, and again with it on a full reload",
+    async () => {
+      child = Bun.spawn(["bun", CLI, "dev"], { cwd: appDir, env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+      let output = ""
+      const collect = async (stream: ReadableStream<Uint8Array>) => {
+        const decoder = new TextDecoder()
+        for await (const chunk of stream) output += decoder.decode(chunk, { stream: true })
+      }
+      void collect(child.stdout)
+      void collect(child.stderr)
+      const waitForRuns = async (count: number) => {
+        const deadline = Date.now() + TIMEOUT_MS
+        while (output.split("HTML_STYLES").length - 1 < count) {
+          if (child?.exitCode !== null) throw new Error(`ghia dev exited:\n${output}`)
+          if (Date.now() > deadline) throw new Error(`timed out:\n${output}`)
+          await Bun.sleep(50)
+        }
+      }
+
+      const order = 'HTML_ORDER ["classic-inline","classic-src","module-src","module-inline","entry"]'
+      const styles =
+        'HTML_STYLES [{"id":"html:style:0","css":".style-sheet { color: red }"},{"id":"html:link:/injected.css","css":".link-sheet { color: blue }"}]'
+      await waitForRuns(1)
+      expect(output).toContain(`${order}\n${styles}`)
+      expect(output.split("<meta>").length - 1).toBe(1)
+
+      appendFileSync(join(appDir, "main.ts"), "\n// edited\n")
+      await waitForRuns(2)
+      expect(output.split(order).length - 1).toBe(2)
+      // The sheets of the first run were cleared, not stacked.
+      expect(output.split(styles).length - 1).toBe(2)
+      expect(output.split("<meta>").length - 1).toBe(1)
+    },
+    TIMEOUT_MS * 2
+  )
+})
+
+describe("the walk over the injected tags", () => {
+  const originalFetch = globalThis.fetch
+  let imported: string[]
+  let evaluated: string[]
+  let warn: ReturnType<typeof spyOn>
+
+  beforeEach(() => {
+    imported = []
+    evaluated = []
+    Object.defineProperty(globalThis, "__html_test_log", { value: evaluated, configurable: true })
+    warn = spyOn(console, "warn").mockImplementation(() => {})
+    clearImportedStyles()
+  })
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    Reflect.deleteProperty(globalThis, "__html_test_log")
+    warn.mockRestore()
+    clearImportedStyles()
+  })
+
+  function options(html: string): HtmlStartOptions {
+    return {
+      server: { transformIndexHtml: async () => html, config: { base: "/" } },
+      runner: () => ({
+        import: async (id) => {
+          imported.push(id)
+          return undefined
+        },
+      }),
+    }
+  }
+
+  function stubFetch(responses: Record<string, Response>): void {
+    globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
+      const response = responses[String(input)]
+      if (response === undefined) throw new Error(`unexpected fetch of ${String(input)}`)
+      return response
+    }, originalFetch)
+  }
+
+  const run = (html: string) => createHtmlStart().start(options(html))
+  const log = (name: string) => `<script>__html_test_log.push("${name}")</script>`
+
+  test("drops the Vite client, which the module runner replaces", async () => {
+    await run('<head><script type="module" src="/@vite/client"></script><script type="module" src="/@id/a"></script></head>')
+    expect(imported.filter((id) => id.startsWith("/"))).toEqual(["/@id/a"])
+  })
+
+  test("drops the Vite client of a base path", async () => {
+    const start = createHtmlStart()
+    const base = options('<head><script type="module" src="/app/@vite/client"></script></head>')
+    await start.start({ ...base, server: { ...base.server, config: { base: "/app/" } } })
+    expect(imported.filter((id) => id.startsWith("/"))).toEqual([])
+  })
+
+  test("runs classic scripts as met, then modules and deferred scripts in document order", async () => {
+    stubFetch({
+      "/deferred.js": new Response('__html_test_log.push("deferred-src")'),
+      "/async.js": new Response('__html_test_log.push("async-src")'),
+      "/plain.js": new Response('__html_test_log.push("plain-src")'),
+    })
+    await run(
+      `<head><script type="module" src="/m1"></script>${log("inline-1")}<script defer src="/deferred.js"></script>` +
+        `<script src="/plain.js"></script><script async src="/async.js"></script><script type="module" src="/m2"></script></head><body>${log("inline-2")}</body>`
+    )
+    expect(evaluated).toEqual(["inline-1", "plain-src", "inline-2", "deferred-src", "async-src"])
+    expect(imported.filter((id) => id.startsWith("/"))).toEqual(["/m1", "/m2"])
+  })
+
+  test("runs an inline module as a module of its own", async () => {
+    await run('<head><script type="module">export {}</script></head>')
+    expect(imported.filter((id) => id.startsWith("virtual:ghia/html-inline/"))).toHaveLength(1)
+  })
+
+  test("ignores a script of another type", async () => {
+    await run('<head><script type="application/json">{"a":1}</script><script type="text/x-template">x</script></head>')
+    expect(evaluated).toEqual([])
+  })
+
+  test("rejects an import map and a script that fails", async () => {
+    await expect(run('<head><script type="importmap">{}</script></head>')).rejects.toThrow("importmap")
+    await expect(run('<head><script>throw new Error("from script")</script></head>')).rejects.toThrow("from script")
+  })
+
+  test("registers style and link sheets in document order, before any script", async () => {
+    stubFetch({ "/a.css": new Response("a{}"), "/b.css": new Response("b{}") })
+    await run(
+      `<head>${log("script")}<link rel="stylesheet" href="/a.css"><style>s0{}</style><link rel="Preload STYLESHEET" href="/b.css"><style>s1{}</style></head>`
+    )
+    expect(importedStyleSnapshot()).toEqual([
+      { id: "html:link:/a.css", css: "a{}" },
+      { id: "html:style:0", css: "s0{}" },
+      { id: "html:link:/b.css", css: "b{}" },
+      { id: "html:style:1", css: "s1{}" },
+    ])
+  })
+
+  test("rejects a link that does not answer 200", async () => {
+    stubFetch({ "/missing.css": new Response("nope", { status: 404, statusText: "Not Found" }) })
+    await expect(run('<head><link rel="stylesheet" href="/missing.css"></head>')).rejects.toThrow("/missing.css answered 404")
+  })
+
+  test("warns once per tag name, for every tag it does not apply", async () => {
+    const start = createHtmlStart()
+    const html = '<head><meta name="a"><meta name="b"><title>t</title><link rel="icon" href="/i.png"><!-- comment --></head><body><div></div></body>'
+    await start.start(options(html))
+    await start.start(options(html))
+    const names = warn.mock.calls.map((call: unknown[]) => /<(\w+)>/.exec(String(call[0]))?.[1])
+    expect(names).toEqual(["meta", "title", "link", "div"])
+  })
+})

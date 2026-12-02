@@ -16,7 +16,8 @@ export const PLUGIN_NAME = "ghia"
 
 const SERVER_PORT_MODULE = "virtual:ghia/server"
 const SERVER_MAIN_MODULE = "virtual:ghia/server-main"
-const APP_ID_MODULE = "virtual:ghia/app-id"
+export const APP_ID_MODULE = "virtual:ghia/app-id"
+export const DOM_GLOBALS_MODULE = "@ghia/native/dom-globals"
 const RESOLVED_PREFIX = "\0"
 
 export interface GhiaOptions {
@@ -65,7 +66,7 @@ export const ENTRY_FILE_NAMES: Record<string, string> = {
   [SERVER_ENVIRONMENT_NAME]: "server.js",
 }
 
-const DOM_GLOBALS_IMPORT = 'import "@ghia/native/dom-globals";'
+const DOM_GLOBALS_IMPORT = `import ${JSON.stringify(DOM_GLOBALS_MODULE)};`
 const APP_ID_IMPORT = `import ${JSON.stringify(APP_ID_MODULE)};`
 // Read by `@ghia/native` (js/shell/storage.ts) when `localStorage` is first used.
 const APP_ID_SLOT_KEY = "@ghia/native/app-id"

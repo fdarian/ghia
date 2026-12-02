@@ -6,6 +6,7 @@ import { createFullReload, createSerialQueue } from "./reload.js"
 import { clearImportedStyles } from "@ghia/native/imported-styles"
 import { unmountAllRoots } from "@ghia/native/roots"
 import { installDevFetch } from "./dev-origin/fetch.js"
+import { createHtmlStart } from "./dev-origin/html.js"
 import { devSocketPlugin } from "./dev-origin/ws.js"
 import { SERVER_PORT_SLOT, type WorkerInit } from "./protocol.js"
 
@@ -21,12 +22,13 @@ export interface DevHandle {
  */
 export async function dev(options: RunOptions = {}): Promise<DevHandle> {
   clearVitestMarker()
+  const htmlStart = createHtmlStart()
   const server = await createServer({
     configFile: options.configFile,
     root: options.root,
     appType: "custom",
     environments: entryEnvironments(options.entry),
-    plugins: [devSocketPlugin()],
+    plugins: [devSocketPlugin(), htmlStart.plugin],
     server: { middlewareMode: true, ws: false },
   })
   const environment = server.environments[ENVIRONMENT_NAME]
@@ -48,6 +50,10 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
     const api = findPluginApi(server.config.plugins)
     const entry = requireEntry(api, "dev")
     if (api.server !== undefined) worker = startServerWorker(api, api.server)
+    const start = async () => {
+      await htmlStart.start({ server, runner: () => environment.runner })
+      await environment.runner.import(entry)
+    }
     api.uiChannel.onFullReload = createFullReload({
       enqueue: createSerialQueue(),
       runner: () => environment.runner,
@@ -56,7 +62,7 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
         // The entry imports again the CSS it still needs; a sheet it dropped must not stay.
         clearImportedStyles()
       },
-      start: () => environment.runner.import(entry).then(() => undefined),
+      start,
     })
     api.uiChannel.onPrune = (payload) => {
       // Vite's own browser client re-fetches a module it pruned with a new `?t=` URL when it comes back; the runner
@@ -67,7 +73,7 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
         if (module !== undefined) evaluated.invalidateModule(module)
       }
     }
-    await environment.runner.import(entry)
+    await start()
   } catch (error) {
     await close()
     throw error
