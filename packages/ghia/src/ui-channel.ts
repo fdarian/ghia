@@ -4,7 +4,11 @@ import type { FullReloadPayload } from "./reload.js"
 export interface UiHotChannel extends HotChannel {
   /** Receives the `full-reload` payloads instead of the runner. Without it the runner's own handling applies. */
   onFullReload: ((payload: FullReloadPayload) => void) | undefined
-  /** Called with each `prune` payload after the runner got it, which runs the pruned modules' `import.meta.hot.prune` callbacks. */
+  /**
+   * Called with each `prune` payload when it is queued: `send` of the inner channel only queues it for the runner's HMR queue, so this runs before
+   * the pruned modules' `import.meta.hot.prune` callbacks do. The prune and dispose maps are keyed by path and each callback keeps its own closure,
+   * so invalidating the module here does not lose them, and an update or import queued behind the prune fetches the module again.
+   */
   onPrune: ((payload: PrunePayload) => void) | undefined
 }
 
