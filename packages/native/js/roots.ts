@@ -25,7 +25,7 @@ export function registerRoot(unmount: () => void): () => void {
 /**
  * Unmounts every mounted root and keeps its window, as `render()` does before it mounts again.
  * `ghia dev` calls it before a full reload runs the entry again, so what the entry writes to
- * `document` before `render()` lands on the stand-ins and carries to the new root, as it does after
+ * `document` before `render()` lands on the document's pre-render elements (or its stand-ins) and carries to the new root, as it does after
  * a page reload, instead of on the `<html>` and `<body>` of the root that is about to go.
  */
 export function unmountAllRoots(): void {

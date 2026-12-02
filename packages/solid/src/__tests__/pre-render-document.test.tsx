@@ -1,0 +1,296 @@
+/**
+ * With the Solid adapter loaded the document can be written before the first root exists: `createElement`
+ * works, and `<html>`, `<head>` and `<body>` are Solid nodes nobody mounted yet. The first root of the
+ * window mounts those very objects, with their children, attributes, style, listeners and observers.
+ */
+import { afterEach, describe, expect, it } from "vitest"
+import type { JSX } from "solid-js"
+import { document, documentOf, getComputedStyle } from "@ghia/native/host"
+import { clearImportedStyles, updateStyle } from "@ghia/native/imported-styles"
+import { createTestRoot, hasNativeTestRenderer, type TestRoot } from "../testing.js"
+
+describe.skipIf(!hasNativeTestRenderer)("the document written before the first root, in Solid", () => {
+  const roots: TestRoot[] = []
+
+  afterEach(() => {
+    while (roots.length > 0) roots.pop()?.unmount()
+    clearImportedStyles()
+  })
+
+  function mount(ui: () => JSX.Element = () => <div style={{ width: 40, height: 20 }} />): TestRoot {
+    const app = createTestRoot({ width: 400, height: 300 })
+    roots.push(app)
+    app.render(ui)
+    return app
+  }
+
+  function forget(app: TestRoot): void {
+    roots.splice(roots.indexOf(app), 1)
+  }
+
+  it("makes elements and text before any root", () => {
+    const div = document.createElement("div")
+    div.appendChild(document.createTextNode("hello"))
+    expect(div.textContent).toBe("hello")
+    expect(div.ownerDocument).toBe(document)
+    expect(div.isConnected).toBe(false)
+    const fragment = document.createDocumentFragment()
+    fragment.appendChild(div)
+    expect(fragment.childNodes.length).toBe(1)
+  })
+
+  it("has an html, head and body that are in the document and take children", () => {
+    const html = document.documentElement
+    expect(document.documentElement).toBe(html)
+    expect(html.parentNode).toBe(document)
+    expect(html.isConnected).toBe(true)
+    expect([...html.children]).toEqual([document.head, document.body])
+    expect(document.body.parentNode).toBe(html)
+    expect([...document.childNodes]).toEqual([html])
+    expect(document.contains(document.body)).toBe(true)
+    expect(html.getRootNode()).toBe(document)
+    expect(document.scrollingElement).toBe(html)
+    const note = document.createElement("div")
+    document.body.appendChild(note)
+    expect(note.parentNode).toBe(document.body)
+    expect(note.isConnected).toBe(true)
+    expect(document.contains(note)).toBe(true)
+    note.remove()
+    expect(document.body.children.length).toBe(0)
+  })
+
+  it("finds an element by id before and after render", () => {
+    const style = document.createElement("style")
+    style.id = "theme"
+    document.head.appendChild(style)
+    expect(document.getElementById("theme")).toBe(style)
+    expect(document.querySelector("head > style#theme")).toBe(style)
+    mount()
+    expect(document.getElementById("theme")).toBe(style)
+    expect(document.querySelector("head > style#theme")).toBe(style)
+  })
+
+  it("keeps html, head, body and what was put in them as the mounted elements", () => {
+    const html = document.documentElement
+    const head = document.head
+    const body = document.body
+    const style = document.createElement("style")
+    head.appendChild(style)
+    mount()
+    expect(document.documentElement).toBe(html)
+    expect(document.head).toBe(head)
+    expect(document.body).toBe(body)
+    expect(style.parentNode).toBe(head)
+    expect(head.parentNode).toBe(html)
+    expect(html.parentNode).toBe(document)
+    expect(html.isConnected).toBe(true)
+    expect(style.isConnected).toBe(true)
+    expect(style.ownerDocument).toBe(document)
+    expect(document.childNodes[0]).toBe(html)
+    expect([...html.children]).toEqual([head, body])
+  })
+
+  it("applies the sheet of a <style> appended to head before render", () => {
+    const style = document.createElement("style")
+    style.textContent = "body { opacity: 0.5 } .card { opacity: 0.25 }"
+    document.head.appendChild(style)
+    let card: HTMLElement | undefined
+    mount(() => <div class="card" ref={(element) => (card = element as unknown as HTMLElement)} style={{ width: 40, height: 20 }} />)
+    expect(getComputedStyle(document.body).opacity).toBe("0.5")
+    expect(getComputedStyle(card!).opacity).toBe("0.25")
+  })
+
+  it("updates the sheet when textContent is written after render", () => {
+    const style = document.createElement("style")
+    style.textContent = "body { opacity: 0.5 }"
+    document.head.appendChild(style)
+    const app = mount()
+    expect(getComputedStyle(document.body).opacity).toBe("0.5")
+    style.textContent = "body { opacity: 0.75 }"
+    app.renderer.flush()
+    expect(getComputedStyle(document.body).opacity).toBe("0.75")
+    style.remove()
+    app.renderer.flush()
+    expect(getComputedStyle(document.body).opacity).toBe("1")
+  })
+
+  it("applies a class written to <html> before render to a rule of a <style> in the app", () => {
+    document.documentElement.classList.add("dark")
+    mount(() => (
+      <div>
+        <style>{"html.dark body { opacity: 0.25 }"}</style>
+        <div style={{ width: 40, height: 20 }} />
+      </div>
+    ))
+    expect(getComputedStyle(document.body).opacity).toBe("0.25")
+    document.documentElement.classList.remove("dark")
+    roots[0].renderer.flush()
+    expect(getComputedStyle(document.body).opacity).toBe("1")
+  })
+
+  it("applies a class on <html> to a rule of a <style> that was also written before render", () => {
+    const style = document.createElement("style")
+    style.textContent = "html.dark body { opacity: 0.25 }"
+    document.head.appendChild(style)
+    document.documentElement.classList.add("dark")
+    mount()
+    expect(getComputedStyle(document.body).opacity).toBe("0.25")
+  })
+
+  it("keeps data attributes, dataset writes and style", () => {
+    document.documentElement.dataset.theme = "ink"
+    document.body.setAttribute("data-page", "home")
+    document.documentElement.style.colorScheme = "dark"
+    document.body.style.opacity = "0.5"
+    mount()
+    expect(document.documentElement.dataset.theme).toBe("ink")
+    expect(document.documentElement.getAttribute("data-theme")).toBe("ink")
+    expect(document.body.getAttribute("data-page")).toBe("home")
+    expect(document.documentElement.style.colorScheme).toBe("dark")
+    expect(getComputedStyle(document.body).opacity).toBe("0.5")
+  })
+
+  it("moves the live lists when a class is written to <html>", () => {
+    const dark = document.getElementsByClassName("dark")
+    expect(dark.length).toBe(0)
+    document.documentElement.classList.add("dark")
+    expect(dark.length).toBe(1)
+    expect(dark[0]).toBe(document.documentElement)
+    document.documentElement.classList.remove("dark")
+    expect(dark.length).toBe(0)
+  })
+
+  it("fires listeners added to <body> before render, with their options", () => {
+    const seen: string[] = []
+    document.body.addEventListener("keydown", (event) => seen.push(`bubble ${event.type}`))
+    document.body.addEventListener("keydown", (event) => seen.push(`capture ${event.type}`), { capture: true })
+    document.body.addEventListener("keydown", () => seen.push("once"), { once: true })
+    mount()
+    document.body.dispatchEvent(new Event("keydown", { bubbles: true }))
+    document.body.dispatchEvent(new Event("keydown", { bubbles: true }))
+    expect(seen).toEqual(["capture keydown", "bubble keydown", "once", "capture keydown", "bubble keydown"])
+  })
+
+  it("fires a keydown listener added to <body> before render on a key press", () => {
+    let pressed = 0
+    document.body.addEventListener("keydown", () => (pressed += 1))
+    let button: HTMLElement | undefined
+    const app = mount(() => (
+      <button ref={(element) => (button = element as unknown as HTMLElement)} style={{ width: 60, height: 24 }}>
+        Go
+      </button>
+    ))
+    button!.focus()
+    app.renderer.simulateKeystrokes("a")
+    expect(pressed).toBeGreaterThan(0)
+  })
+
+  it("tells a MutationObserver on <body> from before render about a child the app adds", async () => {
+    const records: Array<{ added: number; target: unknown }> = []
+    const observer = new MutationObserver((list) => {
+      for (const record of list) records.push({ added: record.addedNodes.length, target: record.target })
+    })
+    observer.observe(document.body, { childList: true })
+    document.body.setAttribute("data-x", "1")
+    mount()
+    await Promise.resolve()
+    observer.disconnect()
+    expect(records.length).toBeGreaterThan(0)
+    expect(records.every((record) => record.target === document.body)).toBe(true)
+    expect(records.reduce((sum, record) => sum + record.added, 0)).toBe(1)
+  })
+
+  it("tells a MutationObserver on <html> from before render about an attribute written after", async () => {
+    const names: string[] = []
+    const observer = new MutationObserver((list) => list.forEach((record) => names.push(String(record.attributeName))))
+    observer.observe(document.documentElement, { attributes: true })
+    mount()
+    document.documentElement.classList.add("wide")
+    await Promise.resolve()
+    observer.disconnect()
+    expect(names).toEqual(["class"])
+  })
+
+  it("draws a div appended to <body> before render, before the app's own nodes", () => {
+    const banner = document.createElement("div")
+    banner.id = "banner"
+    banner.style.width = "40px"
+    banner.style.height = "10px"
+    document.body.appendChild(banner)
+    let box: HTMLElement | undefined
+    const app = mount(() => <div ref={(element) => (box = element as unknown as HTMLElement)} style={{ width: 40, height: 20 }} />)
+    expect(banner.parentNode).toBe(document.body)
+    expect([...document.body.children]).toEqual([banner, box])
+    expect(banner.getBoundingClientRect().height).toBe(10)
+    expect(box!.getBoundingClientRect().top).toBe(10)
+    expect(document.elementFromPoint(5, 5)).toBe(banner)
+    banner.style.height = "30px"
+    app.renderer.flush()
+    expect(box!.getBoundingClientRect().top).toBe(30)
+  })
+
+  it("moves a node from before render into the app after it mounted", () => {
+    const portal = document.createElement("div")
+    document.body.appendChild(portal)
+    let box: HTMLElement | undefined
+    mount(() => <div ref={(element) => (box = element as unknown as HTMLElement)} style={{ width: 40, height: 20 }} />)
+    box!.appendChild(portal)
+    expect(portal.parentNode).toBe(box)
+    expect(portal.isConnected).toBe(true)
+  })
+
+  it("is empty-valued for getComputedStyle before render, as for any element in no window", () => {
+    const style = getComputedStyle(document.body)
+    expect(style.opacity).toBe("")
+  })
+
+  it("gives a second window its own document, with nothing of the first's", () => {
+    const style = document.createElement("style")
+    style.textContent = "body { opacity: 0.5 }"
+    document.head.appendChild(style)
+    document.body.setAttribute("data-first", "1")
+    mount()
+    const second = mount()
+    const other = documentOf(second.renderer)
+    expect(other).not.toBe(document)
+    expect(other.body).not.toBe(document.body)
+    expect(other.body.hasAttribute("data-first")).toBe(false)
+    expect(other.head.contains(style)).toBe(false)
+    expect(other.documentElement.parentNode).toBe(other)
+    expect(getComputedStyle(document.body).opacity).toBe("0.5")
+    expect(getComputedStyle(other.body).opacity).toBe("1")
+    expect(document.body.getAttribute("data-first")).toBe("1")
+  })
+
+  it("appends the imported sheets to head after what was written there before render", () => {
+    updateStyle("app.css", "body { opacity: 0.5 }")
+    const style = document.createElement("style")
+    style.textContent = "body { opacity: 0.25 }"
+    document.head.appendChild(style)
+    mount()
+    const sheets = [...document.head.children]
+    expect(sheets.length).toBe(2)
+    expect(sheets[0]).toBe(style)
+    expect(sheets[1].textContent).toBe("body { opacity: 0.5 }")
+    expect(getComputedStyle(document.body).opacity).toBe("0.5")
+  })
+
+  it("makes fresh elements after the last root unmounts, with nothing carried a second time", () => {
+    const first = document.documentElement
+    first.classList.add("dark")
+    const app = mount()
+    expect(document.documentElement).toBe(first)
+    app.unmount()
+    forget(app)
+    const second = document.documentElement
+    expect(second).not.toBe(first)
+    expect(second.isConnected).toBe(true)
+    expect(second.parentNode).toBe(document)
+    expect(second.hasAttribute("class")).toBe(false)
+    expect(first.isConnected).toBe(false)
+    second.classList.add("light")
+    mount()
+    expect(document.documentElement).toBe(second)
+    expect(document.documentElement.getAttribute("class")).toBe("light")
+  })
+})

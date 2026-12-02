@@ -55,6 +55,7 @@ import {
   styleFromCssText,
   syncMotionBindings,
   syncNativeviewListeners,
+  takePreRenderDocumentElements,
   unregisterEventHandlers,
   readTextControlSelection,
   UnmountedTextSelection,
@@ -99,9 +100,10 @@ import type {
   WebviewMethods,
 } from "@ghia/native/host"
 import type { DomEvent } from "@ghia/native/host"
+import type { HostPreRenderRoot } from "./pre-render-document.js"
 
 export type HostNode = HostElement | HostText
-export type HostParent = HostRoot | HostElement
+export type HostParent = HostRoot | HostPreRenderRoot | HostElement
 /** What a node is placed in: a parent of the renderer, or a fragment code holds nodes in. */
 export type HostContainer = HostParent | HostFragment
 export type HostPropertyValue =
@@ -173,6 +175,11 @@ export class HostRoot implements MotionBindingHost {
     return this.body.childList
   }
 
+  /** The `document` of the root's window, which `html`'s `parentNode` is. */
+  get document(): Document {
+    return documentOf(this.nativeRenderer)
+  }
+
   /**
    * Makes the `<html>`, `<head>` and `<body>` when there are none, or again for a root that was torn down and renders once more.
    * Not in the constructor: it queues `<html>`, which a root the renderer refuses must not have done.
@@ -222,20 +229,43 @@ export class HostRoot implements MotionBindingHost {
     }, "Releasing removed nodes failed")
   }
 
-  /** Built through the host machinery an app's elements go through, then mounted as the window's root. */
-  private mountDocumentElements(): { html: HostElement; head: HostElement; body: HostElement } {
-    const html = createHostElement(ROOT_ELEMENT_TYPES.html)
-    const head = createHostElement(ROOT_ELEMENT_TYPES.head)
-    const body = createHostElement(ROOT_ELEMENT_TYPES.body)
-    html.parent = this
-    for (const child of [head, body]) {
-      html.childList.push(child)
-      child.parent = html
-    }
-    mount(this, html)
-    this.mutations.setRoot(html.nativeId)
-    return { html, head, body }
+  /**
+   * Mounted as the window's root: the elements the document had before this root, with everything written
+   * into them, else new ones built through the host machinery an app's elements go through.
+   */
+  private mountDocumentElements(): HostDocumentElements {
+    const taken = takePreRenderDocumentElements(this.nativeRenderer, SOLID_ADAPTER)
+    const elements = taken === undefined ? createDocumentElements(this) : hostDocumentElements(taken)
+    elements.html.parent = this
+    mount(this, elements.html)
+    this.mutations.setRoot(elements.html.nativeId)
+    return elements
   }
+}
+
+/** The name Solid registers its node factory under, and the name its pre-render document elements are taken by. */
+export const SOLID_ADAPTER = "solid"
+
+export type HostDocumentElements = { html: HostElement; head: HostElement; body: HostElement }
+
+/** An `<html>` with its `<head>` and `<body>`, linked under `parent` and mounted by nobody. */
+export function createDocumentElements(parent: HostRoot | HostPreRenderRoot): HostDocumentElements {
+  const html = createHostElement(ROOT_ELEMENT_TYPES.html)
+  const head = createHostElement(ROOT_ELEMENT_TYPES.head)
+  const body = createHostElement(ROOT_ELEMENT_TYPES.body)
+  html.parent = parent
+  for (const child of [head, body]) {
+    html.childList.push(child)
+    child.parent = html
+  }
+  return { html, head, body }
+}
+
+function hostDocumentElements(elements: { html: object; head: object; body: object }): HostDocumentElements {
+  if (!isHostElement(elements.html) || !isHostElement(elements.head) || !isHostElement(elements.body)) {
+    throw new Error("The document's pre-render elements were not made by the Solid adapter")
+  }
+  return { html: elements.html, head: elements.head, body: elements.body }
 }
 
 /** `Symbol.for`, so a node built by a second copy of this module is still one. */
@@ -652,7 +682,7 @@ export class HostFragment extends DocumentFragment {
 function parentNodeOf(node: HostNode): HostElement | HostFragment | Document | null {
   const parent = node.parent
   if (parent === null) return null
-  return parent.kind === "root" ? documentOf(parent.nativeRenderer) : parent
+  return parent.kind === "root" ? parent.document : parent
 }
 
 class ElementDomBinding implements ElementBinding {
@@ -1156,7 +1186,7 @@ function retireNode(node: HostNode): void {
  * Whether `node`, or a node under it, was mounted by a root other than `target`: mounting it there
  * would throw after the tree was changed. A mounted node's subtree is in its own root already.
  */
-function belongsToOtherRoot(node: HostNode, target: HostRoot): boolean {
+function belongsToOtherRoot(node: HostNode, target: HostRoot | HostPreRenderRoot): boolean {
   if (node.root !== null && node.root !== target) return true
   if (node.mounted || node.kind !== "element") return false
   return node.childList.some((child) => belongsToOtherRoot(child, target))
@@ -1167,13 +1197,13 @@ function belongsToOtherRoot(node: HostNode, target: HostRoot): boolean {
  * which holds for a parent that code took out of the document this turn and native has not yet
  * released; else the root of the tree it is in.
  */
-function crossRootTarget(parent: HostNode): HostRoot | null {
+function crossRootTarget(parent: HostNode): HostRoot | HostPreRenderRoot | null {
   return parent.mounted ? parent.root : treeRoot(parent)
 }
 
 /** The root whose tree `node` is in, or `null` for a node that is in none. */
-function treeRoot(node: HostNode): HostRoot | null {
-  let current: HostNode | HostRoot | HostFragment = node
+function treeRoot(node: HostNode): HostRoot | HostPreRenderRoot | null {
+  let current: HostNode | HostRoot | HostPreRenderRoot | HostFragment = node
   while (current.kind !== "root") {
     if (current.parent === null) return null
     current = current.parent

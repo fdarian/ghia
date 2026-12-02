@@ -22,15 +22,13 @@ import type {
   RootEventHandlers,
 } from "@ghia/native/host"
 import {
-  createHostElement,
-  createHostText,
-  HostFragment,
   HostRoot,
   isHostElement,
   removeHostNode,
   type HostElement,
   type HostNode,
 } from "./host.js"
+import { solidNodeFactory } from "./pre-render-document.js"
 import { universalRender } from "./universal.js"
 import { reportUncaughtError } from "./uncaught-error.js"
 
@@ -71,7 +69,7 @@ const elementMounters = new WeakMap<HostRoot, (element: HostElement, code: () =>
  * disposes it and removes what it rendered; the window's root disposes it too when it unmounts.
  */
 export function renderIntoElement(code: () => JSX.Element, element: Element): () => void {
-  // A stand-in element (the body of a closed window) or another adapter's element is no host element: it has no window to mount in.
+  // The body a document had before any root, the body of a closed window and another adapter's element have no window to mount in.
   if (isHostElement(element) && element.mounted && element.root !== null) {
     const mount = elementMounters.get(element.root)
     if (mount !== undefined) return mount(element, code)
@@ -180,7 +178,7 @@ export function createRoot(
       renderer,
       (id) => container.elements.get(id),
       () => ({ html: container.html, head: container.head, body: container.body }),
-      { createElement: createHostElement, createTextNode: createHostText, createDocumentFragment: () => new HostFragment() }
+      solidNodeFactory
     )
     // Sent on every attach, so a remount without the option restores the default.
     mutations.setKeyboardFocusDim(rootHandlers.keyboardFocusDim !== false)
