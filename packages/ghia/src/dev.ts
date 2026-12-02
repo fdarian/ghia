@@ -40,8 +40,9 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
   let worker: Worker | undefined
   let closed: Promise<void> | undefined
   const close = () => {
+    // Before the server closes, so a failing close cannot leave `fetch` pointing at a dead server.
+    uninstallDevFetch()
     closed ??= Promise.all([worker?.terminate(), server.close()]).then(() => {
-      uninstallDevFetch()
       Reflect.deleteProperty(globalThis, SERVER_PORT_SLOT)
     })
     return closed

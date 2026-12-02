@@ -106,6 +106,21 @@ describe("dev()", () => {
   )
 
   test(
+    "puts globalThis.fetch back when it closes",
+    async () => {
+      const before = globalThis.fetch
+      const handle = await dev({ root: appDir })
+      try {
+        expect(globalThis.fetch).not.toBe(before)
+      } finally {
+        await handle.close()
+      }
+      expect(globalThis.fetch).toBe(before)
+    },
+    TIMEOUT_MS
+  )
+
+  test(
     "runs the entry it is given, resolved against the root, over the plugin's",
     async () => {
       const log = spyOn(console, "log")

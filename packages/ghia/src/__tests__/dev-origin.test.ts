@@ -15,8 +15,12 @@ describe("the dev fetch", () => {
   let server: ViteDevServer
   let uninstall: (() => void) | undefined
   const originalFetch = globalThis.fetch
+  let streamEnded = false
+  let hangClosed = false
 
   beforeEach(async () => {
+    streamEnded = false
+    hangClosed = false
     mkdirSync(SCRATCH_ROOT, { recursive: true })
     root = mkdtempSync(join(SCRATCH_ROOT, "dev-fetch-"))
     writeFileSync(join(root, "note.txt"), "static note")
@@ -51,6 +55,49 @@ describe("the dev fetch", () => {
               response.end()
             })
             devServer.middlewares.use("/slow", () => {})
+            devServer.middlewares.use("/created", (request, response) => {
+              response.statusCode = 201
+              response.setHeader("X-Accept", request.headers.accept ?? "")
+              response.setHeader("X-Sec-Fetch-Mode", String(request.headers["sec-fetch-mode"]))
+              response.end("made")
+            })
+            devServer.middlewares.use("/body-parser", (request, response) => {
+              const hasBody = request.headers["transfer-encoding"] !== undefined || request.headers["content-length"] !== undefined
+              const chunks: Buffer[] = []
+              request.on("data", (chunk: Buffer) => chunks.push(chunk))
+              request.on("end", () => {
+                const text = Buffer.concat(chunks).toString()
+                response.end(JSON.stringify({ hasBody, length: request.headers["content-length"], parsed: hasBody && text !== "" ? JSON.parse(text) : null }))
+              })
+            })
+            devServer.middlewares.use("/redirect", (request, response) => {
+              const kind = request.url?.slice(1) ?? ""
+              if (kind === "loop") {
+                response.writeHead(302, { Location: "/redirect/loop" })
+              } else if (kind === "external") {
+                response.writeHead(302, { Location: "http://other.test/landed" })
+              } else if (kind === "303" || kind === "301" || kind === "307") {
+                response.writeHead(Number(kind), { Location: "/echo/landed?from=" + kind })
+              } else {
+                response.writeHead(302, { Location: "/echo/landed" })
+              }
+              response.end("moved")
+            })
+            devServer.middlewares.use("/sse", (_request, response) => {
+              response.writeHead(200, { "Content-Type": "text/event-stream" })
+              response.write("data: one\n\n")
+              setTimeout(() => {
+                response.end("data: two\n\n")
+                streamEnded = true
+              }, 400)
+            })
+            devServer.middlewares.use("/hang", (_request, response) => {
+              response.writeHead(200, { "Content-Type": "text/plain" })
+              response.write("first")
+              response.on("close", () => {
+                hangClosed = true
+              })
+            })
           },
         },
       ],
@@ -116,6 +163,112 @@ describe("the dev fetch", () => {
     await expect(fetch("/slow", { signal: AbortSignal.abort(new Error("already")) })).rejects.toThrow("already")
   })
 
+  test("gives a request what a browser's fetch sends", async () => {
+    const response = await fetch("/created")
+    expect(response.status).toBe(201)
+    expect(response.statusText).toBe("Created")
+    expect(response.headers.get("x-accept")).toBe("*/*")
+    expect(response.headers.get("x-sec-fetch-mode")).toBe("cors")
+    expect((await fetch("/created", { headers: { accept: "text/css" } })).headers.get("x-accept")).toBe("text/css")
+  })
+
+  test("sets content-length when there is a body, so a body parser reads it", async () => {
+    const posted = await (await fetch("/body-parser", { method: "POST", body: JSON.stringify({ a: 1 }), headers: { "content-type": "application/json" } })).json()
+    expect(posted).toEqual({ hasBody: true, length: "7", parsed: { a: 1 } })
+    const empty = await (await fetch("/body-parser", { method: "POST", body: "" })).json()
+    expect(empty).toEqual({ hasBody: true, length: "0", parsed: null })
+    const none = await (await fetch("/body-parser")).json()
+    expect(none).toEqual({ hasBody: false, parsed: null })
+    const set = await (await fetch("/body-parser", { method: "POST", body: "{}", headers: { "content-length": "2" } })).json()
+    expect(set.length).toBe("2")
+  })
+
+  test("follows a redirect of the same origin and reports the final URL", async () => {
+    const response = await fetch("/redirect/302")
+    expect(response.status).toBe(201)
+    expect(response.url).toBe("http://localhost/echo/landed")
+    expect(response.redirected).toBe(true)
+    expect(response.headers.get("x-method")).toBe("GET")
+    const direct = await fetch("/echo/direct", { method: "PUT", body: "x" })
+    expect(direct.redirected).toBe(false)
+    expect(direct.url).toBe("http://localhost/echo/direct")
+  })
+
+  test("switches to GET without a body for 303 and for a 301 of a POST, and keeps the method and body for 307", async () => {
+    const see = await fetch("/redirect/303", { method: "PUT", body: "payload" })
+    expect(see.headers.get("x-method")).toBe("GET")
+    expect(await see.text()).toBe("")
+    const moved = await fetch("/redirect/301", { method: "POST", body: "payload" })
+    expect(moved.headers.get("x-method")).toBe("GET")
+    expect(await moved.text()).toBe("")
+    const kept = await fetch("/redirect/307", { method: "POST", body: "payload" })
+    expect(kept.headers.get("x-method")).toBe("POST")
+    expect(kept.headers.get("x-url")).toBe("/landed?from=307")
+    expect(await kept.text()).toBe("payload")
+  })
+
+  test("returns the redirect for redirect manual and throws a TypeError for redirect error", async () => {
+    const manual = await fetch("/redirect/302", { redirect: "manual" })
+    expect(manual.status).toBe(302)
+    expect(manual.headers.get("location")).toBe("/echo/landed")
+    expect(manual.redirected).toBe(false)
+    await expect(fetch("/redirect/302", { redirect: "error" })).rejects.toBeInstanceOf(TypeError)
+  })
+
+  test("stops after 20 redirects", async () => {
+    await expect(fetch("/redirect/loop")).rejects.toBeInstanceOf(TypeError)
+  })
+
+  test("sends a redirect to another origin to the fetch that was installed before", async () => {
+    uninstall?.()
+    const seen: unknown[][] = []
+    const stub = Object.assign(async (...args: unknown[]) => (seen.push(args), new Response("elsewhere")), originalFetch)
+    globalThis.fetch = stub as typeof fetch
+    uninstall = installDevFetch(server)
+
+    const response = await fetch("/redirect/external", { headers: { authorization: "secret", "x-keep": "1" } })
+    expect(await response.text()).toBe("elsewhere")
+    expect(response.redirected).toBe(true)
+    expect(seen[0]?.[0]).toBe("http://other.test/landed")
+    const init = seen[0]?.[1] as { method: string; headers: Headers }
+    expect(init.method).toBe("GET")
+    expect(init.headers.get("authorization")).toBeNull()
+    expect(init.headers.get("x-keep")).toBe("1")
+  })
+
+  test("streams a body that is still being written", async () => {
+    const response = await fetch("/sse")
+    expect(response.headers.get("content-type")).toBe("text/event-stream")
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    const first = await reader.read()
+    expect(decoder.decode(first.value)).toBe("data: one\n\n")
+    expect(streamEnded).toBe(false)
+    const second = await reader.read()
+    expect(decoder.decode(second.value)).toBe("data: two\n\n")
+    expect((await reader.read()).done).toBe(true)
+    expect(streamEnded).toBe(true)
+  })
+
+  test("errors the stream and stops the response when the signal aborts mid-stream", async () => {
+    const controller = new AbortController()
+    const response = await fetch("/hang", { signal: controller.signal })
+    const reader = response.body!.getReader()
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("first")
+    const next = reader.read()
+    controller.abort(new Error("enough"))
+    await expect(next).rejects.toThrow("enough")
+    await Bun.sleep(20)
+    expect(hangClosed).toBe(true)
+  })
+
+  test("stops the response when the body is cancelled", async () => {
+    const response = await fetch("/hang")
+    await response.body!.cancel()
+    await Bun.sleep(20)
+    expect(hangClosed).toBe(true)
+  })
+
   test("leaves another origin to the fetch that was installed before, and restores it", async () => {
     uninstall?.()
     const seen: unknown[][] = []
@@ -131,6 +284,71 @@ describe("the dev fetch", () => {
     uninstall()
     uninstall = undefined
     expect(globalThis.fetch).toBe(stub as typeof fetch)
+  })
+})
+
+describe("the dev fetch in front of server.proxy", () => {
+  const originalFetch = globalThis.fetch
+  let root: string
+  let server: ViteDevServer
+  let uninstall: (() => void) | undefined
+  let backend: ReturnType<typeof Bun.serve> | undefined
+
+  async function start(target: string) {
+    Object.defineProperty(globalThis, "location", { value: new URL("http://localhost/"), configurable: true })
+    server = await createServer({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      appType: "custom",
+      server: { middlewareMode: true, ws: false, proxy: { "/api": { target, changeOrigin: true, xfwd: true } } },
+    })
+    uninstall = installDevFetch(server)
+  }
+
+  beforeEach(() => {
+    mkdirSync(SCRATCH_ROOT, { recursive: true })
+    root = mkdtempSync(join(SCRATCH_ROOT, "dev-proxy-"))
+  })
+
+  afterEach(async () => {
+    uninstall?.()
+    uninstall = undefined
+    await server?.close()
+    await backend?.stop(true)
+    backend = undefined
+    Reflect.deleteProperty(globalThis, "location")
+    globalThis.fetch = originalFetch
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  test("passes a backend's answer through", async () => {
+    backend = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        return new Response(JSON.stringify({ method: request.method, forwardedFor: request.headers.get("x-forwarded-for"), body: await request.text() }), {
+          status: 201,
+          statusText: "Created",
+          headers: { "content-type": "application/json", "x-backend": "yes" },
+        })
+      },
+    })
+    await start(`http://127.0.0.1:${backend.port}`)
+    const response = await fetch("/api/things", { method: "POST", body: "hello" })
+    expect(response.status).toBe(201)
+    expect(response.statusText).toBe("Created")
+    expect(response.headers.get("x-backend")).toBe("yes")
+    expect(await response.json()).toEqual({ method: "POST", forwardedFor: "127.0.0.1", body: "hello" })
+  })
+
+  test("answers 502 when the backend is down", async () => {
+    backend = Bun.serve({ port: 0, fetch: () => new Response("up") })
+    const port = backend.port
+    await backend.stop(true)
+    backend = undefined
+    await start(`http://127.0.0.1:${port}`)
+    const response = await fetch("/api/things")
+    expect(response.status).toBe(502)
   })
 })
 

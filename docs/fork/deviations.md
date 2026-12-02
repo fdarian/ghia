@@ -507,6 +507,10 @@ How sheets work is in [stylesheets.md](stylesheets.md); the behaviour is in [ref
 - **The first window's `dispatchEvent` is the runtime's.** `window.dispatchEvent` reaches the listeners both targets hold (every
   listener is added to both), while `dispatchEvent` of a window `window.open` made walks that window's target only.
 
+### The dev fetch of `ghia dev`
+
+- **The dev fetch of `ghia dev` is the middlewares called in process, not a browser's network stack.** `fetch` of a URL on the origin of `location` ([Dev origin](web-renderer.md#dev-origin)) has no CORS or preflight (the request is always same-origin), no HTTP cache (`cache` and `If-None-Match` handling are the middleware's own), no cookie jar (a `Set-Cookie` is in `response.headers.getSetCookie()` and nothing stores it or sends it back; `credentials` is ignored), no `Referer`, `Origin` or `User-Agent` header, and no `keepalive`, `priority`, `integrity` or `referrerPolicy`. A streamed request body is read whole before the middlewares run, so a middleware sees the complete body at once. The response is an ordinary `Response` and not an opaque or CORS-filtered one: `redirect: "manual"` gives the redirect response itself, not an opaque-redirect, and all headers are readable. A redirect to another origin is made by the original `fetch`, which does not know the dev origin, so a chain that comes back to it goes to the network. A middleware that calls `request.socket.destroy()` or destroys the response before it sent a head gives a network-error `TypeError`, with no status; after the head the body stream errors.
+
 ### Window placement and displays, from Electron
 
 - **The test renderer ignores `x` / `y`.** Its window stays offscreen (origin -10000), so the options are forced to `None`.
