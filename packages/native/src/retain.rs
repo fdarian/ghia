@@ -3025,6 +3025,11 @@ impl Retain {
         Some(rows.into_iter().collect())
     }
 
+    /// Whether an element that runs (a transition, a keyframe, a clock) is in the patch root or unit `root` of the last frame built whole.
+    pub(crate) fn root_runs(&self, tree: &crate::retained_tree::RetainedTree, root: u64) -> bool {
+        self.dynamic.keys().any(|&id| !self.sleeps(id) && self.root_holding(tree, id) == Some(root))
+    }
+
     /// Whether the last frame built whole has the element `id` as an anchor.
     pub(crate) fn is_anchor(&self, id: u64) -> bool {
         self.plan.anchor_ids.contains(&id)
