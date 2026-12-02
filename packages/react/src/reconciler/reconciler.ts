@@ -215,19 +215,21 @@ function createWindowRoot(
     (run) => flushSync(run),
     (event) => restoreControlledState(gpuixContainer, event)
   )
+  // Before the document's elements are mounted: they may hold a `<style>`, whose first mount opens the attribute gate
+  // and backfills the attributes of the elements mounted before it.
+  batchedRenderer.setElementSource({
+    forEachElement(visit) {
+      for (const instance of documentless.instances.values()) {
+        visit(instance.nativeId, instance.elementType, livePropEntries(instance))
+      }
+    },
+  })
   try {
     gpuixContainer = installDocumentElements(documentless)
   } catch (error) {
     detachRoot(renderer, documentless as Container)
     throw error
   }
-  batchedRenderer.setElementSource({
-    forEachElement(visit) {
-      for (const instance of gpuixContainer.instances.values()) {
-        visit(instance.nativeId, instance.elementType, livePropEntries(instance))
-      }
-    },
-  })
   // Sent on every root, so a remount without the option restores the default.
   batchedRenderer.setKeyboardFocusDim(rootEventHandlers.keyboardFocusDim !== false)
   const windowKeyEventId = gpuixContainer.windowKeyEventId

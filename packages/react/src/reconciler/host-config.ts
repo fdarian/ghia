@@ -13,7 +13,6 @@ import {
   createWebviewMethods,
   eventTypesWithOverrides,
   isReservedProp,
-  ROOT_ELEMENT_TYPES,
   sameMutationValue,
   serializeCustomProp,
   applyWrittenInputState,
@@ -31,6 +30,7 @@ import {
   setTextControlSelectionRange,
   splitMotionStyle,
   syncNativeviewListeners,
+  takePreRenderDocumentElements,
   writePopoverAttribute,
 } from "@ghia/native/host"
 
@@ -74,17 +74,22 @@ import type {
 } from "../types/host.js"
 import { syncMotionBindings } from "./motion-bindings.js"
 import { listenersOf, unregisterEventHandlers } from "./event-registry.js"
+import { bindSubtree, createDocumentElements } from "./container-binding.js"
 import { insertDomNode } from "./dom-mutation.js"
+import { REACT_ADAPTER } from "./pre-render-document.js"
 import {
+  boundContainer,
   containerFor,
   createHostElement,
   createHostText,
   isInTree,
+  isHostInstance,
   linkChild,
   livePropEntries,
   liveStyleOf,
   propOf,
   stateFor,
+  UNBOUND_NATIVE_ID,
   unlinkChild,
   type HostNode,
   type HostNodeState,
@@ -96,7 +101,7 @@ let currentUpdatePriority = NoEventPriority
 function attachHostMethods(instance: Instance): PublicInstance {
   const state = stateFor(instance)
   if (!state.typeMembersAttached) {
-    attachTypeMembers(instance, state.container)
+    attachTypeMembers(instance, boundContainer(state))
     state.typeMembersAttached = true
   }
   return instance as PublicInstance
@@ -161,7 +166,7 @@ function attachTextControlMethods(control: TextControlInstance, container: Conta
 
 export function adopt(parent: Instance | undefined, child: Instance | TextInstance): void {
   if (!("elementType" in child)) return
-  if (parent) child.parentId = parent.nativeId
+  if (parent !== undefined && parent.nativeId !== UNBOUND_NATIVE_ID) child.parentId = parent.nativeId
   else delete child.parentId
 }
 
@@ -267,7 +272,7 @@ const NO_STYLE = {}
 /** Sends the live style of an element that has a native element, unless native has it already. */
 export function sendLiveStyle(instance: Instance, state: HostNodeState): void {
   const style = liveStyleOf(instance)
-  if (state.sent.writesStyle(style)) state.container.renderer.setStyle(instance.nativeId, style, state.sent.styleJson)
+  if (state.sent.writesStyle(style)) boundContainer(state).renderer.setStyle(instance.nativeId, style, state.sent.styleJson)
 }
 
 /**
@@ -323,14 +328,15 @@ export function materialize(node: HostNode): ReturnType<typeof stateFor> {
   const state = stateFor(node)
   if (state.mounted) return state
 
-  const renderer = state.container.renderer
+  const container = boundContainer(state)
+  const renderer = container.renderer
   if ("elementType" in node) {
     renderer.createElement(node.nativeId, node.elementType)
-    state.container.instances.set(node.nativeId, node)
+    container.instances.set(node.nativeId, node)
     state.sent.reset()
     sendLiveStyle(node, state)
-    syncMotionBindings(state.container, node.nativeId, node.props.style, node.elementType)
-    syncEventListeners(state.container, node)
+    syncMotionBindings(container, node.nativeId, node.props.style, node.elementType)
+    syncEventListeners(container, node)
     const liveProps = livePropEntries(node)
     syncCustomProps(renderer, node.nativeId, node.elementType, liveProps)
     syncAttributes(renderer, node.nativeId, node.elementType, liveProps)
@@ -375,23 +381,22 @@ export function publicInstanceById(container: Container, id: number): PublicInst
 }
 
 /**
- * Makes the window's `<html>`, `<head>` and `<body>` as React makes an element and mounts them as the
- * native root, so a root's content and a portal into `document.body` go through the same
- * `body`. `base` is the container before it has them.
+ * Mounts the window's `<html>`, `<head>` and `<body>` as the native root, so a root's content and a
+ * portal into `document.body` go through the same `body`. They are the ones the document had before
+ * this root, with everything written into them, else new ones. `base` is the container before it has them.
  */
 export function installDocumentElements(base: Omit<Container, "html" | "head" | "body">): Container {
   // `html`, `head` and `body` are assigned below, before anything reads them.
   const container = base as Container
-  const html = createHostElement(nextId(container), ROOT_ELEMENT_TYPES.html, {}, container)
-  const head = createHostElement(nextId(container), ROOT_ELEMENT_TYPES.head, {}, container)
-  const body = createHostElement(nextId(container), ROOT_ELEMENT_TYPES.body, {}, container)
+  const taken = takePreRenderDocumentElements(container.nativeRenderer, REACT_ADAPTER)
+  const elements = taken === undefined ? createDocumentElements(null) : hostDocumentElements(taken)
+  bindSubtree(container, elements.html)
+  const html = elements.html
+  const head = elements.head
+  const body = elements.body
   container.html = html
   container.head = head
   container.body = body
-  for (const child of [head, body]) {
-    adopt(html, child)
-    linkChild(html, child)
-  }
   materialize(html)
   materialize(head)
   materialize(body)
@@ -399,6 +404,13 @@ export function installDocumentElements(base: Omit<Container, "html" | "head" | 
   container.renderer.appendChild(html.nativeId, body.nativeId)
   container.renderer.setRoot(html.nativeId)
   return container
+}
+
+function hostDocumentElements(elements: { html: object; head: object; body: object }): { html: Instance; head: Instance; body: Instance } {
+  if (!isHostInstance(elements.html) || !isHostInstance(elements.head) || !isHostInstance(elements.body)) {
+    throw new Error("The document's pre-render elements were not made by the React adapter")
+  }
+  return { html: elements.html, head: elements.head, body: elements.body }
 }
 
 /** Destroys `<html>` and, with it, `<head>` and `<body>`, once the app's nodes are out of them. */
@@ -420,7 +432,7 @@ const portalContainers = new WeakMap<Instance, Container>()
 export function portalContainerFor(target: Instance): Container {
   let container = portalContainers.get(target)
   if (!container) {
-    container = Object.assign(Object.create(stateFor(target).container) as Container, {
+    container = Object.assign(Object.create(boundContainer(stateFor(target))) as Container, {
       portalTarget: target,
     })
     portalContainers.set(target, container)
@@ -472,7 +484,7 @@ function adoptProps(
 
 function applyUpdate(instance: Instance, oldProps: Props, newProps: Props): void {
   const state = stateFor(instance)
-  const container = state.container
+  const container = boundContainer(state)
   // `commitUpdate` runs for every host element whose props object is new,
   // which is every element a parent re-rendered. Most of those did not change
   // their style, so send it only when it did.
@@ -545,7 +557,7 @@ export const hostConfig = {
     materialize(child)
     adopt(parent, child)
     linkChild(parent, child)
-    parentState.container.renderer.appendChild(parent.nativeId, child.nativeId)
+    boundContainer(parentState).renderer.appendChild(parent.nativeId, child.nativeId)
   },
 
   // React only calls this from the deletion path, never to move a node, so the
@@ -568,7 +580,7 @@ export const hostConfig = {
     materialize(child)
     adopt(parent, child)
     linkChild(parent, child, beforeChild)
-    parentState.container.renderer.insertBefore(parent.nativeId, child.nativeId, beforeChild.nativeId)
+    boundContainer(parentState).renderer.insertBefore(parent.nativeId, child.nativeId, beforeChild.nativeId)
   },
 
   // The children of a window's root and of a portal share their target, `body` or the

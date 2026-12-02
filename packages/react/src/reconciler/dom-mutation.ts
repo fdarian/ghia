@@ -17,9 +17,11 @@ import {
 } from "@ghia/native/host"
 import type { DomNodeFactory, StyleDesc, Text } from "@ghia/native/host"
 import type { Container, ElementType, Instance, TextInstance } from "../types/host.js"
-import { adopt, assertPlacement, markUnmounted, materialize, nextId, sendLiveStyle } from "./host-config.js"
+import { adopt, assertPlacement, markUnmounted, materialize, sendLiveStyle } from "./host-config.js"
+import { bindSubtree, idIn } from "./container-binding.js"
 import {
-  containerFor,
+  boundContainer,
+  containerOf,
   createHostElement,
   createHostFragment,
   createHostText,
@@ -48,6 +50,7 @@ function detachedOf(container: Container): Set<HostNode> {
   return created
 }
 
+/** What makes the nodes of `document.createElement` for a root's window; before a root, the nodes are made with no window (`pre-render-document.ts`). */
 export function createDomFactory(container: Container): DomNodeFactory {
   return {
     createElement: (type) => createDomElement(container, type),
@@ -56,20 +59,24 @@ export function createDomFactory(container: Container): DomNodeFactory {
   }
 }
 
-export function createDomElement(container: Container, type: string): Instance {
-  return createHostElement(nextId(container), type as ElementType, {}, container)
+export function createDomElement(container: Container | null, type: string): Instance {
+  return createHostElement(idIn(container), type as ElementType, {}, container)
 }
 
-export function createDomFragment(container: Container): HostFragment {
-  return createHostFragment(nextId(container), container)
+export function createDomFragment(container: Container | null): HostFragment {
+  return createHostFragment(idIn(container), container)
 }
 
-export function createDomText(container: Container, data: string): TextInstance {
-  return createHostText(nextId(container), data, container)
+export function createDomText(container: Container | null, data: string): TextInstance {
+  return createHostText(idIn(container), data, container)
 }
 
+/** A node that has no window yet fits any window: it belongs to the first one it is placed in. */
 export function assertSameWindow(parent: HostParent, child: HostNode): void {
-  if (containerFor(child).nativeRenderer !== stateFor(parent).container.nativeRenderer) throw crossRootError()
+  const parentContainer = containerOf(parent)
+  const childContainer = containerOf(child)
+  if (parentContainer === null || childContainer === null) return
+  if (childContainer.nativeRenderer !== parentContainer.nativeRenderer) throw crossRootError()
 }
 
 /**
@@ -79,10 +86,10 @@ export function assertSameWindow(parent: HostParent, child: HostNode): void {
 export function insertDomNode(parent: HostParent, child: HostNode, before: HostNode | null): void {
   assertSameWindow(parent, child)
   const parentState = stateFor(parent)
-  const container = parentState.container
   // A fragment takes anything: the placement is checked where its children end up.
   const element = parent instanceof DocumentFragment ? undefined : parent
   if (element !== undefined) assertPlacement(element, child)
+  if (parentState.container !== null) bindSubtree(parentState.container, child)
   adopt(element, child)
   linkChild(parent, child, before ?? undefined)
   if (!parentState.mounted) {
@@ -91,6 +98,7 @@ export function insertDomNode(parent: HostParent, child: HostNode, before: HostN
     retire(child)
     return
   }
+  const container = boundContainer(parentState)
   materialize(child)
   detachedOf(container).delete(child)
   if (before === null) container.renderer.appendChild(parent.nativeId, child.nativeId)
@@ -110,7 +118,7 @@ export function removeDomNode(parent: HostParent, child: HostNode): void {
 function retire(node: HostNode): void {
   const state = stateFor(node)
   if (!state.mounted) return
-  const container = state.container
+  const container = boundContainer(state)
   detachedOf(container).add(node)
   // Native is told now: a layout read before the flush must not lay out what the DOM took out.
   container.renderer.detachChild(node.nativeId)
@@ -131,7 +139,7 @@ export function releaseDetachedNodes(container: Container): void {
     try {
       markUnmounted(node)
     } finally {
-      state.container.renderer.destroyElement(node.nativeId)
+      boundContainer(state).renderer.destroyElement(node.nativeId)
     }
   }, "Releasing detached nodes failed")
 }
@@ -142,7 +150,7 @@ export function setDomTextData(text: TextInstance, data: string): void {
   text.text = data
   queueCharacterDataMutation(text, previous)
   const state = stateFor(text)
-  if (state.mounted) state.container.renderer.setText(text.nativeId, data)
+  if (state.mounted) boundContainer(state).renderer.setText(text.nativeId, data)
 }
 
 /**
@@ -162,7 +170,7 @@ export function setDomStyle(instance: Instance, next: StyleDesc): void {
   // A burst of writes (a drag writing the transform on every pointer move) is one `setStyle` for the next flush.
   // The element may have been released, or React may have sent this style, by the time the flush runs it.
   if (state.mounted) {
-    state.container.renderer.deferWrite(instance, () => {
+    boundContainer(state).renderer.deferWrite(instance, () => {
       if (state.mounted) sendLiveStyle(instance, state)
     })
   }
@@ -181,15 +189,15 @@ export function setDomProp(instance: Instance, name: string, value: string | num
     bumpTreeVersion()
   }
   if (state.mounted && forwardsCustomProp(instance.elementType, name)) {
-    state.container.renderer.setCustomProp(instance.nativeId, name, serializeCustomProp(name, value))
+    boundContainer(state).renderer.setCustomProp(instance.nativeId, name, serializeCustomProp(name, value))
   }
   if (state.mounted) {
     // The attribute store natively reads is the one a framework prop writes, so a code write goes there too.
     for (const [attribute, text] of attributesWritten(instance.elementType, name, value, (prop) => propOf(instance, prop))) {
-      state.container.renderer.setAttribute(instance.nativeId, attribute, text)
+      boundContainer(state).renderer.setAttribute(instance.nativeId, attribute, text)
     }
   }
   // A write from code is applied before the call returns: `setAttribute` reads the element's state at once.
-  if (state.mounted) state.container.renderer.flushMutations()
+  if (state.mounted) boundContainer(state).renderer.flushMutations()
 }
 

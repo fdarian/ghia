@@ -24,6 +24,7 @@ import {
   queueChildListMutation,
   readBoundingClientRect,
   splitMotionStyle,
+  toBoundingClientRect,
   isSvgType,
   SVGElement,
   Text,
@@ -31,6 +32,7 @@ import {
 import type {
   AnimateOptions,
   BoundingClientRect,
+  Document,
   Element,
   ElementBinding,
   ElementMethods,
@@ -56,7 +58,7 @@ export type HostNode = Instance | TextInstance
  * is never mounted, and is not a `HostNode`: the reconciler never places or renders one.
  */
 export class HostFragment extends DocumentFragment {
-  constructor(readonly nativeId: number) {
+  constructor(public nativeId: number) {
     super()
   }
 
@@ -72,7 +74,13 @@ export class HostFragment extends DocumentFragment {
 export type HostParent = Instance | HostFragment
 
 export interface HostNodeState {
-  container: Container
+  /**
+   * The window the node belongs to, from the moment it is made through a root, or, for a node the
+   * pre-render document made, from the moment it is placed under a node of a window or mounted. `null` before.
+   */
+  container: Container | null
+  /** Set on the `<html>` the document made before any root: the document it is in, until a root mounts it. */
+  preRenderDocument: Document | null
   mounted: boolean
   /** The style native holds for the element, so a write of the same live style queues nothing. Reset when the native element is made. */
   readonly sent: SentWrites
@@ -111,13 +119,24 @@ export function isHostInstance(value: unknown): value is Instance {
   return typeof value === "object" && value !== null && "elementType" in value && hostNodeStates.has(value as HostNode)
 }
 
-export function containerFor(node: HostNode): Container {
+/** The window a node is in, for code that has one: a node not placed in a window yet has none. */
+export function containerFor(node: HostNode | HostFragment): Container {
+  return boundContainer(stateFor(node))
+}
+
+export function containerOf(node: HostNode | HostFragment): Container | null {
   return stateFor(node).container
 }
 
-function createState(container: Container): HostNodeState {
+export function boundContainer(state: HostNodeState): Container {
+  if (state.container === null) throw new Error("The node has no window yet: it was made before the first root and no root has mounted it")
+  return state.container
+}
+
+function createState(container: Container | null): HostNodeState {
   return {
     container,
+    preRenderDocument: null,
     mounted: false,
     sent: new SentWrites(),
     parent: null,
@@ -164,7 +183,7 @@ class ReactHostElement extends HTMLElement implements Instance {
   declare parentId?: number
 
   constructor(
-    readonly nativeId: number,
+    public nativeId: number,
     readonly elementType: ElementType,
     public props: Props
   ) {
@@ -211,23 +230,24 @@ class ReactHostElement extends HTMLElement implements Instance {
   }
 
   blur(): void {
-    blurHostElement(containerFor(this).nativeRenderer, this.nativeId)
+    blurHostElement(containerOf(this)?.nativeRenderer, this.nativeId)
   }
 
   getBoundingClientRect(): BoundingClientRect {
-    return readBoundingClientRect(containerFor(this).nativeRenderer, this.nativeId)
+    const container = containerOf(this)
+    return container === null ? toBoundingClientRect(null) : readBoundingClientRect(container.nativeRenderer, this.nativeId)
   }
 
   [HOST_BINDING](): HostBinding | undefined {
     const state = stateFor(this)
     return state.mounted
-      ? { renderer: state.container.nativeRenderer, mutations: state.container.renderer }
+      ? { renderer: boundContainer(state).nativeRenderer, mutations: boundContainer(state).renderer }
       : undefined
   }
 }
 
 defineScrollMembers(ReactHostElement.prototype, (instance: ReactHostElement) => ({
-  renderer: containerFor(instance).nativeRenderer,
+  renderer: containerOf(instance)?.nativeRenderer,
   id: instance.nativeId,
 }))
 defineDomMembers(ReactHostElement.prototype, (instance: ReactHostElement) => ({
@@ -246,16 +266,22 @@ defineDomMembers(ReactHostElement.prototype, (instance: ReactHostElement) => ({
   },
 }))
 
-/** Mounted, which a destroyed element is not any more, and in the tree of its window's `<html>`. */
+/** Mounted, which a destroyed element is not any more, and in the tree of its window's `<html>`; before a root, in the tree of the document's own `<html>`. */
 function isConnected(instance: Instance): boolean {
-  return containerFor(instance).instances.get(instance.nativeId) === instance && isInTree(instance)
+  const container = containerOf(instance)
+  if (container !== null && container.instances.get(instance.nativeId) !== instance) return false
+  return isInTree(instance)
 }
 
-/** The node or an ancestor of it is the window's `<html>`: nothing took it out of the document. */
+/**
+ * The node or an ancestor of it is the window's `<html>`, or the `<html>` the document made before
+ * any root: nothing took it out of the document.
+ */
 export function isInTree(node: HostNode): boolean {
-  const html = containerFor(node).html
-  for (let current: HostParent | HostNode | null = node; current !== null; current = stateFor(current).parent) {
-    if (current === html) return true
+  for (let current: HostParent | HostNode | null = node; current !== null; ) {
+    const state = stateFor(current)
+    if (state.preRenderDocument !== null || (state.container !== null && current === state.container.html)) return true
+    current = state.parent
   }
   return false
 }
@@ -270,7 +296,7 @@ copyPrototypeMembers(ReactHostElement.prototype, ReactSvgElement.prototype)
 
 class ReactHostText extends Text implements TextInstance {
   constructor(
-    readonly nativeId: number,
+    public nativeId: number,
     public text: string,
     public parentId: number | null
   ) {
@@ -295,7 +321,9 @@ class ElementDomBinding implements ElementBinding {
   get parent(): NodeBinding["parent"] {
     const parent = this.state.parent
     if (parent !== null) return parent
-    return this.state.container.html === this.instance && isConnected(this.instance) ? documentOf(this.state.container.nativeRenderer) : null
+    if (this.state.preRenderDocument !== null) return this.state.preRenderDocument
+    const container = this.state.container
+    return container !== null && container.html === this.instance && isConnected(this.instance) ? documentOf(container.nativeRenderer) : null
   }
 
   get children(): NodeBinding["children"] {
@@ -360,7 +388,7 @@ class ElementDomBinding implements ElementBinding {
 
   get native(): ElementBinding["native"] {
     return this.state.mounted
-      ? { renderer: this.state.container.nativeRenderer, id: this.instance.nativeId }
+      ? { renderer: boundContainer(this.state).nativeRenderer, id: this.instance.nativeId }
       : undefined
   }
 }
@@ -435,7 +463,7 @@ class TextDomBinding implements TextBinding {
   }
 
   get native(): TextBinding["native"] {
-    return this.state.mounted ? { renderer: this.state.container.nativeRenderer, id: this.text.nativeId } : undefined
+    return this.state.mounted ? { renderer: boundContainer(this.state).nativeRenderer, id: this.text.nativeId } : undefined
   }
 
   createText(data: string): Text {
@@ -451,11 +479,14 @@ class TextDomBinding implements TextBinding {
   }
 }
 
+/** The id of a node that has no window yet: it is made when a root mounts the node, from that window's counter. */
+export const UNBOUND_NATIVE_ID = 0
+
 export function createHostElement(
   id: number,
   type: ElementType,
   props: Props,
-  container: Container
+  container: Container | null
 ): Instance {
   const instance =
     isSvgType(type)
@@ -465,13 +496,13 @@ export function createHostElement(
   return instance
 }
 
-export function createHostFragment(id: number, container: Container): HostFragment {
+export function createHostFragment(id: number, container: Container | null): HostFragment {
   const fragment = new HostFragment(id)
   hostNodeStates.set(fragment, createState(container))
   return fragment
 }
 
-export function createHostText(id: number, text: string, container: Container): TextInstance {
+export function createHostText(id: number, text: string, container: Container | null): TextInstance {
   const instance = new ReactHostText(id, text, null)
   hostNodeStates.set(instance, createState(container))
   return instance
