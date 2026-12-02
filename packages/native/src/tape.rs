@@ -981,6 +981,17 @@ impl Tape {
         }
     }
 
+    /// [`Self::each`] with the serial of the list each write is in, which the registries that answer by list (the boxes) are given.
+    fn each_in_list(&self, kind: Kind, visit: &mut dyn FnMut(&dyn Any, Point<Pixels>, u64)) {
+        for entries in [&self.prepaint, &self.paint].into_iter().chain(&self.lifted) {
+            entries.walk(Point::default(), DocBase::relative(&self.doc), false, &mut |effect, offset, _| {
+                if effect.kind() == kind {
+                    visit(effect.data(), offset, entries.serial);
+                }
+            });
+        }
+    }
+
     /// The prepaint of this tape was nested in the recording of `outer`, `under` its root.
     fn note_nested_in(&self, outer: &Tape, under: &DocPath) {
         if let Some(outer) = outer.root {
@@ -1177,6 +1188,9 @@ pub(crate) struct TapeStore {
     /// The roots a commit took out of the tree or put in it that a frame which moves the content of a scroller took out of the frame
     /// or built, which have not been settled in the registries yet ([`TapeStore::settle_rows`]).
     membership: RefCell<Membership>,
+    /// The roots of a `div` scroller that a translate built where they are, with the tape each build captured, which the registries
+    /// take in the place of what the build before wrote once the frame is drawn ([`TapeStore::settle_adopted`]).
+    rebuilt: RefCell<Vec<(u64, SharedTape)>>,
     /// The path each root a frame visited has in the document, as the frame has it ([`TapeStore::visited`]), for the hook of a root
     /// to put its text under the path the root has now, whatever the frame that made the hook had.
     docs: RefCell<FxHashMap<u64, DocPath>>,
@@ -1363,6 +1377,43 @@ impl TapeStore {
         self.tapes.borrow_mut().insert(root, captured.clone());
     }
 
+    /// A translate builds `root`, a child of a `div` scroller that culling left out, where it is, and `captured` is the tape of the
+    /// build, which wrote nothing into the registries: the translate may be declined, and then the frame built whole writes them.
+    pub(crate) fn note_rebuilt(&self, root: u64, captured: SharedTape) {
+        self.rebuilt.borrow_mut().push((root, captured));
+    }
+
+    /// The frame that built `root` where it is was drawn: what `captured` wrote is what the registries have for it, where what its
+    /// last build wrote was (the writes keep their order among the writes of the other roots, which an append at the end would not
+    /// do, and a reorder of every root of the scroller would cost a pass over all of them), and the frames that replay the root find
+    /// `captured`.
+    fn replace_rebuilt(&self, window: WindowId, root: u64, captured: &SharedTape) {
+        let old = self.tapes.borrow().get(&root).cloned().expect("a root that a translate built again has the tape of the build it was recorded from");
+        {
+            let (old, new) = (old.borrow(), captured.borrow());
+            crate::text::replace(window, &old.roots(), &new.lives(Point::default()));
+            let before = OWNER.get();
+            let mut written = FxHashSet::default();
+            new.each_in_list(Kind::Bounds, &mut |data, offset, list| {
+                written.insert(crate::automation::id_of_bounds_write(data));
+                OWNER.set(list);
+                crate::automation::publish_captured_bounds(data, offset);
+            });
+            OWNER.set(before);
+            let mut gone = Vec::new();
+            old.each(Kind::Bounds, &mut |data, _| {
+                let id = crate::automation::id_of_bounds_write(data);
+                if !written.contains(&id) {
+                    gone.push(id);
+                }
+            });
+            crate::automation::forget_boxes(window, &gone);
+        }
+        captured.borrow_mut().takes_place_of(&old.borrow());
+        self.moved.borrow_mut().remove(&root);
+        self.tapes.borrow_mut().insert(root, captured.clone());
+    }
+
     /// Replays what the last build of `root` wrote in `phase`, `delta` from where it wrote it, `doc` being the path
     /// the root has now.
     pub(crate) fn replay(&self, window: WindowId, root: u64, phase: Phase, delta: Point<Pixels>, doc: &DocPath) {
@@ -1497,6 +1548,12 @@ impl TapeStore {
     }
 
     fn settle(&self, window: WindowId, adopted: bool) -> bool {
+        let rebuilt = std::mem::take(&mut *self.rebuilt.borrow_mut());
+        if adopted {
+            for (root, captured) in &rebuilt {
+                self.replace_rebuilt(window, *root, captured);
+            }
+        }
         let planned = std::mem::take(&mut *self.membership.borrow_mut());
         let membership = if adopted { planned } else { Membership::default() };
         let changed = !(membership.removed.is_empty() && membership.entered.is_empty());

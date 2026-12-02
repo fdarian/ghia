@@ -344,6 +344,7 @@ impl GpuixView {
             }
             crate::observers::sweep_after_translate(window.window_handle(), window.viewport_size(), &reports, &sweep_tree, &callback, cx);
         })));
+        super::scroll_roots::install(window, view.clone());
         let gate_tapes = self.tapes.clone();
         let gate = ScrollGate {
             shown: self.retain.shown.clone(),

@@ -50,6 +50,7 @@ pub(crate) mod entering;
 pub(crate) mod gate;
 mod patch;
 pub(crate) mod scroll_gate;
+pub(crate) mod scroll_roots;
 
 pub(crate) use patch::Patching;
 pub(crate) use scroll_gate::Asked;
@@ -723,6 +724,8 @@ struct Node {
     moved: bool,
     /// The scroller around it, if it is one gpui can move recordings for.
     scroller: Option<Scroller>,
+    /// It is a direct child of a `div` scroller.
+    scroll_child: bool,
     costly: bool,
     /// See [`Entry::patch_root`].
     patch_root: bool,
@@ -1167,6 +1170,8 @@ struct Plan {
     revision: u64,
     units: UnitList,
     ids: FxHashSet<u64>,
+    /// The roots of a `div` scroller that the frame recorded to be put elsewhere, kept to build them again.
+    scroll_roots: scroll_roots::ScrollRoots,
     /// The roots of the frame that a hover or a commit patch repaints (`Record::patch_root`), recorded or skipped:
     /// built or replayed by the frame as roots of the recording gpui keeps, and not units in the
     /// sense of `units`, since nothing runs on them.
@@ -1536,6 +1541,9 @@ pub(crate) struct Skip {
     pub patch_root: bool,
     /// See [`Recording::box_root`].
     pub box_root: bool,
+    /// The root is a child of a `div` scroller that is put elsewhere when the scroller moves it, which the scroller can build where it
+    /// is when a scroll brings it into reach again ([`scroll_roots`]).
+    pub scroll_root: bool,
 }
 
 /// Why an element that is entered is built and not skipped; `getRetainDebug` reports the ones
@@ -3672,6 +3680,8 @@ impl Retain {
             absolute: false,
             moved,
             scroller: entry.scroller,
+            scroll_child: entry.scroller.is_some_and(|scroller| scroller.div)
+                && self.nodes.get(parent as usize).is_none_or(|parent| parent.scroller.map(|scroller| scroller.key) != entry.scroller.map(|scroller| scroller.key)),
             costly: false,
             patch_root: entry.patch_root,
             anchor: false,
@@ -3750,6 +3760,7 @@ impl Retain {
                     overscan,
                     patch_root: record.patch_root,
                     box_root: record.box_root && node.box_root,
+                    scroll_root: overscan.is_some() && node.scroll_child,
                 };
                 self.nodes.push(node);
                 self.below.push(Below::default());

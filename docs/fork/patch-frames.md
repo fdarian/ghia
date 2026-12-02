@@ -1566,11 +1566,22 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
 
 | Cause (`held`) | It holds when |
 |---|---|
-| `NotRelocatable.entered` | a child culling left out (it was apart from the clip by the overscan) would not be apart at the new offset: it has to be built, so the frame is built whole and never paints it empty |
+| `NotRelocatable.entered` | a child culling left out (it was apart from the clip by the overscan) would not be apart at the new offset and is not a relocatable root the embedder can build (`Window::set_scroll_patch_builder`): it has to be built, so the frame is built whole and never paints it empty. A culled root that comes into reach is not this: see "A culled root that comes into reach is built where it is" below |
 | `NotRelocatable.unrooted` | the content painted an operation no root holds that is not a quad or a shadow under exactly the scroller's clip (text, a path, a sprite, an underline, a surface, a caret, a group or a quad under a mask or transform of its own), or inserted a hitbox no root holds that is not a plain box under the scroller's clip. A plain element's hitbox, quad and shadow (the box that holds the rows, a background behind them, a divider between them) are moved by the shift. So is anything an anchored element that is not deferred, not in a root and inside the scroller paints: the window places and flips it, which the shift does not do (a deferred one is drawn outside the scroller) |
 | `NotRelocatable.nested` | a list or another scroller is inside the scroller, or an element that is not in a root pushed a content mask inside it (an `overflow` clip, a radius, a transform, `Window::scroll_patch_note_clip`): what is under that clip was recorded under the mask of the scroller where the clip covers all of it, and a translate would draw it past the edge that cuts it. A clip inside a root's recording does not count: the root is replayed under the mask around it |
 | `NotRelocatable.layered` | the scroller's children are painted in a stacking context of its own or in an order of its own, or hold a sticky or escaping box |
 | `NotRelocatable.noRun` | none of the content is a root |
+
+- **A culled root that comes into reach is built where it is.** A root that culling left out is a run with an empty recording, and a translate that puts it where culling would
+  keep it builds it again at the box it has in the layout, as a row of a list that is built again is, instead of holding the frame (`runsRebuilt` counts them, and they are
+  not `rowsBuilt`). The window asks the embedder for the element of the root by its id (`Window::set_scroll_patch_builder`, installed with the scroll gate, before the first
+  frame: a scroller captures the surroundings its children are prepainted and painted in only while a builder is installed); `retain/scroll_roots.rs` answers from
+  `Plan::scroll_roots`, which the frame built whole fills with each child of a `div` scroller it recorded to be put elsewhere (`retained_root` for one it skipped,
+  `recorded_root` for one it built): the token of the recording, how the root was marked (relocatable, cull outset, `lift_z`, patchable), and the `FrameEnv` that builds its subtree
+  again. The element is the one `retained_root` hands gpui, built from the tree as it is, under the place the root has among its siblings now. The window lays it out onto
+  the node the root has and declines the translate when the build asks for another (`Height`), builds it as a whole frame does (not replayed from the culled recording), and
+  splices its operations in the place of the empty run (`Splice` when the place cannot be found). A child that is no relocatable root, or a page without a builder, is
+  `NotRelocatable.entered` as before.
 
 - **Roots with differing z-indexes decline.** Roots that differ in `z-index` and are lifted into a stacking context outside the scroller are painted where that
   context paints them, ordered by it, so what a run left in the frame is not the recording's operations placed one after the other. The classifier calls such a frame
