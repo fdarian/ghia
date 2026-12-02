@@ -289,6 +289,8 @@ function helperCommand(base: string): string[] {
   return [helper, "phase", "--pid", String(pid), "--name", base, ...(base === "idle" ? ["--seconds", IDLE_SECONDS] : [])]
 }
 
+const XCTRACE_START_TIMEOUT_MS = 30_000
+
 // Starts an xctrace recording of the app and returns once tracing has started (xctrace posts a Darwin notification then).
 async function startXctrace(spec: string) {
   const seconds = xctracePhases.get(spec)
@@ -300,9 +302,22 @@ async function startXctrace(spec: string) {
   const args = ["xctrace", "record", "--template", process.env.XCTRACE_TEMPLATE ?? "CPU Counters", "--attach", String(pid), "--time-limit", `${seconds}s`, "--no-prompt", "--notify-tracing-started", notification, "--output", output]
   if (process.env.XCTRACE_OPTIONS) args.push("--recording-options", process.env.XCTRACE_OPTIONS)
   const tracer = Bun.spawn(["xcrun", ...args], { stdout: "ignore", stderr: "pipe" })
-  const started = await Promise.race([waiter.exited.then(() => true), tracer.exited.then(() => false)])
-  if (!started) throw new Error(`xctrace exited before tracing started: ${await new Response(tracer.stderr).text()}`)
-  return tracer
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const outcome = await Promise.race([
+    waiter.exited.then(() => "started" as const),
+    tracer.exited.then(() => "exited" as const),
+    new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), XCTRACE_START_TIMEOUT_MS)
+    }),
+  ])
+  clearTimeout(timer)
+  if (outcome === "started") return tracer
+  waiter.kill()
+  if (outcome === "timeout") {
+    tracer.kill()
+    throw new Error(`xctrace did not start tracing within ${XCTRACE_START_TIMEOUT_MS / 1000} s`)
+  }
+  throw new Error(`xctrace exited before tracing started: ${await new Response(tracer.stderr).text()}`)
 }
 
 async function runPhase(spec: string) {

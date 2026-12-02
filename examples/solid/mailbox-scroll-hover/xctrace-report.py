@@ -60,7 +60,8 @@ def bottleneck_rows(trace):
 def report_bottlenecks(trace):
     cycles = collections.defaultdict(float)
     slots = collections.defaultdict(lambda: collections.defaultdict(float))
-    pending = {}
+    pending = None
+    orphans = 0
     # The five rows of an interval come in order: cycle, then the four fractions.
     for row in bottleneck_rows(trace):
         if row["metric"] == "cycle":
@@ -68,8 +69,14 @@ def report_bottlenecks(trace):
             key = (thread_group(row["thread"]), "S" if "S Core" in row["core"] else "P")
             cycles[key] += row["value"]
             continue
+        if pending is None:
+            # A table that starts on a fraction row has no cycle count to weight it by.
+            orphans += 1
+            continue
         key = (thread_group(row["thread"]), "S" if "S Core" in row["core"] else "P")
         slots[key][row["metric"]] += row["value"] * pending["value"]
+    if orphans:
+        print(f"{trace}: skipped {orphans} fraction row(s) before the first cycle row", file=sys.stderr)
     print(f"== {trace}")
     print(f"{'group':6} {'core':4} {'Mcycles':>9} {'front-end%':>10} {'back-end%':>10} {'discard%':>9} {'useful%':>8}")
     for group in ("main", "jsc", "other"):

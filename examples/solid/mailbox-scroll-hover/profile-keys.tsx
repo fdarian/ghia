@@ -338,6 +338,32 @@ if (FRAMES > 0) {
 }
 function pressKey(key: string, tail: () => void) {
   mark("start")
+  if (ALLOC_STEPS) pressKeySteps(key, tail)
+  else pressKeyDirect(key, tail)
+  endStepKey()
+  endMarksKey()
+}
+
+// Without ALLOC_STEPS the native calls are made as they are, so no closure per step is allocated into the heap this profile measures.
+function pressKeyDirect(key: string, tail: () => void) {
+  native.flushIfDirty()
+  renderer.dispatchNativeEvents()
+  native.simulateKeyDown(key)
+  renderer.dispatchNativeEvents()
+  frameStepName = "draw1"
+  renderer.drawFrame()
+  frameStepName = "tick"
+  renderer.clockAdvance(KEY_UP_AT_MS)
+  renderer.dispatchNativeEvents()
+  native.simulateKeyUp(key)
+  renderer.dispatchNativeEvents()
+  frameStepName = "draw2"
+  renderer.drawFrame()
+  frameStepName = "tick"
+  tail()
+}
+
+function pressKeySteps(key: string, tail: () => void) {
   step("flushIfDirty", () => native.flushIfDirty())
   step("dispatch0", () => renderer.dispatchNativeEvents())
   step("keyDown", () => native.simulateKeyDown(key))
@@ -353,8 +379,6 @@ function pressKey(key: string, tail: () => void) {
   step("draw2", () => renderer.drawFrame())
   frameStepName = "tick"
   step("restOfPeriod", tail)
-  endStepKey()
-  endMarksKey()
 }
 
 function restOfPeriod() {

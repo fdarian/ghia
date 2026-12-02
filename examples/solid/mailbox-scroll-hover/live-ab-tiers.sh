@@ -12,8 +12,9 @@
 # summary.txt (medians across pairs).
 #   PAIRS=3            number of pairs (--pairs overrides)
 #   ARMS="ghia gpui"   the arms, in launch order. ghia = ghia-bench's Mailbox-Ghia, gpui = Mailbox-GPUI, ghia-env = Mailbox-Ghia with
-#                      GHIA_ENV, ghia-wt = /tmp/ghia-cpu-ab/apps/Mailbox-Ghia-wt.app, the bench app built from a worktree's JS by
-#                      build-wt-app.sh (never copied or rebuilt here), e.g. ARMS="ghia ghia-wt". The summary's ratio column is
+#                      GHIA_ENV, ghia-wt = /tmp/ghia-cpu-ab/<worktree-basename>/apps/Mailbox-Ghia-wt.app, the bench app built from THIS
+#                      worktree's JS by build-wt-app.sh (never copied or rebuilt here; its wt-build.json, the worktree path,
+#                      git HEAD and dirty flag, goes into the run's RUN_META as "wt"), e.g. ARMS="ghia ghia-wt". The summary's ratio column is
 #                      the first arm over the second. Unset: "ghia gpui", plus ghia-env when GHIA_ENV is set.
 #   GHIA_ENV="K=V ..." environment for the third arm, e.g. GHIA_ENV="BUN_JSC_useFTLJIT=0". LaunchServices does not pass the
 #                      caller's environment, so that arm is launched with `open -n --env K=V` and its pid found by bundle path
@@ -32,6 +33,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ps reports the resolved path (/private/tmp), which is what is_our_process compares against.
 base="$(cd /tmp && pwd -P)/ghia-cpu-ab"
 apps="$base/apps"
+wt_apps="$base/$(basename "$(cd "$here/../../.." && pwd -P)")/apps"
 dist="${GHIA_BENCH_DIST:-$HOME/code/fdarian/ghia-bench/dist}"
 helper="${GHIA_BENCH_HELPER:-$HOME/code/fdarian/ghia-bench/harness/bin/benchhelper}"
 lock=/tmp/ghia-bench-screen.lock
@@ -57,7 +59,7 @@ check_screen() {
 bundle_of() {
   case "$1" in
     ghia | ghia-env) echo "$apps/Mailbox-Ghia.app" ;;
-    ghia-wt) echo "$apps/Mailbox-Ghia-wt.app" ;;
+    ghia-wt) echo "$wt_apps/Mailbox-Ghia-wt.app" ;;
     gpui) echo "$apps/Mailbox-GPUI.app" ;;
     *) die "unknown arm $1" ;;
   esac
@@ -80,8 +82,12 @@ quit_app() {
   is_our_process "$pid" "$bundle" || { echo "live-ab-tiers: pid $pid is not a process of $bundle, not signalling it" >&2; return 0; }
   kill -TERM "$pid"
   for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.25; done
-  is_our_process "$pid" "$bundle" && kill -KILL "$pid"
-  echo "live-ab-tiers: pid $pid did not quit on SIGTERM, sent SIGKILL" >&2
+  if is_our_process "$pid" "$bundle"; then
+    kill -KILL "$pid"
+    echo "live-ab-tiers: pid $pid did not quit on SIGTERM, sent SIGKILL" >&2
+  else
+    echo "live-ab-tiers: pid $pid did not quit on SIGTERM and is no longer a process of $bundle, no SIGKILL sent" >&2
+  fi
 }
 
 launch_app() {
@@ -134,8 +140,13 @@ session() {
   window="$("$helper" window --pid "$pid")"
   echo "$window" | jq -c '{appActive, frontmost, coveredFraction}'
   [ "$(echo "$window" | jq -r '.appActive and .coveredFraction == 0')" = true ] || die "$arm is not the active, uncovered app: $window"
-  local meta
-  meta="$(jq -cn --arg arm "$arm" --argjson pair "$pair" --arg env "${GHIA_ENV:-}" '{arm: $arm, pair: $pair, env: (if $arm == "ghia-env" then $env else "" end)}')"
+  local meta wt=null
+  if [ "$arm" = ghia-wt ]; then
+    [ -f "$bundle/Contents/Resources/wt-build.json" ] || die "$bundle has no wt-build.json: rebuild it with build-wt-app.sh"
+    wt="$(jq -c . "$bundle/Contents/Resources/wt-build.json")"
+  fi
+  meta="$(jq -cn --arg arm "$arm" --argjson pair "$pair" --arg env "${GHIA_ENV:-}" --argjson wt "$wt" \
+    '{arm: $arm, pair: $pair, env: (if $arm == "ghia-env" then $env else "" end)} + (if $wt == null then {} else {wt: $wt} end)')"
   if [ "${SAMPLE:-0}" = 1 ]; then
     export SAMPLE_PREFIX="$out/$arm-$pair" SAMPLE_PHASES="$(sample_phases)"
   fi
