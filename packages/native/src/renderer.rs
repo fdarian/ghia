@@ -8402,6 +8402,7 @@ impl GpuixView {
             .overdraw;
         let scroller = crate::retain::Scroller::of_list(
             window.window_handle().window_id(),
+            self.virtual_lists.get(&list_id).expect("a row is built for a list that is mounted").state.scroll_key(),
             list_viewport,
             gpui::px(overdraw),
             viewport,
@@ -8864,6 +8865,12 @@ pub(crate) struct Inherited {
     pub underline_offset: crate::css::text_underline_offset::TextUnderlineOffset,
     /// Computed `visibility` is hidden, which an unset one of a transition or motion starts from.
     pub visibility_hidden: bool,
+    /// An element above, or the one built, sets `visibility` (hidden or not) in the style it is built with or in any block that
+    /// can be laid over it, or can have it set by an animation (`layout::stacking::may_set_visibility`; Motion is added by the
+    /// build): a hidden element is a lift barrier for everything it holds, `visible` ones too, so what is below one is not lifted
+    /// into a context above it. Where this is set no element is made a context for what it lifts (`Retain::forms_pseudo_context`):
+    /// paint would differ from the build before it.
+    pub visibility_set: bool,
     /// The multiplier of the computed `line-height` when it is unitless, which an unset one of a
     /// transition or motion starts from.
     pub line_height: Option<f64>,
@@ -8990,6 +8997,7 @@ impl Inherited {
             font_weight: crate::motion::INITIAL_FONT_WEIGHT,
             underline_offset: Default::default(),
             visibility_hidden: false,
+            visibility_set: false,
             line_height: None,
             underline_reach: 0.0,
             above_root: true,
@@ -9084,6 +9092,7 @@ impl Inherited {
             Some("visible") => self.visibility_hidden = false,
             _ => {}
         }
+        self.visibility_set |= crate::layout::stacking::may_set_visibility(style);
         match &style.line_height {
             Some(crate::css::line_height::LineHeight::Multiplier(multiplier)) => self.line_height = Some(*multiplier),
             Some(_) => self.line_height = None,
@@ -10027,6 +10036,7 @@ impl GpuixView {
         let pointer_state = self.pointer.clone();
         let pointer = pointer_state.borrow();
         let mut highlight_events = Vec::new();
+        self.retain.note_late_build(env.start.scroller);
         self.retain.begin_deferred(env.relocatable, env.forced);
         let env_doc = env.start.doc_path();
         // The parent that spliced the element out of its wrappers is not there to say what they hand down.
@@ -10076,7 +10086,6 @@ impl GpuixView {
         self.note_pass(window);
         let mut env = self.retain.unit(id)?.env.clone();
         env.start.now = now;
-        let in_div_scroller = env.start.scroller.is_some_and(|scroller| scroller.div);
         let doc = env.start.doc_path();
         let effects = crate::tape::build_effects_len();
         let tree_arc = self.tree.clone();
@@ -10109,8 +10118,16 @@ impl GpuixView {
             element: crate::tape::Taped::new(element, tape.clone()).into_any_element(),
             tape,
             dynamic,
-            in_div_scroller,
         })
+    }
+
+    /// The elements that an animation or a transition gives a `z-index` or a `visibility` while it runs or fills, a script's
+    /// `Element.animate()` included: what no style says (`Sources::stacking_runs`).
+    fn stacking_runs(&self) -> Vec<(u64, u8)> {
+        let mut runs = Vec::new();
+        self.css_animations.stacking_runs(&mut runs);
+        self.css_transitions.stacking_runs(&mut runs);
+        runs
     }
 
     /// Everything a sync of the motions reads but the clock: what a motion that is not moving does
@@ -10489,6 +10506,7 @@ impl GpuixView {
             measured: self.measurements.peek_changed(),
             links: crate::accessibility::links::peek_changed(tree.id()),
             commanded,
+            stacking_runs: self.stacking_runs(),
             relevance: tree.relevance.pending(),
             customs: self.custom_registry.retain_states(),
             motion: running_motion(&tree, &self.motion_states, moving, (&self.css_animations, &self.css_transitions), &self.keyframes, now),
@@ -10605,8 +10623,6 @@ pub(crate) struct ScratchUnit {
     /// What running was found on the elements the build made (`Retain::take_unrecorded_dynamic`), for the patch that
     /// draws it to hand to `Retain::land_patch`.
     pub dynamic: Vec<(u64, u8)>,
-    /// Whether the root is inside a `div` scroller a scroll moves the content of from its recordings.
-    pub in_div_scroller: bool,
 }
 
 /// Whether an element can be left alone while nobody sees it, see `retain::Sources::dormant`.
@@ -11112,6 +11128,7 @@ impl gpui::Render for GpuixView {
             measured: self.measurements.take_changed(),
             links: crate::accessibility::links::take_changed(tree.id()),
             commanded,
+            stacking_runs: self.stacking_runs(),
             relevance: tree.relevance.pending(),
             customs: self.custom_registry.retain_states(),
             motion: running_motion(&tree, &self.motion_states, None, (&self.css_animations, &self.css_transitions), &self.keyframes, now),
@@ -11409,7 +11426,8 @@ fn build_element_in(
                     | crate::layout::table::Part::ColumnGroup
             )
         );
-        let patch_root = ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths);
+        let patch_root =
+            ctx.retain.can_be_patch_root(ctx.tree, id, &ctx.inherited.colors, &ctx.inherited.lengths, ctx.inherited.visibility_set, &ctx.control_styles);
         let box_root = ctx.retain.makes_box_roots() && crate::layout::box_root::is_candidate(ctx.tree, known);
         let skip = ctx.retain.enter(crate::retain::Entry {
             id,
@@ -11447,10 +11465,7 @@ fn build_element_in(
             forced: false,
         });
         if unit.is_none() {
-            let scrolls = known.style.as_deref().is_some_and(|style| {
-                let axes = crate::scroll::Axes::of(style);
-                axes.x.scrolls_for_user() || axes.y.scrolls_for_user()
-            });
+            let scrolls = known.style.as_deref().is_some_and(|style| crate::scroll::Axes::of(style).scrolls_for_user());
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
             // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it.
             if scrolls {
@@ -12077,7 +12092,9 @@ pub(crate) fn animate_style_at(
                 },
         };
     }
-    if transitioned.as_ref().is_some_and(|declared| declared.transitions.is_some()) {
+    // A paused transition holds its value over an instant that no clock moves, so it is no run that a recording of the element is
+    // wrong about later (`CssTransitions::moves`); the style it gives is still applied.
+    if transitioned.as_ref().is_some_and(|declared| declared.transitions.is_some()) && ctx.css_transitions.moves(id) {
         dynamic |= Dynamic::Transition as u8;
     }
     let declared_style = transitioned.as_ref().map(|declared| &*declared.style).or(input.base);
@@ -12543,10 +12560,8 @@ fn build_element_unpumped(
     // republishes boxes of the content the frames skip, so it stays the escape it was.
     let escapes = position == Some("absolute") && !(places_absolute && !tree.relevance.any_forced());
     ctx.retain.containing_block(position.is_some_and(|position| position != "static"), escapes);
-    match position {
-        Some("sticky") => ctx.retain.exclude(crate::retain::Exclusion::Sticky),
-        Some("fixed") => ctx.retain.exclude(crate::retain::Exclusion::Fixed),
-        _ => {}
+    if let Some(reason) = crate::retain::Exclusion::of_position(position) {
+        ctx.retain.exclude(reason);
     }
 
     // Inheritable style resolves once here so both built-ins and custom
@@ -12563,6 +12578,7 @@ fn build_element_unpumped(
         .inherited
         .clone()
         .descend_with_custom(descend_style.as_deref(), element.has_inert_prop(), own_custom);
+    descended.visibility_set |= crate::events::hover_paint::runs_motion(element);
     let atomic_overlaid = contents_overlay
         .filter(|_| atomic_root)
         .map(|overlay| style.unwrap_or(&EMPTY_STYLE).with_inherited_overlay(&overlay).into_owned());
@@ -12612,10 +12628,21 @@ fn build_element_unpumped(
         style.is_some_and(|style| style.animating_opacity)
             || transform_runs(element, ctx.css_animations, ctx.css_transitions, ctx.motion_states, ctx.motion_values, ctx.now),
     );
+    let pseudo_context = ctx.retain.forms_pseudo_context(
+        tree,
+        id,
+        &resolved,
+        stacking_item,
+        style,
+        stacking_root || lift_absorbed,
+        &ctx.inherited,
+        &ctx.control_styles,
+    );
     ctx.retain.stacking(|| {
         (
             if lift_absorbed { None } else { crate::layout::stacking::lift_z(&resolved, stacking_item) },
             stacking_root
+                || pseudo_context
                 || focus_folded
                     .as_deref()
                     .is_some_and(|style| crate::layout::stacking::creates_context(&resolved, style.flex_or_grid_item)),
@@ -12708,7 +12735,7 @@ fn build_element_unpumped(
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 );
-                build_host_container(element, style, stacking_root, lift_absorbed, places_absolute, escapes, ctx, window, cx)
+                build_host_container(element, style, stacking_root || pseudo_context, lift_absorbed, places_absolute, escapes, ctx, window, cx)
             }
         }
         "virtual-list" => {
@@ -12809,8 +12836,9 @@ fn build_element_unpumped(
             };
             let svg_drawn = svg_markup.clone();
             // The image of an `<svg>` is fitted to its box, so what draws outside it is what its own
-            // style adds, as for a box. The shapes are not built, nothing below it needs a walk.
-            let svg_subtree = is_svg.then(|| {
+            // style adds, as for a box. The shapes are not built, nothing below it needs a walk. A
+            // checkbox or a radio paints nothing in its box (`input_choice`), so it is the same.
+            let own_subtree = (is_svg || crate::custom_elements::input_choice::choice_of(element).is_some()).then(|| {
                 crate::layout::cull::Subtree::of_element(
                     crate::layout::cull::Subtree::empty(),
                     style,
@@ -12846,7 +12874,7 @@ fn build_element_unpumped(
                 children: custom_children,
                 svg_markup,
                 shapes_run: running_shapes,
-                cull_outset: svg_subtree.and_then(|subtree| subtree.outset()),
+                cull_outset: own_subtree.and_then(|subtree| subtree.outset()),
                 selection: ctx.selection.clone(),
                 selectable: inherited.selectable,
                 inert: inherited.inert,
@@ -12898,8 +12926,8 @@ fn build_element_unpumped(
                 ctx.retain.digest(|| format!("{svg_drawn:?}"));
             }
             // It draws and is hit as it likes, and paints and prepaints for itself, except an `<svg>`
-            // that can be culled.
-            match svg_subtree {
+            // or a choice control that can be culled.
+            match own_subtree {
                 Some(subtree) => ctx.subtree = subtree,
                 None => ctx.subtree.block(),
             }
@@ -12940,6 +12968,8 @@ fn build_element_unpumped(
         }
         None => built,
     };
+    #[cfg(feature = "test-support")]
+    ctx.retain.check_declared(tree, element, style);
     let below = std::mem::replace(&mut ctx.subtree, enclosing);
     ctx.retain.subtree(below);
     ctx.subtree.merge(below);
@@ -13193,7 +13223,7 @@ fn container_key(element: &crate::retained_tree::RetainedElement, ctx: &BuildCtx
 pub(crate) fn build_host_container(
     element: &crate::retained_tree::RetainedElement,
     style: Option<&StyleDesc>,
-    stacking_root: bool,
+    forced_context: bool,
     lift_absorbed: bool,
     places_absolute: bool,
     escapes: bool,
@@ -13468,7 +13498,7 @@ pub(crate) fn build_host_container(
     });
     if crate::layout::stacking::forms_context(
         focus_folded.as_deref(),
-        stacking_root,
+        forced_context,
         &ctx.inherited.colors,
         &ctx.inherited.lengths,
     ) {
@@ -14138,7 +14168,7 @@ fn paragraph_content(
         .inline_line
         .take()
         .or_else(|| (paragraph.atomics().next().is_some() || paragraph.has_placeholder() || paragraph.has_generated()).then(|| paragraph.key()));
-    let (aligned_boxes, atomics) = build_atomics(paragraph, &styles, &motion, line.as_ref(), ctx, window, cx);
+    let (aligned_boxes, atomics, atomics_subtree) = build_atomics(paragraph, &styles, &motion, line.as_ref(), ctx, window, cx);
     let verifying = ctx.retain.verifying();
     let (paragraph_element, subtree, boxes_digest) = {
         let ctx = &*ctx;
@@ -14184,19 +14214,24 @@ fn paragraph_content(
             Vec::new()
         };
         let inline_focus = focusable_inline_boxes(paragraph, ctx);
-        // Plain text draws inside the boxes of its lines. What a box around part of it paints, an
-        // inline element in the line and its tab stop, is not bounded by them.
-        let plain = atomics.is_empty()
-            && inline_decorations.is_empty()
+        // Text draws inside the boxes of its lines, and so does an atomic inline: they are the
+        // boxes of the line. What a box around part of the text paints, an inline element in
+        // the line, is not bounded by them, and neither is where the cursors and regions put
+        // their hitboxes. A focusable inline box stays out: its anchor paints nothing, but its tab stop
+        // is recorded in a lifted cell when the paragraph is built and in the frame's own when it is
+        // culled, and a replay across the two differs under the retention verifier.
+        let plain = inline_decorations.is_empty()
             && inline_cursors.is_empty()
             && inline_regions.is_empty()
             && inline_focus.is_empty()
             && !insets.takes_space_along_the_line();
         let subtree = if plain {
-            crate::layout::cull::Subtree::of_text(
+            let mut subtree = crate::layout::cull::Subtree::of_text(
                 ctx.inherited.lengths.font_size as f32,
                 ctx.inherited.underline_reach.max(crate::text::paragraph::line_reach(&styles.runs)),
-            )
+            );
+            subtree.merge(atomics_subtree);
+            subtree
         } else {
             crate::layout::cull::Subtree::blocked()
         };
@@ -14269,7 +14304,7 @@ fn build_atomics(
     ctx: &mut BuildCtx,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<GpuixView>,
-) -> (Vec<crate::text::paragraph::BoxStyle>, Vec<gpui::AtomicInline>) {
+) -> (Vec<crate::text::paragraph::BoxStyle>, Vec<gpui::AtomicInline>, crate::layout::cull::Subtree) {
     use crate::css::vertical_align::ResolvedVerticalAlign;
 
     let tree = ctx.tree;
@@ -14370,6 +14405,7 @@ fn build_atomics(
     let listed = crate::text::paragraph::listed_boxes(paragraph, &styles.boxes, &shifted);
 
     let mut atomics = Vec::with_capacity(around.len());
+    let mut atomics_subtree = crate::layout::cull::Subtree::empty();
     let containing_height = Rc::new(Cell::new(gpui::Pixels::ZERO));
     for (id, piece, around) in around {
         let atomic_element = tree.elements.get(&id);
@@ -14393,7 +14429,9 @@ fn build_atomics(
         let hosts = ctx.doc_path().host(paragraph.index, piece.range.start);
         let outer_hosts = std::mem::replace(&mut ctx.doc_hosts, hosts);
         ctx.inline_line = line.cloned();
+        let enclosing = std::mem::replace(&mut ctx.subtree, crate::layout::cull::Subtree::empty());
         let (built, collected) = crate::text::atomic::collecting(|| build_element(id, ctx, window, cx));
+        let atomic_subtree = std::mem::replace(&mut ctx.subtree, enclosing);
         ctx.inline_line = None;
         ctx.doc_hosts = outer_hosts;
         ctx.inherited = outer.0;
@@ -14407,6 +14445,7 @@ fn build_atomics(
         inline.margin = extracted.margin;
         inline.width = extracted.width;
         inline.offset = extracted.offset;
+        atomics_subtree.merge(crate::layout::cull::Subtree::of_atomic(atomic_subtree, &inline.offset, &inline.margin));
         if crate::text::atomic::is_of_containing_height(inline.offset.y) {
             inline.containing_height = containing_height.clone();
             if !ctx.containing_heights.iter().any(|cell| Rc::ptr_eq(cell, &containing_height)) {
@@ -14423,7 +14462,7 @@ fn build_atomics(
         inline.baseline = crate::text::atomic::baseline(tree, kind, &collected, probe.as_ref());
         atomics.push(inline);
     }
-    (listed, atomics)
+    (listed, atomics, atomics_subtree)
 }
 
 /// The inline elements of a paragraph that report their own box.
@@ -16476,12 +16515,18 @@ mod batch_tests {
             dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#223344","transition":"background-color 1s"}"##)),
             Dirty::PaintPatchable
         );
-        // So does an opacity that crosses 1, a transition that can run on more than a colour, and a group.
+        // So is a colour under a list that names more than colours: it starts a transition of the colour only.
+        dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#112233","transition":"all 1s"}"##));
+        assert_eq!(
+            dirty_after(&mut tree, &row(r##"{"height":10,"backgroundColor":"#223344","transition":"all 1s"}"##)),
+            Dirty::PaintPatchable
+        );
+        // An opacity that crosses 1, an opacity that a list names, and a group are not.
         for (before, after) in [
             (r##"{"height":10,"backgroundColor":"#112233"}"##, r##"{"height":10,"backgroundColor":"#112233","opacity":0.5}"##),
             (
-                r##"{"height":10,"backgroundColor":"#112233","transition":"all 1s"}"##,
-                r##"{"height":10,"backgroundColor":"#223344","transition":"all 1s"}"##,
+                r##"{"height":10,"opacity":0.5,"transition":"all 1s"}"##,
+                r##"{"height":10,"opacity":0.8,"transition":"all 1s"}"##,
             ),
             (
                 r##"{"height":10,"backgroundColor":"#112233","group":true}"##,

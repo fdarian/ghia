@@ -6,7 +6,7 @@
 //! as the one before did, registers what it registered and paints the same operations with other
 //! values, and a patch frame can write it over the frame shown (`docs/fork/patch-frames.md`,
 //! "Hover patches"). Anything else, a size, a font, a transform, a cursor, a transition that
-//! can run on more than a colour, is for a frame built whole.
+//! the hover starts on more than a colour, is for a frame built whole.
 //!
 //! The comparison is made on the styles the refinement resolves to, not on the refinement: it
 //! copies the paint properties of the style with the state onto the one without, and the two must
@@ -23,16 +23,13 @@
 use crate::color::{ColorContext, Scheme};
 use crate::css::length::LengthContext;
 use crate::events::state_styles::{resolve_pointer_states, PointerStates};
-use crate::retained_tree::{RetainedElement, RetainedTree};
+use crate::retained_tree::{ControlStyles, RetainedElement, RetainedTree};
 use crate::style::{BackgroundValue, StyleDesc};
 
 /// The most elements a root that a patch repaints holds. A frame built whole that rebuilds the root builds all
 /// of them (what is in it is recorded by no root of its own), so a root is kept to a row, a card or a small
 /// control, and a page of cards is not one: its cards are.
 pub(crate) const PATCH_ROOT_MAX_ELEMENTS: u32 = 64;
-
-/// The most elements that a changed `color` is checked to reach: a root holds no more.
-const WALK_LIMIT: usize = PATCH_ROOT_MAX_ELEMENTS as usize;
 
 /// The properties whose `var()` declaration a hover that paints only may hold: a colour, and what draws one. What one
 /// resolves to is checked against the custom properties of the element when the hover happens (`hover_vars`); that it
@@ -59,49 +56,37 @@ const PAINT_KEYS: [&str; 19] = [
     "borderLeftColor",
 ];
 
-/// What the styles alone say of whether a change only paints. A colour is inherited, and a transition below the
-/// element that can run on more than a colour would start from the old one, so what the styles do not settle is left to
-/// the tree below the element:
-/// that is the one part of the answer that is not a function of the styles, and so not kept with them
-/// (`StyleMemo`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Paints {
-    No,
-    Yes,
-    /// Paints if no element below declares a transition that can run on more than a colour.
-    UnlessTransitionBelow,
-}
+/// The properties of a transition that say when and how it runs and never on what (`transition-property` and the shorthand
+/// do): a `var()` in one cannot lift or lay out anything, and Tailwind's `transition` holds two (`var(--tw-duration, ...)` and
+/// a timing function).
+const TIMING_KEYS: [&str; 4] = ["transitionDuration", "transitionTimingFunction", "transitionDelay", "transitionBehavior"];
 
-impl Paints {
-    /// The answer for the element `id` of `tree`.
-    pub(crate) fn settled(self, tree: &RetainedTree, id: u64) -> bool {
-        match self {
-            Paints::No => false,
-            Paints::Yes => true,
-            Paints::UnlessTransitionBelow => reaches_no_transition(tree, id),
-        }
-    }
+/// Properties that cannot lift an element or form a stacking context, and are not a hover's paint (a hover that changes one is
+/// for a frame built whole: a longer outline moves what is painted in kind, not in value, and a cursor or a `pointer-events`
+/// is no paint at all). They are what a `:focus-visible` outline, Tailwind's `outline-2 outline-offset-2` and the `disabled:pointer-events-none`
+/// that a design-system button carries declare beside the colours of [`PAINT_KEYS`]: an outline is painted over the box and
+/// out of the flow, whatever its width, style and offset, and neither of the other two reaches a paint order.
+const INERT_KEYS: [&str; 5] = ["outlineWidth", "outlineStyle", "outlineOffset", "cursor", "pointerEvents"];
 
-    fn and(self, other: Paints) -> Paints {
-        match (self, other) {
-            (Paints::No, _) | (_, Paints::No) => Paints::No,
-            (Paints::UnlessTransitionBelow, _) | (_, Paints::UnlessTransitionBelow) => Paints::UnlessTransitionBelow,
-            (Paints::Yes, Paints::Yes) => Paints::Yes,
-        }
-    }
-}
+/// The keys that leave what an element lifts as it is declared, in a `var()` declaration or in a block of a state that declares
+/// nothing else (`block_restacks`): [`PAINT_KEYS`], [`TIMING_KEYS`] and [`INERT_KEYS`]. An opacity, a transform (and its
+/// parts), a filter, a mask, a clip path, `position`, `z-index` and the rest of what `may_lift` and `declared_context` name
+/// are not here.
+static NON_LIFTING_KEYS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+    PAINT_KEYS.iter().chain(TIMING_KEYS.iter()).chain(INERT_KEYS.iter()).copied().collect()
+});
 
 /// Whether the `hover` refinement of `style` only changes how the element paints. The element
-/// has to be in `tree` for its `color` to be followed to the elements that inherit it.
+/// has to be in `tree` for the custom properties of its `var()` colours to be read.
 pub(crate) fn hover_paints_only(tree: &RetainedTree, id: u64, style: &StyleDesc) -> bool {
     let states = PointerStates { hovered: true, ..Default::default() };
-    paints_only(style, states).settled(tree, id) && vars_paint_only(tree, id, style, states)
+    paints_only(style, states) && vars_paint_only(tree, id, style, states)
 }
 
 /// Whether the `hasHover` refinement of `style` (`:has(:hover)`) only changes how the element paints.
 pub(crate) fn has_hover_paints_only(tree: &RetainedTree, id: u64, style: &StyleDesc) -> bool {
     let states = PointerStates { has_hovered: true, ..Default::default() };
-    paints_only(style, states).settled(tree, id) && vars_paint_only(tree, id, style, states)
+    paints_only(style, states) && vars_paint_only(tree, id, style, states)
 }
 
 /// Whether the colours a state gives through `var()` resolve, against the custom properties of the element, to a pair
@@ -119,9 +104,18 @@ fn vars_paint_only(tree: &RetainedTree, id: u64, style: &StyleDesc, states: Poin
     if ![&off, &on].into_iter().all(|folded| crate::css::var_substitution::all_resolve(folded, &custom)) {
         return false;
     }
-    let resolved = |folded: StyleDesc| crate::css::var_substitution::resolve(&folded, &custom).map_or(folded, |resolved| *resolved);
-    let (off, on) = (resolved(off), resolved(on));
-    transitions_stay_colours(&off, &on) && differs_by_paint_only(&off, &on, false)
+    // A `var()` in how a transition runs says nothing to the rules below, which read the same value in both states: that is
+    // not a reason for a copy of the style per crossing (`holds_unknown_list` reads the held declarations as they are). The
+    // two are compared with each other, so both are read as held or both resolved: an unresolved probe against a resolved
+    // style differs in text that is no change.
+    let only_timing = |folded: &StyleDesc| crate::css::var_substitution::resolves_only(folded, &TIMING_KEYS);
+    let compared = if only_timing(&off) && only_timing(&on) {
+        [off, on]
+    } else {
+        let resolved = |folded: StyleDesc| crate::css::var_substitution::resolve(&folded, &custom).map_or(folded, |resolved| *resolved);
+        [resolved(off), resolved(on)]
+    };
+    transitions_stay_colours(&compared[0], &compared[1]) && differs_by_paint_only(&compared[0], &compared[1], false)
 }
 
 /// Whether an element declares a group or follows one (`groupHover`, `groupActive`, `groupFocusWithin`): the state of a
@@ -162,63 +156,143 @@ pub(crate) fn may_lift(style: &StyleDesc) -> bool {
         || style.content_visibility.is_some()
 }
 
+/// Whether a transition of the element (or of a state of it) can run on more than a colour: an opacity or a transform that it
+/// runs lifts the element for as long as the run is current. The list is no reason to refuse a root, a run that is current is
+/// (`Retain::can_be_patch_root`).
+pub(crate) fn can_run_a_lift(style: &StyleDesc) -> bool {
+    !crate::motion::transitions_only_colours(style)
+}
+
+/// Whether Motion (`motion`, `motionValues`, `layout`) can restyle the element in any way.
+pub(crate) fn runs_motion(element: &RetainedElement) -> bool {
+    let props = element.custom_props();
+    ["motion", "motionValues", "layout"].into_iter().any(|key| props.contains_key(key))
+}
+
 /// Whether the style the build lays out for an element may be other than the one it declares by anything but a
-/// hover that paints only: an animation, a transition that can run on more than a colour (one of colours only is run
-/// by a patch, as a hover that paints starts it), Motion (`motion`, `motionValues`, `layout`), a `var()` in a property
-/// that is not in `PAINT_KEYS` (one in a state block too: `holds_var_declarations_beyond`, since what it resolves to is not
+/// hover that paints only: an animation, Motion (`motion`, `motionValues`, `layout`), a `var()` in a property
+/// that is not in `NON_LIFTING_KEYS` (one in a state block too: `holds_var_declarations_beyond`, since what it resolves to is not
 /// read before the build and could lift the element; a colour is checked against the custom properties when the hover
-/// happens, `vars_paint_only`), an `@container` block, a state variant other than `hover` and `hasHover`, or a `hover` or `hasHover` that is
+/// happens, `vars_paint_only`), an `@container` block, a block of a state other than `hover` and `hasHover` that can
+/// restack the element (`state_restacks`: it declares a key beyond `NON_LIFTING_KEYS`, and it is a state the element is in or may be in), or a `hover` or `hasHover` that is
 /// more than paint (`hover` is its `paint_hover_of`: an opacity that crosses 1, a transform, a size). It is taken from the
 /// caller's memo, not computed here: folding the states clones the style. Only a paint-only hover is ignored, since it
 /// never changes what an element lifts. A fold like the others can give the element an opacity, a
 /// transform or a context that it does not declare, or take one away.
-fn restyles_beyond_hover(element: &RetainedElement, style: Option<&StyleDesc>, hover: Option<Paints>) -> bool {
-    let props = element.custom_props();
-    if ["motion", "motionValues", "layout"].into_iter().any(|key| props.contains_key(key)) {
+///
+/// A transition list is not here: a list that names an opacity or a transform lifts nothing until a run of one is current,
+/// which no declared style says (`can_run_a_lift`, and `Retain::can_be_patch_root` for the run that is). Nor is a `var()` in the
+/// duration, the timing function, the delay or the behavior (`TIMING_KEYS`), which Tailwind's `transition` holds.
+fn restyles_beyond_hover(
+    tree: &RetainedTree,
+    element: &RetainedElement,
+    style: Option<&StyleDesc>,
+    hover: Option<bool>,
+    controls: &ControlStyles,
+) -> bool {
+    if runs_motion(element) {
         return true;
     }
     style.is_some_and(|style| {
         let declares_hover = style.hover.is_some() || style.has_hover.is_some();
         style.container_rules.is_some()
-            || style.holds_var_declarations_beyond(&PAINT_KEYS)
-            || (declares_hover && hover == Some(Paints::No))
+            || style.holds_var_declarations_beyond(&NON_LIFTING_KEYS)
+            || (declares_hover && hover == Some(false))
             || crate::motion::declares_animation(style)
-            || !crate::motion::transitions_only_colours(style)
-            || crate::css::var_substitution::state_blocks(style)
-                .into_iter()
-                .any(|(key, state)| state.is_some() && !matches!(key, "hover" | "hasHover"))
+            || state_restacks(tree, element, style, controls)
     })
+}
+
+/// Whether a block of a state that is not a hover (`focus`, `focusVisible`, `active`, a group, `has*`, `disabled`, `enabled`) can
+/// change what the element lifts or whether it forms a stacking context: it declares something beyond `NON_LIFTING_KEYS`
+/// (`block_restacks`), and the element is or may be in the state.
+///
+/// `disabled` and `enabled` (and `hasDisabled`, `hasEnabled`) are read in the state the element is in, as the build reads them
+/// (`ControlSource::states`): `disabled:opacity-50` on an enabled button restacks nothing, and on a disabled one it lifts as a
+/// declared opacity does. That is sound because the state is a prop of the control (`disabled`, `formControl`), and a write to one
+/// moves the `subtree_revision` of the element and of every element above it (`RetainedTree::set_custom_prop`), which the cached
+/// scan of a subtree is keyed by, and is a frame that is not a paint patch (`Dirty::Layout`). The other states (a group, a focus, a
+/// press) come from the pointer and the focus, which move no revision: they are judged as any. `hasDisabled` and `hasEnabled` read
+/// the `ControlStyles` of the frame, which the build reads them from too and which walks up from the controls of the tree once: the
+/// scan runs inside the build (`Retain::can_be_patch_root`), so a `ControlStyles` made for each call would walk it again for every
+/// element that asks.
+fn state_restacks(tree: &RetainedTree, element: &RetainedElement, style: &StyleDesc, controls: &ControlStyles) -> bool {
+    crate::css::var_substitution::state_blocks(style).into_iter().any(|(key, block)| {
+        let Some(block) = block else {
+            return false;
+        };
+        if key == "hover" || key == "hasHover" || !block_restacks(block) {
+            return false;
+        }
+        match key {
+            "disabled" => element.control_disabled() == Some(true),
+            "enabled" => element.control_disabled() == Some(false),
+            "hasDisabled" => controls.has_disabled(tree, element.id),
+            "hasEnabled" => controls.has_enabled(tree, element.id),
+            _ => true,
+        }
+    })
+}
+
+/// Whether a block of a state declares something that could change what the element lifts or whether it forms a context: a
+/// key beyond `NON_LIFTING_KEYS` (the typed fields of those keys are kept and the block is compared with them alone, so
+/// a property this does not name counts), a block of a state in it that does, or a reset or a revert. A custom
+/// property is no key beyond them (a `var()` that reads it is a declaration that `holds_var_declarations_beyond` judges by its
+/// key, and a transform that reads one keeps its text, which `may_lift` reads from the base style).
+fn block_restacks(block: &StyleDesc) -> bool {
+    if block.reset.is_some() || block.revert.is_some() {
+        return true;
+    }
+    let mut kept = StyleDesc::default();
+    macro_rules! keep {
+        ($($field:ident),+ $(,)?) => { $(kept.$field = block.$field.clone();)+ };
+    }
+    keep!(
+        color, background_color, background, outline, outline_color, text_decoration_color, box_shadow, border, border_block,
+        border_inline, border_color, border_top, border_right, border_bottom, border_left, border_top_color, border_right_color,
+        border_bottom_color, border_left_color, outline_width, outline_style, outline_offset, cursor, pointer_events,
+        transition_duration, transition_timing_function, transition_delay, transition_behavior, custom_properties,
+        var_declarations, keeps_background, flex_or_grid_item, atomic_inline, measure_natural_width,
+        hover, active, focus, focus_visible, focus_within, group_hover, group_active, group_focus_within, has_hover,
+        has_active, has_focus, has_focus_visible, disabled, enabled, has_disabled, has_enabled,
+    );
+    kept != *block
+        || crate::css::var_substitution::state_blocks(block).into_iter().any(|(_, nested)| nested.is_some_and(block_restacks))
 }
 
 /// [`may_lift`] for what the element might be lifted as in any state it is built in, not only the one it declares: it
 /// lifts as declared, forms a stacking context as declared (a `transform-style`, a Motion transform key or a mask border
-/// forms one and lifts at `z-index` 0, which `may_lift` does not name), or [`restyles_beyond_hover`] (any restyle but a
-/// hover that paints only), which might
-/// give it any of those. What a scan of a patch root asks of an element below the root (`Retain::can_be_patch_root`).
+/// forms one and lifts at `z-index` 0, which `may_lift` does not name), or [`restyles_beyond_hover`] (a restyle other than a hover that paints
+/// only and a state block that restacks nothing), which might give it any of those. What a scan of a patch root asks of an element below the root (`Retain::can_be_patch_root`).
 pub(crate) fn may_lift_in_any_state(
+    tree: &RetainedTree,
     element: &RetainedElement,
-    hover: Option<Paints>,
+    hover: Option<bool>,
     colors: &ColorContext,
     lengths: &LengthContext,
+    controls: &ControlStyles,
 ) -> bool {
     let style = element.style.as_deref();
     style.is_some_and(may_lift)
-        || restyles_beyond_hover(element, style, hover)
+        || restyles_beyond_hover(tree, element, style, hover, controls)
         || style.is_some_and(|style| declared_context(style, colors, lengths))
 }
 
 /// Whether the element forms a stacking context in every state it is built in: it does as declared, and nothing but a
-/// hover that paints only (which cannot change that) restyles it ([`restyles_beyond_hover`]). Not a flex or grid item with a `z-index`
+/// hover that paints only (which cannot change that), and no block of a state that restacks (`state_restacks`), restyles it
+/// ([`restyles_beyond_hover`]). Not a flex or grid item with a `z-index`
 /// alone: the scan does not know whether it is one, so it counts it as forming none, the safe side for a root that
 /// is refused when something is lifted out of it.
 pub(crate) fn forms_context_in_every_state(
+    tree: &RetainedTree,
     element: &RetainedElement,
-    hover: Option<Paints>,
+    hover: Option<bool>,
     colors: &ColorContext,
     lengths: &LengthContext,
+    controls: &ControlStyles,
 ) -> bool {
     let style = element.style.as_deref();
-    !restyles_beyond_hover(element, style, hover) && style.is_some_and(|style| declared_context(style, colors, lengths))
+    !restyles_beyond_hover(tree, element, style, hover, controls) && style.is_some_and(|style| declared_context(style, colors, lengths))
 }
 
 fn declared_context(style: &StyleDesc, colors: &ColorContext, lengths: &LengthContext) -> bool {
@@ -239,19 +313,14 @@ pub(crate) fn has_intrinsic_size(style: &StyleDesc) -> bool {
 /// Whether a style declares anything a hover of its element could restyle by paint alone, and
 /// nothing a hover would restyle otherwise. The flag a build gives its element for a root that
 /// holds it to be patchable ahead of the hover: it says nothing of which hover happens.
-pub(crate) fn declares_paint_hover(tree: &RetainedTree, id: u64, style: &StyleDesc) -> bool {
-    paint_hover_of(style).settled(tree, id)
-}
-
-/// [`declares_paint_hover`] as far as the style says.
-pub(crate) fn paint_hover_of(style: &StyleDesc) -> Paints {
+pub(crate) fn paint_hover_of(style: &StyleDesc) -> bool {
     let declares = style.hover.is_some() || style.has_hover.is_some();
     if !declares || style.container_rules.is_some() || uses_groups(style) {
-        return Paints::No;
+        return false;
     }
-    let refinement = |declared: bool, states: PointerStates| if declared { paints_only(style, states) } else { Paints::Yes };
+    let refinement = |declared: bool, states: PointerStates| !declared || paints_only(style, states);
     refinement(style.hover.is_some(), PointerStates { hovered: true, ..Default::default() })
-        .and(refinement(style.has_hover.is_some(), PointerStates { has_hovered: true, ..Default::default() }))
+        && refinement(style.has_hover.is_some(), PointerStates { has_hovered: true, ..Default::default() })
 }
 
 /// Whether a commit that restyles an element from `old` to `new`, a change that only paints
@@ -263,32 +332,21 @@ pub(crate) fn paint_hover_of(style: &StyleDesc) -> Paints {
 /// without a state and with each state that either declares: whichever state the element is in when
 /// the patch is built, what it paints differs in values and not in operations. The background quad
 /// is kept in both or in neither (`StyleDesc::keeps_background_quad`), so a background that appears
-/// is a quad that was already there. A transition declared on the element, one below it that
-/// inherits a colour that changed, a group and a `@container` rule are a frame built whole, as for
-/// a hover.
-pub(crate) fn restyle_paints_strictly(tree: &RetainedTree, id: u64, old: &StyleDesc, new: &StyleDesc) -> bool {
-    restyle_paints_of(old, new).settled(tree, id)
-}
-
-/// [`restyle_paints_strictly`] as far as the two styles say.
-pub(crate) fn restyle_paints_of(old: &StyleDesc, new: &StyleDesc) -> Paints {
+/// is a quad that was already there. A transition that the change starts on more than a colour, a group
+/// and a `@container` rule are a frame built whole, as for a hover.
+pub(crate) fn restyle_paints_of(old: &StyleDesc, new: &StyleDesc) -> bool {
     if old.container_rules.is_some()
         || new.container_rules.is_some()
         || uses_groups(old)
         || uses_groups(new)
         || old.keeps_background_quad() != new.keeps_background_quad()
     {
-        return Paints::No;
+        return false;
     }
-    let mut colour_changed = false;
-    for states in declared_states(old, new) {
+    declared_states(old, new).into_iter().all(|states| {
         let (off, on) = (resolve_pointer_states(old, states), resolve_pointer_states(new, states));
-        if !transitions_stay_colours(&off, &on) || !differs_by_paint_only(&off, &on, false) {
-            return Paints::No;
-        }
-        colour_changed |= off.color != on.color;
-    }
-    if colour_changed { Paints::UnlessTransitionBelow } else { Paints::Yes }
+        transitions_stay_colours(&off, &on) && differs_by_paint_only(&off, &on, false)
+    })
 }
 
 /// No state, and each state that `old` or `new` has a refinement of, as the element can be in it.
@@ -322,46 +380,41 @@ fn declared_states(old: &StyleDesc, new: &StyleDesc) -> Vec<PointerStates> {
     states
 }
 
-fn paints_only(style: &StyleDesc, states: PointerStates) -> Paints {
+fn paints_only(style: &StyleDesc, states: PointerStates) -> bool {
     let off = resolve_pointer_states(style, PointerStates::default());
     let on = resolve_pointer_states(style, states);
-    if !transitions_stay_colours(&off, &on) || !differs_by_paint_only(&off, &on, true) {
-        return Paints::No;
-    }
-    // A colour through `var()` is not in `color` yet: one that differs may be the one below inherits.
-    if off.color == on.color && off.var_declarations == on.var_declarations { Paints::Yes } else { Paints::UnlessTransitionBelow }
+    transitions_stay_colours(&off, &on) && differs_by_paint_only(&off, &on, true)
 }
 
-/// Whether the transitions of the two styles can only run on colours. A hover that paints only changes what
-/// `differs_by_paint_only` lets it, so a transition that runs on a colour is the one such a hover may start, and
-/// a patch frame draws it: the patch builds the root, which starts the transition, and the ticks that follow
-/// build it again while it runs (`Retain::land_patch`). A transition that can run on anything
-/// else (`all`, an opacity, a transform, a size) is a frame built whole: a run of an opacity or a transform
-/// starts as a frame that re-layers, and a size or a position is no paint.
+/// Whether what the change from `off` to `on` starts is a transition of colours, or none: a transition
+/// starts for a property whose computed value changed and which the list matches, so a list that names
+/// more than colours (Tailwind's `transition`, `all`) is no reason when only colours change. One that
+/// the change starts is one a patch frame draws: the patch builds the root, which starts the
+/// transition, and the ticks that follow build it again while it runs (`Retain::land_patch`). A run of
+/// an opacity, a transform or a shadow starts as a frame that re-layers or paints another operation,
+/// and a size or a position is no paint.
+///
+/// A `color` that changes starts no transition below the element that is not a colour's: a descendant that inherits
+/// it starts none of its own (`a_parents_new_colour_is_not_a_change_of_an_unset_color`), and a browser starts a run of
+/// `color` there, so no element below is asked.
 fn transitions_stay_colours(off: &StyleDesc, on: &StyleDesc) -> bool {
-    crate::motion::transitions_only_colours(off) && crate::motion::transitions_only_colours(on)
+    let changed = changed_non_colours(off, on);
+    crate::motion::transitions_start_only_colours(off, &changed) && crate::motion::transitions_start_only_colours(on, &changed)
 }
 
-/// Whether no element below `id` declares a transition that can run on more than a colour: what a changed `color`
-/// reaches below is colours (the text, `currentColor`), and a transition of those is drawn by a patch as the element's
-/// own is. More elements than a unit holds say no.
-fn reaches_no_transition(tree: &RetainedTree, id: u64) -> bool {
-    let mut seen = 0;
-    let mut pending: Vec<u64> = tree.elements.get(&id).map(|element| element.children.to_vec()).unwrap_or_default();
-    while let Some(below) = pending.pop() {
-        seen += 1;
-        if seen > WALK_LIMIT {
-            return false;
-        }
-        let Some(element) = tree.elements.get(&below) else {
-            continue;
-        };
-        if element.style.as_deref().is_some_and(|style| !crate::motion::transitions_only_colours(style)) {
-            return false;
-        }
-        pending.extend(element.children.iter().copied());
+/// The properties that are not colours which `differs_by_paint_only` lets `on` set otherwise than `off`
+/// does (the colours are left out: a colour is never a reason for a transition to be more than a colour's).
+/// A shadow that a `var()` gives is changed when its declaration is.
+fn changed_non_colours(off: &StyleDesc, on: &StyleDesc) -> Vec<crate::motion::AnimProp> {
+    use crate::css::var_substitution::held_for;
+    let mut changed = Vec::new();
+    if off.opacity != on.opacity {
+        changed.push(crate::motion::AnimProp::Opacity);
     }
-    true
+    if off.box_shadow != on.box_shadow || held_for(off, "boxShadow") != held_for(on, "boxShadow") {
+        changed.push(crate::motion::AnimProp::BoxShadow);
+    }
+    changed
 }
 
 /// Whether `on` is `off` with some paint properties set otherwise. With `held` the colours that a `var()` gives
@@ -631,7 +684,33 @@ mod tests {
     }
 
     #[test]
-    fn a_transition_that_can_run_on_more_than_a_colour_is_not() {
+    fn a_transition_the_hover_starts_on_more_than_a_colour_is_not() {
+        for (transition, change) in [
+            (r##""transition":"opacity 150ms""##, r##""opacity":0.8"##),
+            (r##""transition":"all 150ms""##, r##""opacity":0.8"##),
+            (r##""transition":"background-color 150ms, opacity 1s""##, r##""opacity":0.8"##),
+            (r##""transitionDuration":"1s""##, r##""opacity":0.8"##),
+            (r##""transition":"var(--t)""##, r##""opacity":0.8"##),
+            (r##""transition":"box-shadow 1s""##, r##""boxShadow":"0 1px 2px #f00""##),
+            (r##""transition":"all 1s""##, r##""boxShadow":"0 1px 2px #f00""##),
+        ] {
+            let base = r##""backgroundColor":"#fff","opacity":0.5,"boxShadow":"0 1px 2px #000""##;
+            assert!(
+                !hover_paints(&format!(r##"{{{base},{transition},"hover":{{{change}}}}}"##)),
+                "{transition} {change}"
+            );
+        }
+        // What the hover sets itself is another list than the one the element had.
+        for transition in [r##""transition":"all 150ms""##, r##""transition":"opacity 150ms""##, r##""transition":"var(--t)""##] {
+            assert!(
+                !hover_paints(&format!(r##"{{"backgroundColor":"#fff","hover":{{"backgroundColor":"#eee",{transition}}}}}"##)),
+                "in the refinement: {transition}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_that_names_more_than_colours_starts_nothing_when_only_colours_change() {
         for transition in [
             r##""transition":"all 150ms""##,
             r##""transition":"opacity 150ms""##,
@@ -639,14 +718,39 @@ mod tests {
             r##""transition":"width 1s""##,
             r##""transitionDuration":"1s""##,
             r##""transition":"var(--t)""##,
+            r##""transition":"box-shadow 1s, opacity 1s""##,
         ] {
-            assert!(!hover_paints(&format!(r##"{{"backgroundColor":"#fff",{transition},"hover":{{"backgroundColor":"#eee"}}}}"##)), "{transition}");
-            assert!(
-                !hover_paints(&format!(r##"{{"backgroundColor":"#fff","hover":{{"backgroundColor":"#eee",{transition}}}}}"##)),
-                "in the refinement: {transition}"
-            );
+            let tailwind = r##""transitionProperty":"color, background-color, opacity, box-shadow, transform, filter""##;
+            for list in [transition, tailwind] {
+                let json = format!(r##"{{"--t":"all 1s","--d":"1s","backgroundColor":"#fff",{list},"hover":{{"backgroundColor":"#eee","color":"red"}}}}"##);
+                let style = crate::css::var_substitution::parse(json.as_bytes()).unwrap();
+                let (tree, id) = tree_of(style.clone());
+                assert!(hover_paints_only(&tree, id, &style), "{list}");
+            }
         }
-        assert!(!hover_paints(r##"{"opacity":0.5,"transition":"opacity 1s","hover":{"opacity":0.8}}"##), "an opacity that a transition runs");
+    }
+
+    #[test]
+    fn a_shadow_colour_is_a_change_of_box_shadow_to_a_list_that_names_it() {
+        let shadow = r##""boxShadow":"0 1px 2px #000""##;
+        let hover = r##""hover":{"boxShadow":"0 1px 2px #f00"}"##;
+        assert!(!hover_paints(&format!(r##"{{{shadow},"transition":"box-shadow 1s",{hover}}}"##)));
+        assert!(!hover_paints(&format!(r##"{{{shadow},"transition":"all 1s",{hover}}}"##)));
+        assert!(hover_paints(&format!(r##"{{{shadow},"transition":"background-color 1s",{hover}}}"##)), "nothing the hover changes is named");
+        assert!(hover_paints(&format!(r##"{{{shadow},"transition":"opacity 1s",{hover}}}"##)));
+        // A shadow that the hover leaves as it is is not a change, so a list that names it starts nothing.
+        assert!(hover_paints(&format!(r##"{{{shadow},"transition":"all 1s","backgroundColor":"#fff","hover":{{"backgroundColor":"#eee"}}}}"##)));
+    }
+
+    #[test]
+    fn a_shadow_that_a_var_gives_is_a_change_of_box_shadow_when_its_declaration_differs() {
+        let theme = r##""--a":"0 1px 2px #000","--b":"0 1px 2px #f00""##;
+        let held = |json: &str| held_hover_paints(json);
+        assert!(!held(&format!(r##"{{{theme},"boxShadow":"var(--a)","transition":"box-shadow 1s","hover":{{"boxShadow":"var(--b)"}}}}"##)));
+        assert!(held(&format!(r##"{{{theme},"boxShadow":"var(--a)","transition":"background-color 1s","hover":{{"boxShadow":"var(--b)"}}}}"##)));
+        assert!(held(&format!(
+            r##"{{{theme},"boxShadow":"var(--a)","backgroundColor":"#fff","transition":"all 1s","hover":{{"backgroundColor":"#eee"}}}}"##
+        )));
     }
 
     #[test]
@@ -664,16 +768,51 @@ mod tests {
         assert!(hover_paints(&format!(
             r##"{{"color":"#fff","backgroundColor":"#223344","transitionProperty":"{list}","transitionDuration":"150ms","hover":{{"color":"red","backgroundColor":"#eee"}}}}"##
         )));
-        // A duration that is a var() and no list names the properties `all`.
-        assert!(!held(
-            r##"{"backgroundColor":"#223344","transitionDuration":"var(--d)","hover":{"backgroundColor":"#eee"}}"##
-        ));
-        assert!(!held(
-            r##"{"backgroundColor":"#223344","transitionProperty":"var(--p)","transitionDuration":"1s","hover":{"backgroundColor":"#eee"}}"##
-        ));
-        assert!(!hover_paints(&format!(
+        // A list that is not known, or names more than colours, starts nothing on a hover of colours, but a change of an opacity may start it.
+        assert!(held(r##"{"--d":"1s","backgroundColor":"#223344","transitionDuration":"var(--d)","hover":{"backgroundColor":"#eee"}}"##));
+        assert!(held(r##"{"--p":"color, width","backgroundColor":"#223344","transitionProperty":"var(--p)","transitionDuration":"1s","hover":{"backgroundColor":"#eee"}}"##));
+        assert!(held(&format!(
             r##"{{"backgroundColor":"#223344","transitionProperty":"{list}, width","transitionDuration":"1s","hover":{{"backgroundColor":"#eee"}}}}"##
         )));
+        assert!(!held(r##"{"--d":"1s","opacity":0.5,"transitionDuration":"var(--d)","hover":{"opacity":0.8}}"##));
+        assert!(!held(r##"{"--p":"color, width","opacity":0.5,"transitionProperty":"var(--p)","transitionDuration":"1s","hover":{"opacity":0.8}}"##));
+    }
+
+    #[test]
+    fn a_var_in_how_a_transition_runs_makes_no_copy_of_the_style_at_a_hover() {
+        let clones = |json: &str| {
+            let style = crate::css::var_substitution::parse(json.as_bytes()).unwrap();
+            let page = tree_of(style.clone());
+            crate::perf_counters::reset();
+            assert!(hover_paints_only(&page.0, page.1, &style), "{json}");
+            crate::perf_counters::snapshot().style_desc_clones
+        };
+        let theme = r##""--d":"150ms","--e":"ease","--blue":"#3b82f6","--red":"#ef4444""##;
+        let literal = clones(&format!(
+            r##"{{{theme},"backgroundColor":"#223344","transitionProperty":"background-color","transitionDuration":"150ms","transitionTimingFunction":"ease","hover":{{"backgroundColor":"#eee"}}}}"##
+        ));
+        let timing = clones(&format!(
+            r##"{{{theme},"backgroundColor":"#223344","transitionProperty":"background-color","transitionDuration":"var(--d)","transitionTimingFunction":"var(--e)","hover":{{"backgroundColor":"#eee"}}}}"##
+        ));
+        // The one copy more is the probe `differs_by_paint_only` compares with, which the literal style never reaches.
+        assert_eq!(timing, literal + 1, "a `var()` in a duration or a timing function is read as it is held");
+        // A colour that a `var()` gives is still resolved, which is a copy.
+        let colour = clones(&format!(
+            r##"{{{theme},"backgroundColor":"var(--blue)","transitionProperty":"background-color","transitionDuration":"var(--d)","hover":{{"backgroundColor":"var(--red)"}}}}"##
+        ));
+        assert!(colour > timing, "{colour} against {timing}");
+    }
+
+    #[test]
+    fn a_var_colour_in_one_state_only_is_paint_with_timing_vars_in_the_other() {
+        let theme = r##""--d":"150ms","--e":"ease","--blue":"#3b82f6""##;
+        let timing = r##""transitionProperty":"background-color, color","transitionDuration":"var(--d)","transitionTimingFunction":"var(--e)""##;
+        // Tailwind v4 `transition-colors hover:bg-…`: nothing painted at rest, a `var()` colour on hover.
+        assert!(held_hover_paints(&format!(r##"{{{theme},{timing},"hover":{{"backgroundColor":"var(--blue)"}}}}"##)));
+        // The other way round: a `var()` colour at rest, a literal on hover.
+        assert!(held_hover_paints(&format!(r##"{{{theme},{timing},"backgroundColor":"var(--blue)","hover":{{"backgroundColor":"#eee"}}}}"##)));
+        // A hover that is more than paint stays refused.
+        assert!(!held_hover_paints(&format!(r##"{{{theme},{timing},"hover":{{"backgroundColor":"var(--blue)","padding":4}}}}"##)));
     }
 
     #[test]
@@ -682,7 +821,7 @@ mod tests {
         let (tree, id) = with_child(parent.clone(), style(r##"{"transitionProperty":"color, fill, stroke","transitionDuration":"1s"}"##));
         assert!(hover_paints_only(&tree, id, &parent));
         let (tree, id) = with_child(parent.clone(), style(r##"{"transitionProperty":"fill, stroke-width","transitionDuration":"1s"}"##));
-        assert!(!hover_paints_only(&tree, id, &parent), "a stroke width changes more than a colour");
+        assert!(hover_paints_only(&tree, id, &parent), "a hover starts no transition of a stroke width");
     }
 
     #[test]
@@ -693,7 +832,7 @@ mod tests {
         let element = &tree.elements[&id];
         let hover = element.style.as_deref().map(paint_hover_of);
         let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-        assert!(!may_lift_in_any_state(element, hover, &colors, &lengths));
+        assert!(!may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default()));
     }
 
     fn held_hover_paints(json: &str) -> bool {
@@ -754,7 +893,7 @@ mod tests {
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            may_lift_in_any_state(element, hover, &colors, &lengths)
+            may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default())
         };
         assert!(!lifts(r##"{"backgroundColor":"var(--a)","color":"var(--b)","hover":{"backgroundColor":"var(--c)"}}"##));
         assert!(lifts(r##"{"opacity":"var(--a)","hover":{"backgroundColor":"var(--c)"}}"##));
@@ -779,34 +918,48 @@ mod tests {
     }
 
     #[test]
-    fn a_colour_that_a_transition_below_inherits_is_paint_only_if_it_runs_on_colours() {
+    fn a_colour_a_transition_below_inherits_is_paint_whatever_the_list_below_names() {
         let parent = style(r##"{"color":"blue","hover":{"color":"red"}}"##);
-        let (tree, id) = with_child(parent.clone(), style(r##"{"transition":"color 1s"}"##));
-        assert!(hover_paints_only(&tree, id, &parent), "a transition of the colour runs in the patch");
-        for below in [r##"{"transition":"all 1s"}"##, r##"{"transition":"color 1s, transform 1s"}"##, r##"{"hover":{"transition":"width 1s"}}"##] {
+        for below in [
+            r##"{"transition":"color 1s"}"##,
+            r##"{"transition":"all 1s"}"##,
+            r##"{"transition":"color 1s, transform 1s"}"##,
+            r##"{"hover":{"transition":"width 1s"}}"##,
+            r##"{"color":"blue"}"##,
+        ] {
             let (tree, id) = with_child(parent.clone(), style(below));
-            assert!(!hover_paints_only(&tree, id, &parent), "{below}");
+            assert!(hover_paints_only(&tree, id, &parent), "{below}");
         }
-        let (tree, id) = with_child(parent.clone(), style(r##"{"color":"blue"}"##));
-        assert!(hover_paints_only(&tree, id, &parent));
-        let shadow = style(r##"{"backgroundColor":"blue","hover":{"backgroundColor":"red"}}"##);
-        let (tree, id) = with_child(shadow.clone(), style(r##"{"transition":"all 1s"}"##));
-        assert!(hover_paints_only(&tree, id, &shadow), "a background is not inherited");
     }
 
     #[test]
-    fn a_transition_of_colours_does_not_make_an_element_restyle_beyond_a_hover() {
+    fn a_transition_list_does_not_make_an_element_restyle_beyond_a_hover() {
         let lifts = |json: &str| {
             let (tree, id) = tree_of(style(json));
             let element = &tree.elements[&id];
             let hover = element.style.as_deref().map(paint_hover_of);
             let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
-            may_lift_in_any_state(element, hover, &colors, &lengths)
+            (may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default()), can_run_a_lift(element.style.as_deref().expect("a style")))
         };
-        assert!(!lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee"}}"##));
-        assert!(lifts(r##"{"backgroundColor":"#fff","transition":"all 1s","hover":{"backgroundColor":"#eee"}}"##));
-        assert!(lifts(r##"{"backgroundColor":"#fff","transition":"opacity 1s","hover":{"backgroundColor":"#eee"}}"##));
-        assert!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s, transform 1s","hover":{"backgroundColor":"#eee"}}"##));
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee"}}"##), (false, false));
+        // A list that names more than colours lifts nothing until a run of an opacity or a transform is current, which
+        // `Retain::can_be_patch_root` asks of what runs; the scan only says the list could.
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"all 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"opacity 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s, transform 1s","hover":{"backgroundColor":"#eee"}}"##), (false, true));
+        // A `var()` in how a transition runs (Tailwind's duration and timing function) lifts nothing; one in what it runs on is a list not known.
+        let held = |json: &str| {
+            let (tree, id) = tree_of(crate::css::var_substitution::parse(json.as_bytes()).expect("a style"));
+            let element = &tree.elements[&id];
+            let hover = element.style.as_deref().map(paint_hover_of);
+            let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
+            may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default())
+        };
+        assert!(!held(r##"{"transitionProperty":"opacity","transitionDuration":"var(--tw-duration, 150ms)","transitionTimingFunction":"var(--ease)"}"##));
+        assert!(held(r##"{"transitionProperty":"var(--p)","transitionDuration":"150ms"}"##));
+        assert!(held(r##"{"width":"var(--w)","transitionDuration":"var(--d)"}"##));
+        // The lists of a state count, as they do for what a hover starts.
+        assert_eq!(lifts(r##"{"backgroundColor":"#fff","transition":"background-color 1s","hover":{"backgroundColor":"#eee","transition":"all 1s"}}"##).1, true);
     }
 
     #[test]
@@ -832,23 +985,20 @@ mod tests {
         .collect();
         let (mut one, mut two) = (StyleMemo::default(), StyleMemo::default());
         let (mut said, mut said_no) = (0, 0);
-        for below in [r##"{"color":"blue"}"##, r##"{"transition":"color 1s"}"##] {
-            for left in &styles {
-                let (tree, id) = with_child((**left).clone(), style(below));
-                // Twice: the second answer is the one kept.
+        for left in &styles {
+            // Twice: the second answer is the one kept.
+            for _ in 0..2 {
+                let kept = one.of_one(left, paint_hover_of);
+                assert_eq!(kept, paint_hover_of(left));
+                said += usize::from(kept);
+                said_no += usize::from(!kept);
+            }
+            for right in &styles {
                 for _ in 0..2 {
-                    let kept = one.of_one(left, paint_hover_of).settled(&tree, id);
-                    assert_eq!(kept, declares_paint_hover(&tree, id, left));
+                    let kept = two.of_two(left, right, restyle_paints_of);
+                    assert_eq!(kept, restyle_paints_of(left, right));
                     said += usize::from(kept);
                     said_no += usize::from(!kept);
-                }
-                for right in &styles {
-                    for _ in 0..2 {
-                        let kept = two.of_two(left, right, restyle_paints_of).settled(&tree, id);
-                        assert_eq!(kept, restyle_paints_strictly(&tree, id, left, right));
-                        said += usize::from(kept);
-                        said_no += usize::from(!kept);
-                    }
                 }
             }
         }
@@ -859,15 +1009,9 @@ mod tests {
 
     #[test]
     fn a_style_is_flagged_for_a_patchable_root_when_all_it_declares_is_paint() {
-        let paint = style(r##"{"backgroundColor":"#fff","hover":{"backgroundColor":"#eee"}}"##);
-        let (tree, id) = tree_of(paint.clone());
-        assert!(declares_paint_hover(&tree, id, &paint));
-        let layout = style(r##"{"hover":{"width":4}}"##);
-        let (tree, id) = tree_of(layout.clone());
-        assert!(!declares_paint_hover(&tree, id, &layout));
-        let none = style(r##"{"backgroundColor":"#eee"}"##);
-        let (tree, id) = tree_of(none.clone());
-        assert!(!declares_paint_hover(&tree, id, &none));
+        assert!(paint_hover_of(&style(r##"{"backgroundColor":"#fff","hover":{"backgroundColor":"#eee"}}"##)));
+        assert!(!paint_hover_of(&style(r##"{"hover":{"width":4}}"##)));
+        assert!(!paint_hover_of(&style(r##"{"backgroundColor":"#eee"}"##)));
     }
 
     #[test]
@@ -930,6 +1074,112 @@ mod tests {
         }
         for plain in [r##"{"position":"static"}"##, r##"{"opacity":1}"##, r##"{"transform":"none"}"##, r##"{"backgroundColor":"red"}"##] {
             assert!(!may_lift(&style(plain)), "{plain}");
+        }
+    }
+
+    /// Whether the element 1 of a tree whose style is `json` (a form control, as `control` says) may lift in some state.
+    fn lifts_in_any_state(json: &str, control: Option<&str>) -> bool {
+        let style = crate::css::var_substitution::parse(json.as_bytes()).unwrap();
+        let (mut tree, id) = tree_of(style);
+        if let Some(control) = control {
+            tree.set_custom_prop(id, "formControl".to_string(), serde_json::json!(control));
+        }
+        let element = &tree.elements[&id];
+        let hover = element.style.as_deref().map(paint_hover_of);
+        let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
+        let lifts = may_lift_in_any_state(&tree, element, hover, &colors, &lengths, &Default::default());
+        assert_eq!(lifts, !forms_context_in_every_state(&tree, element, hover, &colors, &lengths, &Default::default()) && lifts);
+        lifts
+    }
+
+    #[test]
+    fn a_state_block_that_declares_only_what_cannot_lift_restacks_nothing() {
+        // shadcn's button: a focus ring that Tailwind v4 builds from custom properties, a pressed background, a border colour.
+        let button = r##"{
+            "--tw-ring-shadow":"0 0 0 3px var(--tw-ring-color)","--tw-ring-color":"#3b82f680",
+            "backgroundColor":"#111","color":"#fff","transitionProperty":"color, background-color, box-shadow",
+            "transitionDuration":"var(--tw-duration, 150ms)",
+            "focusVisible":{"outlineStyle":"solid","outlineWidth":2,"outlineOffset":2,"outlineColor":"#3b82f6",
+                "boxShadow":"var(--tw-ring-shadow)","borderColor":"var(--ring)"},
+            "focus":{"outline":"2px solid #3b82f6"},
+            "active":{"backgroundColor":"var(--primary-active)","color":"white"},
+            "hasFocus":{"borderColor":"red"},
+            "disabled":{"pointerEvents":"none","cursor":"default","opacity":0.5},
+            "hover":{"backgroundColor":"#222"}
+        }"##;
+        assert!(!lifts_in_any_state(button, Some("enabled")));
+        assert!(!lifts_in_any_state(button, None), "not a control: neither disabled nor enabled applies");
+    }
+
+    #[test]
+    fn a_state_block_that_declares_anything_that_can_lift_restacks() {
+        for block in [
+            r##""active":{"transform":"scale(.95)"}"##,
+            r##""active":{"scale":"0.95"}"##,
+            r##""focus":{"opacity":0.6}"##,
+            r##""focusVisible":{"position":"relative","zIndex":2}"##,
+            r##""focusWithin":{"filter":"blur(1px)"}"##,
+            r##""groupHover":{"opacity":0.5}"##,
+            r##""hasActive":{"clipPath":"inset(0)","backgroundColor":"red"}"##,
+            r##""focus":{"backgroundColor":"red","opacity":"var(--o)"}"##,
+            r##""focus":{"hover":{"transform":"scale(2)"}}"##,
+            r##""focus":{"backgroundColor":"red","width":4}"##,
+        ] {
+            assert!(lifts_in_any_state(&format!("{{{block}}}"), Some("enabled")), "{block}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_or_enabled_block_is_read_in_the_state_the_element_is_in() {
+        let faded = r##"{"disabled":{"opacity":0.5},"backgroundColor":"#111"}"##;
+        assert!(!lifts_in_any_state(faded, Some("enabled")), "an enabled button is not faded");
+        assert!(lifts_in_any_state(faded, Some("disabled")), "a disabled one is, as a declared opacity is");
+        assert!(!lifts_in_any_state(faded, None), "a div that is no control is neither");
+        let dimmed = r##"{"enabled":{"transform":"scale(1.02)"}}"##;
+        assert!(lifts_in_any_state(dimmed, Some("enabled")));
+        assert!(!lifts_in_any_state(dimmed, Some("disabled")));
+        // A var() in a state block is held as any state, whatever the control is.
+        assert!(lifts_in_any_state(r##"{"disabled":{"opacity":"var(--o)"}}"##, Some("enabled")));
+    }
+
+    #[test]
+    fn a_has_disabled_block_follows_the_controls_below() {
+        let wrapper = style(r##"{"hasDisabled":{"opacity":0.6},"hasEnabled":{"transform":"scale(1.01)"}}"##);
+        let mut tree = RetainedTree::new();
+        for id in 1..=3 {
+            tree.create_element(id, "div".to_string());
+        }
+        tree.set_root(1);
+        tree.append_child(1, 2);
+        tree.append_child(2, 3);
+        tree.set_style_desc(1, wrapper);
+        let (colors, lengths) = (ColorContext::root(Scheme::Light), LengthContext::initial(0.0, 0.0));
+        let lifts = |tree: &RetainedTree| may_lift_in_any_state(tree, &tree.elements[&1], Some(false), &colors, &lengths, &Default::default());
+        assert!(!lifts(&tree), "no control below");
+        tree.set_custom_prop(3, "formControl".to_string(), serde_json::json!("enabled"));
+        assert!(lifts(&tree), "an enabled control below: the `hasEnabled` block applies");
+        tree.set_custom_prop(3, "formControl".to_string(), serde_json::Value::Null);
+        assert!(!lifts(&tree));
+        tree.set_custom_prop(3, "formControl".to_string(), serde_json::json!("disabled"));
+        assert!(lifts(&tree), "a disabled control below: the `hasDisabled` block applies");
+    }
+
+    #[test]
+    fn a_write_of_disabled_moves_the_revision_of_every_element_above() {
+        let mut tree = RetainedTree::new();
+        for id in 1..=3 {
+            tree.create_element(id, "div".to_string());
+        }
+        tree.set_root(1);
+        tree.append_child(1, 2);
+        tree.append_child(2, 3);
+        tree.set_custom_prop(3, "formControl".to_string(), serde_json::json!("enabled"));
+        let revisions = |tree: &RetainedTree| [1, 2, 3].map(|id| tree.elements[&id].subtree_revision);
+        for (key, value) in [("formControl", serde_json::json!("disabled")), ("formControl", serde_json::json!("enabled"))] {
+            let before = revisions(&tree);
+            tree.set_custom_prop(3, key.to_string(), value);
+            let after = revisions(&tree);
+            assert!(before.iter().zip(&after).all(|(before, after)| after > before), "{before:?} {after:?}");
         }
     }
 }

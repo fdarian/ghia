@@ -45,6 +45,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 mod debug;
+mod declared;
 pub(crate) mod entering;
 pub(crate) mod gate;
 mod patch;
@@ -108,6 +109,7 @@ fn inherited_fingerprint(inherited: &Inherited) -> u64 {
         inherited.inert,
         inherited.pointer_events_none,
         inherited.visibility_hidden,
+        inherited.visibility_set,
         inherited.frameless,
         inherited.above_root,
         inherited.table.collapse,
@@ -586,6 +588,8 @@ pub(crate) struct Scroller {
     pub overscan: gpui::Pixels,
     /// The scroller is a `div` whose content is its children, and not a virtual list that asks for its rows.
     pub div: bool,
+    /// What gpui calls the scroller where it says which one a translate moved (`ScrollHandle::scroll_key`, `ListState::scroll_key`).
+    pub key: gpui::ScrollKey,
 }
 
 /// Roots of at most this many viewports (per axis) are recorded to be moved by their scroller. A
@@ -606,8 +610,10 @@ impl Scroller {
     /// A root is recorded when it is built, up to the clip of the scroller, and replayed while it is
     /// shown, at most a viewport of the scroller (its height, its width, or the larger, as it
     /// scrolls) and its own height further (a root is at most `ROOT_VIEWPORTS` viewports tall). The
-    /// region that covers the clip after that travel is the overscan, so a root is not built again
-    /// for `RelocationMiss::Region` while it is shown.
+    /// overscan is how far past the clip a root is kept (the cull lead); gpui sizes the region that
+    /// the recording is valid in from it and from the clip and the root
+    /// (`Relocation::new`), so that a root is not built again for `RelocationMiss::Region` over
+    /// that trip.
     ///
     /// The first frame, before the scroller has a box, keeps half of the reach of its window-sized
     /// viewport (`UNLAID_OVERSCAN_VIEWPORTS`): the window is several times the real viewport of a
@@ -639,7 +645,7 @@ impl Scroller {
             (true, true) => viewport.width.max(viewport.height),
         };
         let overscan = if unlaid { reach * UNLAID_OVERSCAN_VIEWPORTS } else { reach * (1.0 + ROOT_VIEWPORTS) };
-        Some(Self { window, viewport, overscan, div: true })
+        Some(Self { window, viewport, overscan, div: true, key: handle.scroll_key() })
     }
 
     /// The scroller a virtual list is for its rows: it always scrolls, by its height. Before its
@@ -648,16 +654,17 @@ impl Scroller {
     /// A row is recorded when the list builds it, up to `overdraw` outside the clip, and replayed
     /// while it is shown, at most a viewport and its own height further (a root is at most
     /// `ROOT_VIEWPORTS` viewports tall, and the box of a row that has never painted is not known).
-    /// The region that covers the clip after that travel is the overscan, so a row is not built
-    /// again for `RelocationMiss::Region` while it is shown.
+    /// The overscan is how far past the clip a row is kept; the region it is valid in is sized by
+    /// gpui from it, the clip and the row (`Relocation::new`), see `Scroller::of`.
     pub(crate) fn of_list(
         window: gpui::WindowId,
+        key: gpui::ScrollKey,
         viewport: gpui::Size<gpui::Pixels>,
         overdraw: gpui::Pixels,
         window_size: gpui::Size<gpui::Pixels>,
     ) -> Self {
         let viewport = if viewport.width <= gpui::px(0.0) || viewport.height <= gpui::px(0.0) { window_size } else { viewport };
-        Self { window, viewport, overscan: viewport.height * (1.0 + ROOT_VIEWPORTS) + overdraw, div: false }
+        Self { window, viewport, overscan: viewport.height * (1.0 + ROOT_VIEWPORTS) + overdraw, div: false, key }
     }
 
     /// Whether the element's last box is small enough to be recorded to move: one that has no box
@@ -700,6 +707,9 @@ struct Node {
     enter: Key,
     vol: Vol,
     exclusion: Option<Exclusion>,
+    /// Every reason a build site gave the element (`Retain::exclude`), lifted or not.
+    #[cfg(feature = "test-support")]
+    own_exclusions: declared::Reasons,
     lift_z: Option<i32>,
     forms_context: bool,
     /// An animation of the element's opacity or transform was current when it was built: the element is an
@@ -806,14 +816,14 @@ impl Node {
     }
 
     /// Whether what runs in the element and below it, if anything does, is what a patch of the element as a root follows: transitions
-    /// that only paint ([`Self::runs_a_paint_transition`]). Not in a `div` scroller: a scroll moves what a scroller holds without a
-    /// build, and a run in a root that is recorded is left at the instant it was recorded. A row of a list is the exception: a frame
-    /// that moves the rows builds the ones that hold a run again at their new place (`Retain::running_rows`).
+    /// that only paint ([`Self::runs_a_paint_transition`]). That holds in a scroller too: a scroll is not what moves a recording of a
+    /// root that runs, since the clock gate holds every translate while a transition runs outside the rows of a list (`ScrollGate`,
+    /// `Retain::running_rows`), and a row of a list is built again by the translate.
     fn holds_only_a_run_a_patch_follows(&self, below: &Below) -> bool {
         if self.vol.dynamic == 0 && !below.dynamic {
             return true;
         }
-        !self.scroller.is_some_and(|scroller| scroller.div) && !below.busy && (self.vol.dynamic == 0 || self.runs_a_paint_transition())
+        !below.busy && (self.vol.dynamic == 0 || self.runs_a_paint_transition())
     }
 
     /// Whether something below is handed to a stacking context around the element, which a patch of the element
@@ -858,6 +868,15 @@ pub(crate) fn costly(tree: &crate::retained_tree::RetainedTree, element: &crate:
         })
 }
 
+/// What `Retain::can_be_patch_root` makes of an element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatchRootJudgement {
+    No,
+    Yes,
+    /// A root only while nothing runs or sleeps in the window.
+    WhileQuiet,
+}
+
 /// What `Retain::scan_patch_root` finds in a subtree.
 #[derive(Clone, Copy, Default)]
 struct PatchRootScan {
@@ -867,15 +886,36 @@ struct PatchRootScan {
     /// lifting.
     lifts: bool,
     /// Something below is handed to a stacking context around the element, which the element does not form
-    /// (`Node::hands_lifts_out`): it is no patch root.
+    /// (`Node::hands_lifts_out`) and is not made one for (`pseudo_context`): it is no patch root.
     lifts_out: bool,
+    /// The element holds what is lifted below it as a stacking context at `z-index: 0` would, though it is a
+    /// `position` with `z-index: auto` that forms none: nothing in it can have another `z-index`
+    /// (`layout::stacking::is_context_candidate`). The build makes it the sink of what it lifts for as long as
+    /// nothing above it hides it (`Inherited::visibility_set`), which is the only thing that is not in the
+    /// subtree.
+    pseudo_context: bool,
+    /// Something below the element, in the context the element is in, may have a `z-index` other than 0, or the
+    /// element itself may (`layout::stacking::may_leave_z_zero`), as the subtree says it: whether an element is an item of the
+    /// flex or grid container it is in is the container's to say, so a run of a transition that only an item takes
+    /// (`ZEscape::as_item`) is in `z_escapes_as_item` for it to count.
+    z_escapes: bool,
+    /// The element, or an element in it that is not in a context of its own and has a `display: contents` parent chain to it, may
+    /// have a `z-index` other than 0 if it is an item.
+    z_escapes_as_item: bool,
     /// Something below the element (not the element) is worth a root of its own (`Retain::worth`): a patch
     /// root records nothing inside it, so it would take that root from the frames.
     root_below: bool,
     /// The element or something below it is worth a root of its own.
     rooted: bool,
+    /// The element or something below it is one the build excludes from every record (`Exclusion::declared`): a root that
+    /// holds it is left unrecorded and refused when it is left, with the roots inside it that it kept the frames from
+    /// making. Nothing in a `display: none` element is: the build returns at it, before every exclusion.
+    excludes: bool,
     /// Something in it has a size an intrinsic keyword gives, or declares or follows a group.
     unfit: bool,
+    /// A transition of the element or of something below it can run on more than a colour (`hover_paint::can_run_a_lift`):
+    /// the root is refused while a run that lifts is current in it (`Retain::runs_a_lift_in`).
+    can_run_a_lift: bool,
 }
 
 /// What a node adds up to with what is below it, filled in bottom-up when the build is done.
@@ -941,6 +981,9 @@ pub(crate) struct Sources<'a> {
     /// The elements a Web Animations command touched since the frame before. A transition that had
     /// finished runs again after `play()`, and nothing in its last build said it could.
     pub commanded: Vec<u64>,
+    /// The elements with a run in effect on `z-index` or `visibility`, by what they run on (`motion::Z_INDEX_RUN`,
+    /// `motion::VISIBILITY_RUN`): CSS animations and transitions, and the ones a script started, asleep or not.
+    pub stacking_runs: Vec<(u64, u8)>,
     /// The elements with `content-visibility: auto` that are to show or skip their content
     /// otherwise than their last build did (`layout::content_visibility::Relevance::pending`).
     pub relevance: Vec<u64>,
@@ -1237,6 +1280,12 @@ struct Relocation {
     /// `Sources::lazy_builds` and `Sources::relocations` at the first pass before.
     lazy_builds: u64,
     relocations: u64,
+    /// The scrollers whose roots gpui built late since the last first pass (`Retain::note_late_build`).
+    late: Vec<gpui::ScrollKey>,
+    /// The scrollers a frame moved in place since the last first pass (`Retain::note_translated`).
+    translated: Vec<gpui::ScrollKey>,
+    /// The scrollers whose roots made the late builds that the rest in force was judged by.
+    judged: Vec<gpui::ScrollKey>,
     /// Frames still to go without planning to move roots.
     rest: u32,
     /// The length of the next stretch: 0 while the roots that were planned to move did.
@@ -1264,6 +1313,15 @@ pub(crate) struct Retain {
     /// kept for its later passes and the pass that builds the frame again to compare it: what a root is judged by must
     /// not move between them, and a build that finishes moves it.
     quiet: bool,
+    /// The elements that a run of an opacity, a transform or a filter lifts, as the frame before left them: they run (`dynamic`),
+    /// are lifted by the last build and declare nothing that lifts them. Taken with `quiet`, for the same reason. A transition
+    /// list names such a property without any run being current, so it does not refuse a patch root; a run that is does
+    /// (`Retain::runs_a_lift_in`), for the element in it to be the unit of its own run that a patch root would suppress.
+    lift_runs: FxHashSet<u64>,
+    /// The elements with a run in effect on `z-index` or `visibility` (`Sources::stacking_runs`), as the frame began: no card is the
+    /// context of what it lifts while one is in it (or, for a `visibility`, above it), whatever its style says
+    /// (`Retain::forms_pseudo_context`). Taken with `quiet`, for the same reason.
+    stacking_runs: FxHashMap<u64, u8>,
     #[cfg(test)]
     frame_log: Vec<bool>,
     /// Whether a frame skips the building of what the sources say did not change, and hands it
@@ -1274,6 +1332,9 @@ pub(crate) struct Retain {
     /// lifted. For measuring which to lift first; nothing reuses anything.
     lifted: u32,
     verify: bool,
+    /// Whether `check_declared` runs, see `declared.rs`.
+    #[cfg(feature = "test-support")]
+    declared_guard: bool,
     /// The smallest subtree that is skipped.
     min_root: u32,
     open: bool,
@@ -1313,9 +1374,12 @@ pub(crate) struct Retain {
     /// elements the subtree holds (up to one more than a patch root may), by the revision of the subtree
     /// (`can_be_patch_root`).
     patch_root_scans: FxHashMap<u64, (u64, PatchRootScan)>,
+    /// The elements the last judgement made a patch root only because nothing runs in the window (`Self::can_be_patch_root`): no hover
+    /// that paints and no row of a list holds them, so a run in one ends it as a root.
+    quiet_only_roots: FxHashSet<u64>,
     /// What the style of an element says of whether its hover only paints, which every scan of a subtree asks again
     /// of every element in it.
-    hover_scans: crate::style_memo::StyleMemo<crate::events::hover_paint::Paints>,
+    hover_scans: crate::style_memo::StyleMemo<bool>,
     /// A virtual list's row is being built, in a session of its own (`begin_row`): the list builds
     /// its rows in layout, after the render that entered the list closed the page's session.
     row: bool,
@@ -1545,11 +1609,15 @@ impl Retain {
             pass: 1,
             elements: 0,
             quiet: true,
+            lift_runs: FxHashSet::default(),
+            stacking_runs: FxHashMap::default(),
             #[cfg(test)]
             frame_log: Vec::new(),
             planning: enabled && !cfg!(test),
             lifted: 0,
             verify: cfg!(test) || std::env::var_os("GPUIX_RETAIN_VERIFY").is_some(),
+            #[cfg(feature = "test-support")]
+            declared_guard: cfg!(test),
             min_root: std::env::var("GPUIX_RETAIN_MIN_ROOT")
                 .ok()
                 .and_then(|min| min.parse().ok())
@@ -1569,6 +1637,7 @@ impl Retain {
             makes_anchors: true,
             makes_box_roots: true,
             patch_root_scans: FxHashMap::default(),
+            quiet_only_roots: FxHashSet::default(),
             hover_scans: Default::default(),
             row: false,
             row_parent_shape: 0,
@@ -1769,6 +1838,8 @@ impl Retain {
         self.elements = sources.tree.elements.len();
         if sources.pass == 1 && !sources.reference {
             self.quiet = self.dynamic.is_empty() && self.dormant.is_empty();
+            self.lift_runs = self.lifting_runs(sources.tree);
+            self.stacking_runs = sources.stacking_runs.iter().copied().collect();
         }
         self.backoff.resting = self.enabled && self.rests(&sources);
         #[cfg(test)]
@@ -1801,6 +1872,8 @@ impl Retain {
         let moved = relocations.wrapping_sub(relocation.relocations);
         relocation.lazy_builds = lazy_builds;
         relocation.relocations = relocations;
+        let late = std::mem::take(&mut relocation.late);
+        let translated = std::mem::take(&mut relocation.translated);
         if relocation.planned > 0 {
             // A root put elsewhere is a build that was not made, and one built late costs about a
             // fifth of a build more than building it in the frame: a few that are put are worth
@@ -1808,13 +1881,42 @@ impl Retain {
             if moved * 4 < built {
                 relocation.gap = (relocation.gap * 2).clamp(1, BACKOFF_CAP);
                 relocation.rest = relocation.gap;
+                relocation.judged = late;
             } else {
                 relocation.gap = 0;
+                relocation.judged.clear();
             }
         }
         relocation.planned = 0;
+        // A frame drawn by moving the roots a scroll carried is the proof that they move: a page that
+        // scrolls by translates never has a frame that plans and finds the moves worth the builds (it
+        // draws none whole), and the ticks do not run this, so what a burst of late builds set would
+        // otherwise count down only in the whole frames after it, each built unrecorded. Only the
+        // translate of a scroller whose roots were built late proves it: another scroller of the window
+        // moving says nothing of roots that cannot move.
+        if translated.iter().any(|key| relocation.judged.contains(key)) {
+            relocation.gap = 0;
+            relocation.rest = 0;
+            relocation.judged.clear();
+        }
         relocation.resting = relocation.rest > 0;
         relocation.rest = relocation.rest.saturating_sub(1);
+    }
+
+    /// gpui built a root of `scroller` late, see [`Self::learn_relocation`]. A root of no scroller is not
+    /// one a translate moves.
+    pub(crate) fn note_late_build(&mut self, scroller: Option<Scroller>) {
+        let Some(scroller) = scroller else { return };
+        if !self.relocation.late.contains(&scroller.key) {
+            self.relocation.late.push(scroller.key);
+        }
+    }
+
+    /// A frame moved the content of the scroller `key` in place.
+    fn note_translated(&mut self, key: gpui::ScrollKey) {
+        if !self.relocation.translated.contains(&key) {
+            self.relocation.translated.push(key);
+        }
     }
 
     /// Forgets the elements the tree destroyed. A record of one is never read again (ids are not
@@ -1841,6 +1943,7 @@ impl Retain {
         self.woken.retain(|id| tree.elements.contains_key(id));
         self.skipping.retain(|id| tree.elements.contains_key(id));
         self.patch_root_scans.retain(|id, _| tree.elements.contains_key(id));
+        self.quiet_only_roots.retain(|id| tree.elements.contains_key(id));
         self.entry_starts.retain(|id, _| tree.elements.contains_key(id));
     }
 
@@ -1975,6 +2078,7 @@ impl Retain {
     /// frame shown has, so a tick or a build after it does not find the scroller moved again (`Unpatchable::Sourced`). The
     /// other scrollers are as the frame shown has them: one that script moved meanwhile is moved for the next frame that builds.
     pub(crate) fn note_scrolls_translated(&mut self, scrolls: &HashMap<u64, gpui::ScrollHandle>, translated: gpui::ScrollKey) {
+        self.note_translated(translated);
         for (id, handle) in scrolls {
             if handle.scroll_key() == translated {
                 self.seen.scrolls.insert(*id, offset_bits(handle));
@@ -2556,7 +2660,9 @@ impl Retain {
     /// keyword gives or declares or follows a group, and one of:
     /// - it declares a hover that only paints, or holds an element that does, and lifts nothing out of it (`may_lift`)
     ///   unless it is a row of a list, which consumes what is lifted in it: a root that lifts is recorded as one that
-    ///   hands elements to the stacking context around, and the roots in it are recorded for it as they were;
+    ///   hands elements to the stacking context around, and the roots in it are recorded for it as they were. A `position`
+    ///   with `z-index: auto` whose subtree cannot have another `z-index` than 0 is made the context of what it lifts
+    ///   (`forms_pseudo_context`), and lifts nothing out of it, unless `hides_above` (`Inherited::visibility_set`);
     /// - it is a row of a virtual list, whatever its style: what a row holds is built whole already, as a patch root's is;
     /// - it holds no element that is worth a root of its own, lifts nothing, and nothing runs or sleeps in the window:
     ///   a patch root records nothing inside it, which for such an element changes nothing that was recorded (a unit
@@ -2568,24 +2674,157 @@ impl Retain {
         id: u64,
         colors: &crate::color::ColorContext,
         lengths: &crate::css::length::LengthContext,
+        hides_above: bool,
+        controls: &crate::retained_tree::ControlStyles,
     ) -> bool {
         if !self.open || !self.planning || !self.makes_patch_roots {
             return false;
         }
-        let scan = self.scan_patch_root(tree, id, colors, lengths);
+        let judged = self.judge_patch_root(tree, id, colors, lengths, hides_above, controls);
+        if judged == PatchRootJudgement::WhileQuiet {
+            self.quiet_only_roots.insert(id);
+        } else {
+            self.quiet_only_roots.remove(&id);
+        }
+        judged != PatchRootJudgement::No
+    }
+
+    /// Whether the patch root `id` is one only while nothing runs in the window, and `found` (what a patch of it built) holds a
+    /// run that was not running: the frame built whole after the patch is not quiet, so it records no root there. A root that a
+    /// hover or a row makes is recorded whatever runs in it.
+    pub(crate) fn starts_a_run_in_a_quiet_root(&self, id: u64, found: &[(u64, u8)]) -> bool {
+        self.quiet_only_roots.contains(&id) && found.iter().any(|&(element, bits)| bits != 0 && !self.dynamic.contains_key(&element))
+    }
+
+    fn judge_patch_root(
+        &mut self,
+        tree: &crate::retained_tree::RetainedTree,
+        id: u64,
+        colors: &crate::color::ColorContext,
+        lengths: &crate::css::length::LengthContext,
+        hides_above: bool,
+        controls: &crate::retained_tree::ControlStyles,
+    ) -> PatchRootJudgement {
+        let scan = self.scan_patch_root(tree, id, colors, lengths, controls);
         if scan.unfit || scan.size > PATCH_ROOT_MAX_ELEMENTS {
-            return false;
+            return PatchRootJudgement::No;
         }
         let Some(element) = tree.elements.get(&id) else {
-            return false;
+            return PatchRootJudgement::No;
         };
         if crate::layout::stacking::is_virtual_row(tree, element) {
-            return true;
+            return PatchRootJudgement::Yes;
         }
-        if scan.lifts_out {
+        // The recording refuses a root that holds an excluded element when it is left, after the roots in it were kept from
+        // being made: the rows of a scroller would be roots of their own if it did not take the element above them.
+        if scan.excludes {
+            return PatchRootJudgement::No;
+        }
+        let lifts_out = scan.lifts_out || (scan.pseudo_context && (hides_above || self.stacking_run_near(tree, id)));
+        if lifts_out || (scan.can_run_a_lift && self.runs_a_lift_in(tree, id)) {
+            return PatchRootJudgement::No;
+        }
+        if scan.hovers {
+            PatchRootJudgement::Yes
+        } else if self.quiet && !scan.root_below && (self.worth(scan.size, false) || costly(tree, element)) {
+            PatchRootJudgement::WhileQuiet
+        } else {
+            PatchRootJudgement::No
+        }
+    }
+
+    /// Whether the element `id` is made the context of what is lifted in it, though its style forms none: a `position` with
+    /// `z-index: auto` that declares a hover that paints, nothing below which can have a `z-index` other than 0
+    /// (`layout::stacking::is_context_candidate`; paint and hit order are those of a context at 0 by CSS 2.1 Appendix E). The build
+    /// flags the element for gpui and for its record with this, and the scan of a patch root takes it as a context in
+    /// the same way, so they cannot differ. Not decided by the state of the window: the same tree gives the same answer in
+    /// every pass.
+    ///
+    /// What the scan of the subtree cannot say is asked of the build and of the frame. The build says whether `id` is a
+    /// context already, or one the list around it absorbs the lift of (`context_already`), its style as it is built (`style`: a
+    /// `visibility` that a run gave it) and whether an element above it sets a `visibility` (`Inherited::visibility_set`), since
+    /// a hidden element is a lift barrier. The frame says whether a run on a `z-index` is in the subtree, or one on a `visibility`
+    /// in it or above it (`stacking_runs`): a script made it (`Element.animate`) and no style of the subtree says so.
+    ///
+    /// A `visibility` set below the card does not change the order: a hidden element holds what is in it in a barrier whichever
+    /// context is around it, and is lifted itself as any element is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forms_pseudo_context(
+        &mut self,
+        tree: &crate::retained_tree::RetainedTree,
+        id: u64,
+        resolved: &crate::resolved_style::Resolved,
+        item: bool,
+        style: Option<&crate::style::StyleDesc>,
+        context_already: bool,
+        inherited: &crate::renderer::Inherited,
+        controls: &crate::retained_tree::ControlStyles,
+    ) -> bool {
+        !context_already
+            && !inherited.visibility_set
+            && style.is_some_and(|style| style.visibility.is_none())
+            && crate::layout::stacking::is_context_candidate(resolved, item)
+            && self.scan_patch_root(tree, id, &inherited.colors, &inherited.lengths, controls).pseudo_context
+            && !self.stacking_run_near(tree, id)
+    }
+
+    /// Whether a run in effect on `z-index` or `visibility` is on an element in the subtree of `id` (`id` included), or a run
+    /// on `visibility` on an element above it: the frame began with it (`Sources::stacking_runs`).
+    fn stacking_run_near(&self, tree: &crate::retained_tree::RetainedTree, id: u64) -> bool {
+        if self.stacking_runs.is_empty() {
             return false;
         }
-        scan.hovers || (self.quiet && !scan.root_below && (self.worth(scan.size, false) || costly(tree, element)))
+        let mut above = Some(id);
+        while let Some(up) = above {
+            if self.stacking_runs.get(&up).is_some_and(|runs| runs & crate::motion::VISIBILITY_RUN != 0) {
+                return true;
+            }
+            above = tree.elements.get(&up).and_then(|element| element.parent);
+        }
+        self.stacking_runs.keys().any(|run| {
+            let mut at = Some(*run);
+            while let Some(up) = at {
+                if up == id {
+                    return true;
+                }
+                at = tree.elements.get(&up).and_then(|element| element.parent);
+            }
+            false
+        })
+    }
+
+    /// The elements that a run of an opacity, a transform or a filter lifts now, and no declared style does: what runs (`dynamic`)
+    /// was lifted by its last build (a `lift_z`, or `lift_run`, which a transform that a run keeps at every value sets) and
+    /// declares nothing that lifts it (`hover_paint::may_lift`; one that does is the scan's to refuse).
+    fn lifting_runs(&self, tree: &crate::retained_tree::RetainedTree) -> FxHashSet<u64> {
+        self.dynamic
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.records.get(id).is_some_and(|record| record.lift_run || record.lift_z.is_some())
+                    && tree
+                        .elements
+                        .get(id)
+                        .is_some_and(|element| !element.style.as_deref().is_some_and(crate::events::hover_paint::may_lift))
+            })
+            .collect()
+    }
+
+    /// Whether a run that lifts (`lift_runs`) is on the element `id` or below it. A root that holds one is no patch root: what
+    /// is built inside a patch root has no unit of its own (`begin_unit`), so the run would be built whole by every tick,
+    /// where an element outside one is a unit that the ticks patch. The run's own start is a frame built whole (it is no
+    /// paint), which leaves this set for the frame after.
+    fn runs_a_lift_in(&self, tree: &crate::retained_tree::RetainedTree, id: u64) -> bool {
+        self.lift_runs.iter().any(|run| {
+            let mut at = Some(*run);
+            while let Some(up) = at {
+                if up == id {
+                    return true;
+                }
+                at = tree.elements.get(&up).and_then(|element| element.parent);
+            }
+            false
+        })
     }
 
     /// What a subtree holds that a patch root is judged by: whether `id` or something below it declares a hover that
@@ -2603,6 +2842,7 @@ impl Retain {
         id: u64,
         colors: &crate::color::ColorContext,
         lengths: &crate::css::length::LengthContext,
+        controls: &crate::retained_tree::ControlStyles,
     ) -> PatchRootScan {
         let Some(element) = tree.elements.get(&id) else {
             return PatchRootScan::default();
@@ -2616,20 +2856,44 @@ impl Retain {
             .style
             .as_ref()
             .map(|style| self.hover_scans.of_one(style, crate::events::hover_paint::paint_hover_of));
-        let mut hovers = hover_paints.is_some_and(|paints| paints.settled(tree, id));
-        let lifts_itself = crate::events::hover_paint::may_lift_in_any_state(element, hover_paints, colors, lengths);
+        let hovers_itself = hover_paints == Some(true);
+        let mut hovers = hovers_itself;
+        let lifts_itself = crate::events::hover_paint::may_lift_in_any_state(tree, element, hover_paints, colors, lengths, controls);
         let mut lifted_below = false;
         let mut unfit = element
             .style
             .as_deref()
             .is_some_and(|style| crate::events::hover_paint::has_intrinsic_size(style) || crate::events::hover_paint::uses_groups(style));
         let mut root_below = false;
+        // The build returns at `display: none` before it excludes anything, so nothing in it counts. Read as the element
+        // declares it, which a `display` transition that keeps it built (`display_held`) does not change: the scan is
+        // cached by the revision of the subtree, which that does not move, and the build is the backstop. A subtree that
+        // `content-visibility` skips is not left out for the same reason: whether it is skipped is the relevance of the
+        // moment, not a revision.
+        let hidden = crate::layout::box_generation::declares_display_none(element);
+        let mut excludes = !hidden && Exclusion::declared(tree, element).is_some();
+        let mut z_escapes_below = false;
+        let mut z_escapes_as_item_below = false;
+        let holds_items = crate::layout::stacking::is_flex_or_grid_container(tree, element);
+        let is_contents = tree.display_of(element).0;
+        let mut can_run_a_lift = element.style.as_deref().is_some_and(crate::events::hover_paint::can_run_a_lift);
         let mut size = 1;
         for child in crate::layout::generated::layout_children(tree, element).iter() {
-            let below = self.scan_patch_root(tree, *child, colors, lengths);
+            let below = self.scan_patch_root(tree, *child, colors, lengths, controls);
             hovers |= below.hovers;
+            can_run_a_lift |= below.can_run_a_lift;
             lifted_below |= below.lifts;
+            z_escapes_below |= below.z_escapes;
+            // The children of a `display: contents` element are items of the container around it, which that one says.
+            if is_contents {
+                z_escapes_as_item_below |= below.z_escapes_as_item;
+            } else {
+                z_escapes_below |= holds_items
+                    && below.z_escapes_as_item
+                    && tree.elements.get(child).is_some_and(|child| !crate::layout::stacking::is_virtual_row(tree, child));
+            }
             unfit |= below.unfit;
+            excludes |= !hidden && below.excludes;
             root_below |= below.rooted;
             size += below.size;
             if size > PATCH_ROOT_MAX_ELEMENTS {
@@ -2638,15 +2902,58 @@ impl Retain {
         }
         // Something that lifts is in the context of the element if it forms one: certain only if it does in every
         // state it is built in, so an element that might form one is judged as one that does not.
-        let forms_context =
-            lifted_below && crate::events::hover_paint::forms_context_in_every_state(element, hover_paints, colors, lengths);
-        let lifts_out = lifted_below && !forms_context;
+        let context_in_every_state = crate::events::hover_paint::forms_context_in_every_state(tree, element, hover_paints, colors, lengths, controls);
+        let forms_context = lifted_below && context_in_every_state;
+        // A `position` with `z-index: auto` is painted as a context at 0 when nothing it holds can have another `z-index`: what
+        // is below it is in its context and not in the one around it, and is no more lifted out of it. Only for the element that
+        // declares the hover, where it makes a patch root: every `relative` box that holds an `absolute` one would otherwise change
+        // how it is recorded, and so would a container of hover rows, which would take the roots of its rows (a virtual list's
+        // `position: relative` container of absolute rows is a patch root of its own rows, and no scroll patch moves them from a
+        // root that holds them). Unfit subtrees hold a group, which a lifted element does not see past its context.
+        let pseudo_context = hovers_itself
+            && lifted_below
+            && !context_in_every_state
+            && !z_escapes_below
+            && !unfit
+            && size <= PATCH_ROOT_MAX_ELEMENTS
+            && crate::layout::stacking::may_form_context_alone(tree, element, colors, lengths);
+        let lifts_out = lifted_below && !forms_context && !pseudo_context;
         let lifts = lifts_itself || lifts_out;
+        // An element that is a context in every state keeps the `z-index` of what is below it; its own is the context's around it.
+        let escape = crate::layout::stacking::may_leave_z_zero(element);
+        let z_escapes = escape.always || (z_escapes_below && !context_in_every_state);
+        let z_escapes_as_item = escape.as_item || (is_contents && z_escapes_as_item_below);
         let scanned = if size > PATCH_ROOT_MAX_ELEMENTS {
-            PatchRootScan { hovers: false, size: PATCH_ROOT_MAX_ELEMENTS + 1, lifts, lifts_out, root_below: true, rooted: true, unfit }
+            PatchRootScan {
+                hovers: false,
+                size: PATCH_ROOT_MAX_ELEMENTS + 1,
+                lifts,
+                lifts_out,
+                pseudo_context: false,
+                z_escapes: true,
+                z_escapes_as_item: false,
+                root_below: true,
+                rooted: true,
+                excludes,
+                unfit,
+                can_run_a_lift,
+            }
         } else {
             let rooted = root_below || self.worth(size, false) || costly(tree, element);
-            PatchRootScan { hovers, size, lifts, lifts_out, root_below, rooted, unfit }
+            PatchRootScan {
+                hovers,
+                size,
+                lifts,
+                lifts_out,
+                pseudo_context,
+                z_escapes,
+                z_escapes_as_item,
+                root_below,
+                rooted,
+                excludes,
+                unfit,
+                can_run_a_lift,
+            }
         };
         self.patch_root_scans.insert(id, (element.subtree_revision, scanned));
         scanned
@@ -2779,6 +3086,63 @@ impl Retain {
             rows.insert(root);
         }
         Some(rows.into_iter().collect())
+    }
+
+    /// Whether a transition that `drives` says runs is in a root that a translate would move from its recording and not build again:
+    /// one that is no row of a list (`Self::running_rows` is the rows). `ClockAsked` does not say it for a root a scroll took wholly
+    /// out of its clip: the run is culled with the root and asks for no frames, but it goes on, so the recording of the root is of an
+    /// instant before the translate that brings it back into view. The elements asked are the ones that were found to run
+    /// (`Self::dynamic`, or `Self::dormant` for one asleep), since `drives` alone says nothing of where they are. `drives` is asked
+    /// of the shapes of an `<svg>` too: a shape's run is a bit on its host, and its state is under the shape's id. It is true only for
+    /// a time that moves, since a paused transition holds its value and the recording of it is right at any later instant.
+    pub(crate) fn runs_outside_rows(&self, tree: &crate::retained_tree::RetainedTree, drives: impl Fn(u64) -> bool) -> bool {
+        let in_a_row = |id: u64| {
+            self.root_holding(tree, id).is_some_and(|root| {
+                self.plan.patch_root_ids.contains(&root)
+                    && tree.elements.get(&root).is_some_and(|element| crate::layout::stacking::is_virtual_row(tree, element))
+            })
+        };
+        let moves = |id: u64| {
+            drives(id)
+                || tree
+                    .elements
+                    .get(&id)
+                    .is_some_and(|element| crate::custom_elements::svg_tree::shapes(tree, element).any(|shape| drives(shape.id)))
+        };
+        let asleep = self.dormant.iter().filter(|(id, _)| !self.woken.contains(id));
+        self.dynamic
+            .iter()
+            .chain(asleep)
+            .any(|(&id, &bits)| bits & Dynamic::Transition as u8 != 0 && moves(id) && !in_a_row(id))
+    }
+
+    /// Whether an element that runs (a transition, a keyframe, a clock) is in the patch root or unit `root` of the last frame built whole.
+    pub(crate) fn root_runs(&self, tree: &crate::retained_tree::RetainedTree, root: u64) -> bool {
+        self.dynamic.keys().any(|&id| !self.sleeps(id) && self.root_holding(tree, id) == Some(root))
+    }
+
+    /// Whether a patch of the root `root` asks gpui for `OutsideClip` (`Window::patch_blocker_while_running`): it is declined when
+    /// the root lies wholly outside the clip it was recorded under and a run in it is what the patch paints again. That is a root that
+    /// runs, or a root that a hover may start a run in. A commit starts none: a commit to an idle root there (a row of the overdraw
+    /// that data updates) is a patch.
+    pub(crate) fn asks_outside_clip(&self, tree: &crate::retained_tree::RetainedTree, root: u64, by_commit: bool) -> bool {
+        self.root_runs(tree, root) || (!by_commit && self.root_may_start_run(tree, root))
+    }
+
+    /// Whether a hover could start a transition in the patch root or unit `root`: an element in it declares one that is more than
+    /// `none`, a state style included. Which property the hover changes is not asked: a hover patch is of a change that only paints, and
+    /// the transition lists that a colour change starts nothing on are rare (`motion::transitions_start_only_colours` answers it for
+    /// a list and a change that are known at the build, which a root outside its clip is not asked).
+    pub(crate) fn root_may_start_run(&self, tree: &crate::retained_tree::RetainedTree, root: u64) -> bool {
+        let mut open = vec![root];
+        while let Some(id) = open.pop() {
+            let Some(element) = tree.elements.get(&id) else { continue };
+            if element.style.as_deref().is_some_and(crate::motion::declares_transitions) {
+                return true;
+            }
+            open.extend(element.children.iter().copied());
+        }
+        false
     }
 
     /// Whether the last frame built whole has the element `id` as an anchor.
@@ -3299,6 +3663,8 @@ impl Retain {
             enter,
             vol: Vol::default(),
             exclusion,
+            #[cfg(feature = "test-support")]
+            own_exclusions: declared::Reasons::default(),
             lift_z: None,
             forms_context: false,
             lift_run: false,
@@ -3732,6 +4098,10 @@ impl Retain {
     /// the others: a reason found in the build replaces it, so that a unit that is the table can
     /// tell the parts the table paints from what is excluded for another reason.
     pub(crate) fn exclude(&mut self, reason: Exclusion) {
+        #[cfg(feature = "test-support")]
+        if let Some(node) = self.top() {
+            node.own_exclusions.insert(reason);
+        }
         let Some(reason) = self.unless_lifted(reason) else { return };
         if let Some(node) = self.top() {
             match node.exclusion {
@@ -4475,6 +4845,7 @@ mod tests {
             measured: Vec::new(),
             links: Vec::new(),
             commanded: Vec::new(),
+            stacking_runs: Vec::new(),
             relevance: Vec::new(),
             customs: Vec::new(),
             motion: Vec::new(),
@@ -4554,6 +4925,7 @@ mod tests {
             measured: Vec::new(),
             links: Vec::new(),
             commanded: Vec::new(),
+            stacking_runs: Vec::new(),
             relevance: Vec::new(),
             customs: Vec::new(),
             motion: Vec::new(),
@@ -4628,6 +5000,7 @@ mod tests {
             measured: Vec::new(),
             links: Vec::new(),
             commanded: Vec::new(),
+            stacking_runs: Vec::new(),
             relevance: Vec::new(),
             customs: Vec::new(),
             motion: Vec::new(),
@@ -4714,6 +5087,7 @@ mod tests {
             measured: changes.measured,
             links: changes.links,
             commanded: changes.commanded,
+            stacking_runs: Vec::new(),
             relevance: changes.relevance,
             customs: Vec::new(),
             motion: Vec::new(),
@@ -4851,6 +5225,7 @@ mod tests {
             measured: Vec::new(),
             links: Vec::new(),
             commanded: Vec::new(),
+            stacking_runs: Vec::new(),
             relevance: Vec::new(),
             customs: Vec::new(),
             motion: motion.to_vec(),
@@ -5025,6 +5400,7 @@ mod tests {
             measured: Vec::new(),
             links: Vec::new(),
             commanded: Vec::new(),
+            stacking_runs: Vec::new(),
             relevance: Vec::new(),
             customs: Vec::new(),
             motion: Vec::new(),
@@ -5706,6 +6082,51 @@ mod tests {
         assert_eq!(retain.relocation.gap, 0);
     }
 
+    #[test]
+    fn a_translate_after_a_burst_of_late_builds_ends_the_rest() {
+        let cards = 7;
+        let mut retain = Retain::new();
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.learn_relocation(40, 5);
+        assert!(retain.relocation.resting, "a burst of late builds rests");
+        // Frames drawn by moving the roots of the scroller whose roots were built late happened since: the
+        // next frames plan again, and the next burst starts from a stretch of one.
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.relocation.translated.push(cards);
+        retain.learn_relocation(80, 5);
+        assert!(!retain.relocation.resting);
+        assert_eq!((retain.relocation.gap, retain.relocation.rest), (0, 0));
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.learn_relocation(120, 5);
+        assert_eq!(retain.relocation.gap, 1, "no translate since: the back-off is kept for a page whose roots do not move");
+        assert!(retain.relocation.resting);
+    }
+
+    #[test]
+    fn a_translate_of_another_scroller_does_not_end_the_rest() {
+        let (cards, elsewhere) = (7, 8);
+        let mut retain = Retain::new();
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.learn_relocation(40, 5);
+        assert!(retain.relocation.resting);
+        // A list or another scroller of the window moved in place, and the cards that cannot move were not part of it.
+        retain.relocation.planned = 20;
+        retain.relocation.late.push(cards);
+        retain.relocation.translated.push(elsewhere);
+        retain.learn_relocation(80, 5);
+        assert_eq!(retain.relocation.gap, 2, "the stretch doubles as if nothing moved");
+        assert!(retain.relocation.resting);
+        // The roots that were built late belonged to no scroller: no translate proves they move.
+        retain.relocation.planned = 20;
+        retain.relocation.translated.push(cards);
+        retain.learn_relocation(120, 5);
+        assert_eq!(retain.relocation.gap, 4);
+    }
+
     #[gpui::test]
     fn a_page_that_does_not_move_is_one_retainable_root(cx: &mut gpui::TestAppContext) {
         let scene = Scene::new(cx, page([CARD; 3]));
@@ -6289,6 +6710,7 @@ mod tests {
             measured: Vec::new(),
             links: Vec::new(),
             commanded: Vec::new(),
+            stacking_runs: Vec::new(),
             relevance: Vec::new(),
             customs: Vec::new(),
             motion: Vec::new(),
@@ -6316,6 +6738,8 @@ mod tests {
         revisions: HashMap<u64, u64>,
         /// The custom elements the registry holds when a frame begins, with their `retain_state`.
         customs: Vec<(u64, Option<u64>)>,
+        /// The elements with a run on a `z-index` or a `visibility` when a frame begins (`Sources::stacking_runs`).
+        stacking_runs: Vec<(u64, u8)>,
         /// The elements that declare a hover that only paints, or hold one.
         patch_roots: FxHashSet<u64>,
         /// The elements whose style and parent's make them candidates for a box root.
@@ -6346,6 +6770,7 @@ mod tests {
                 scrolls: HashMap::new(),
                 revisions: HashMap::new(),
                 customs: Vec::new(),
+                stacking_runs: Vec::new(),
                 patch_roots: FxHashSet::default(),
                 box_roots: FxHashSet::default(),
                 placed: FxHashSet::default(),
@@ -6363,6 +6788,7 @@ mod tests {
             let mut sources = sources_of(&self.tree, &self.focus, &self.handles, &self.scrolls, hovered, layout_only);
             sources.customs = self.customs.clone();
             sources.hover_paint = std::mem::take(&mut self.hover_paint);
+            sources.stacking_runs = self.stacking_runs.clone();
             self.retain.begin_frame(sources);
             build(self);
             self.retain.finish_frame();
@@ -6574,18 +7000,18 @@ mod tests {
     #[test]
     fn a_list_records_its_rows_to_cover_the_travel_of_a_row_that_is_shown() {
         let window = gpui::WindowId::from(4);
-        let list = Scroller::of_list(window, gpui::size(gpui::px(900.0), gpui::px(780.0)), gpui::px(512.0), gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        let list = Scroller::of_list(window, 0, gpui::size(gpui::px(900.0), gpui::px(780.0)), gpui::px(512.0), gpui::size(gpui::px(1000.0), gpui::px(600.0)));
         // Built at the far side of the overdraw, a row of at most `ROOT_VIEWPORTS` viewports is shown until it
         // leaves across the viewport.
         assert_eq!(list.overscan, gpui::px(780.0 * 3.0 + 512.0));
-        let unlaid = Scroller::of_list(window, gpui::size(gpui::px(0.0), gpui::px(0.0)), gpui::px(512.0), gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        let unlaid = Scroller::of_list(window, 0, gpui::size(gpui::px(0.0), gpui::px(0.0)), gpui::px(512.0), gpui::size(gpui::px(1000.0), gpui::px(600.0)));
         assert_eq!(unlaid.overscan, gpui::px(600.0 * 3.0 + 512.0));
     }
 
     #[test]
     fn a_pass_that_only_lays_out_skips_a_root_with_the_overscan_it_was_wrapped_with() {
         let window = gpui::WindowId::from(1);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         // A list laid out empty is no scroller, and the entry is wrapped to stay where it is.
@@ -6603,7 +7029,7 @@ mod tests {
     #[test]
     fn the_content_under_a_scroller_first_found_in_a_painted_frame_is_still_recorded_to_be_moved() {
         let window = gpui::WindowId::from(2);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         assert!(page_in(&mut page, false, Some(list)).is_none());
@@ -6627,7 +7053,7 @@ mod tests {
     #[test]
     fn a_record_made_to_be_moved_is_built_again_where_its_scroller_moves_nothing_now() {
         let window = gpui::WindowId::from(3);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         assert!(page_in(&mut page, false, Some(list)).is_none());
@@ -7355,6 +7781,134 @@ mod tests {
     }
 
     #[test]
+    fn a_hover_may_start_a_run_in_a_root_only_where_an_element_declares_a_transition() {
+        // 1 > [2 (a root) > 3 > 4, 5 (a root beside) > 6]
+        let mut tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "div", None),
+            (3, Some(2), "div", None),
+            (4, Some(3), "div", None),
+            (5, Some(1), "div", None),
+            (6, Some(5), "div", None),
+        ]);
+        let retain = Retain::new();
+        assert!(!retain.root_may_start_run(&tree, 2), "no transition declared");
+        let declared = |transition: &str| {
+            Arc::new(crate::style::StyleDesc { transition: Some(transition.to_owned()), ..Default::default() })
+        };
+        tree.set_style_arc(4, declared("none"));
+        assert!(!retain.root_may_start_run(&tree, 2), "`none` starts nothing");
+        tree.set_style_arc(4, declared("background-color 150ms"));
+        assert!(retain.root_may_start_run(&tree, 2), "an element below the root declares one");
+        assert!(!retain.root_may_start_run(&tree, 5), "the root beside declares none");
+    }
+
+    #[test]
+    fn a_root_outside_its_clip_is_asked_about_when_it_runs_or_a_hover_may_start_a_run_in_it() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        // 1 > [2 (a root) > 3, 4 (a root) > 5]
+        let mut tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "div", None),
+            (3, Some(2), "div", None),
+            (4, Some(1), "div", None),
+            (5, Some(4), "div", None),
+        ]);
+        let mut retain = Retain::new();
+        retain.plan.patch_root_ids.extend([2, 4]);
+        let (hover, commit) = (false, true);
+        assert!(!retain.asks_outside_clip(&tree, 2, hover), "an idle root with no transition: the hover that leaves it is a patch");
+        assert!(!retain.asks_outside_clip(&tree, 2, commit));
+        tree.set_style_arc(3, Arc::new(crate::style::StyleDesc { transition: Some("color 150ms".to_owned()), ..Default::default() }));
+        assert!(retain.asks_outside_clip(&tree, 2, hover), "an idle root where a hover starts a run");
+        assert!(!retain.asks_outside_clip(&tree, 2, commit), "a commit to an idle root is a patch, whatever it declares");
+        assert!(!retain.asks_outside_clip(&tree, 4, hover), "the root beside declares none");
+        retain.dynamic.insert(5, TRANSITION);
+        assert!(retain.asks_outside_clip(&tree, 4, hover) && retain.asks_outside_clip(&tree, 4, commit), "a root that runs, whoever changes it");
+        retain.dormant.insert(5, TRANSITION);
+        assert!(!retain.asks_outside_clip(&tree, 4, commit), "a run asleep is no run that a patch paints");
+    }
+
+    #[test]
+    fn a_run_in_a_root_that_is_no_row_holds_what_a_translate_would_move_though_no_frame_asks_for_it() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        // 1 > [2 (a div scroller) > 3 (a root of it) > 4, 5 (virtual-list) > 6 (a row) > 7]
+        let tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "div", None),
+            (3, Some(2), "div", None),
+            (4, Some(3), "div", None),
+            (5, Some(1), "virtual-list", None),
+            (6, Some(5), "div", None),
+            (7, Some(6), "div", None),
+        ]);
+        let mut retain = Retain::new();
+        retain.plan.patch_root_ids.extend([3, 6]);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "nothing runs");
+        retain.dormant.insert(7, TRANSITION);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "a row of a list is built again by the translate");
+        retain.dormant.insert(4, Dynamic::Blink as u8);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "only a transition");
+        retain.dormant.insert(4, TRANSITION);
+        assert!(retain.runs_outside_rows(&tree, |_| true), "a root of a div scroller is moved from its recording");
+        retain.woken.insert(4);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "the bits of one asleep that a build woke are the bits of `dynamic` now");
+        retain.dynamic.insert(4, TRANSITION);
+        assert!(retain.runs_outside_rows(&tree, |_| true), "a run the last build found, in a root that no frame asked another for");
+        assert!(!retain.runs_outside_rows(&tree, |id| id != 4), "bits that no transition running is behind are what a run left when it ended");
+        retain.dynamic.remove(&4);
+        retain.dynamic.insert(7, TRANSITION);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "a run in a row of a list");
+    }
+
+    #[test]
+    fn a_shape_run_in_an_svg_of_a_root_that_is_no_row_holds_what_a_translate_would_move() {
+        // 1 > 2 (a div scroller) > 3 (a root of it) > 4 (svg) > 5 (circle)
+        let tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), "div", None), (4, Some(3), "svg", None), (5, Some(4), "circle", None)]);
+        let mut retain = Retain::new();
+        retain.plan.patch_root_ids.insert(3);
+        retain.dynamic.insert(4, Dynamic::Transition as u8);
+        assert!(retain.runs_outside_rows(&tree, |id| id == 5), "the state is under the shape, the bit on the svg");
+        assert!(!retain.runs_outside_rows(&tree, |id| id == 3), "a time that moves elsewhere is no run of the svg");
+    }
+
+    #[test]
+    fn a_run_a_patch_starts_in_a_root_that_is_one_only_while_quiet_is_found() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        let mut retain = Retain::new();
+        retain.dynamic.insert(5, TRANSITION);
+        assert!(!retain.starts_a_run_in_a_quiet_root(3, &[(4, TRANSITION)]), "a root a hover or a row makes keeps its recording under a run");
+        retain.quiet_only_roots.insert(3);
+        assert!(retain.starts_a_run_in_a_quiet_root(3, &[(4, TRANSITION)]));
+        assert!(retain.starts_a_run_in_a_quiet_root(3, &[(4, Dynamic::Animation as u8)]));
+        assert!(!retain.starts_a_run_in_a_quiet_root(3, &[(4, 0)]), "nothing runs in it");
+        assert!(!retain.starts_a_run_in_a_quiet_root(3, &[(5, TRANSITION)]), "a run that went on is no start");
+    }
+
+    #[test]
+    fn a_run_in_a_patch_root_of_a_div_scroller_is_no_row_of_a_list_and_is_not_built_again_by_a_translate() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        // 1 > [2 (a div scroller) > 3 (a root of it) > 4, 5 (virtual-list) > 6 (a row) > 7]
+        let tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "div", None),
+            (3, Some(2), "div", None),
+            (4, Some(3), "div", None),
+            (5, Some(1), "virtual-list", None),
+            (6, Some(5), "div", None),
+            (7, Some(6), "div", None),
+        ]);
+        let mut retain = Retain::new();
+        retain.plan.patch_root_ids.extend([3, 6]);
+        retain.dynamic.insert(4, TRANSITION);
+        assert_eq!(retain.running_rows(&tree), None, "a patch root of a div scroller that runs holds every translate (`Clock`), as a root outside any scroller does");
+        retain.dynamic.insert(7, TRANSITION);
+        assert_eq!(retain.running_rows(&tree), None, "the run in the row does not make the run in the div root a row's");
+        retain.dynamic.remove(&4);
+        assert_eq!(retain.running_rows(&tree), Some(vec![6]), "the row alone is built again by a translate of its list");
+    }
+
+    #[test]
     fn a_patch_notes_the_run_it_starts_on_an_element_a_build_woke_that_no_frame_has_settled() {
         const TRANSITION: u8 = Dynamic::Transition as u8;
         let mut retain = Retain::new();
@@ -7634,7 +8188,7 @@ mod tests {
     #[test]
     fn a_row_root_is_relocatable_whatever_is_lifted_inside_its_context_and_whether_it_lifts_itself() {
         let window = gpui::WindowId::from(4);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 3, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         // `None` is what the renderer decides for the root of a row: the list's lift barrier takes its own
         // position. A row is a stacking context, so the absolute children of a mailbox row stay in it.
@@ -7650,7 +8204,7 @@ mod tests {
     #[test]
     fn a_root_is_relocatable_unless_it_is_watched_and_lifts_itself() {
         let window = gpui::WindowId::from(5);
-        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         // `watched`: 0 nothing, 1 the root carries the relevance watch, 2 an element two levels below it does.
         let root_skip = |lift_z: Option<i32>, forms_context: bool, child_lifted: bool, watched: u8| {
@@ -7755,7 +8309,7 @@ mod tests {
     #[test]
     fn a_root_that_hands_a_retained_root_of_its_own_to_the_context_is_not_moved_unless_a_context_is_between() {
         let window = gpui::WindowId::from(6);
-        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false };
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let overscan = Some(gpui::px(390.0));
         // A lifted element that is a root of its own is a hole in the recording of the root, and one that is
@@ -7864,11 +8418,149 @@ mod tests {
         for (id, style) in styles {
             page.tree.set_style_arc(id, Arc::new(style));
         }
-        page.retain.scan_patch_root(&page.tree, root, &page.inherited.colors, &page.inherited.lengths)
+        page.retain.scan_patch_root(&page.tree, root, &page.inherited.colors, &page.inherited.lengths, &Default::default())
     }
 
     fn style_of(json: &str) -> crate::style::StyleDesc {
         serde_json::from_str(json).expect("a style")
+    }
+
+    #[test]
+    fn a_patch_root_scan_holds_what_the_build_excludes_from_every_record() {
+        let excludes = |styles: &[(u64, &str)]| {
+            let styles = styles.iter().map(|(id, json)| (*id, style_of(json))).collect::<Vec<_>>();
+            let mut page = Units::new();
+            for (id, style) in styles {
+                page.tree.set_style_arc(id, Arc::new(style));
+            }
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).excludes
+        };
+        for (what, json) in [
+            ("a scroller", r#"{"overflow":"auto"}"#),
+            ("an `overflow-y: scroll` one", r#"{"overflowY":"scroll"}"#),
+            ("a sticky box", r#"{"position":"sticky"}"#),
+            ("a fixed box", r#"{"position":"fixed"}"#),
+            ("a `display: contents` box", r#"{"display":"contents"}"#),
+            ("an intrinsic width", r#"{"width":"max-content"}"#),
+        ] {
+            assert!(excludes(&[(3, json)]), "{what} below");
+            assert!(excludes(&[(2, json)]), "{what} as the root itself");
+        }
+        // The table itself is no part of it: what it holds is, and a table with no part holds nothing.
+        let collapse = r#"{"borderCollapse":"collapse"}"#;
+        assert!(excludes(&[(2, collapse)]), "a collapsed table with parts");
+        assert!(!excludes(&[(3, collapse)]), "a collapsed table with none");
+        assert!(!excludes(&[(2, r#"{"borderCollapse":"separate"}"#)]));
+        for (what, json) in [
+            ("a clipped box that is not scrolled", r#"{"overflow":"hidden"}"#),
+            ("a relative box", r#"{"position":"relative"}"#),
+            ("a box with a width", r#"{"width":"200px"}"#),
+            ("no style", "{}"),
+        ] {
+            assert!(!excludes(&[(3, json)]), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_patch_root_scan_holds_nothing_the_build_excludes_inside_a_display_none_element() {
+        let scan = |kind: &str, hidden: &str, below: &str| {
+            let mut page = Units::new();
+            page.tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), kind, None), (4, Some(3), "div", None), (5, Some(1), "div", None)]);
+            page.tree.set_style_arc(3, Arc::new(style_of(hidden)));
+            page.tree.set_style_arc(4, Arc::new(style_of(below)));
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).excludes
+        };
+        let shown = r#"{"display":"block"}"#;
+        for (what, json) in [
+            ("a fixed box", r#"{"position":"fixed"}"#),
+            ("a scroller", r#"{"overflowX":"auto"}"#),
+            ("a max-content width", r#"{"width":"max-content"}"#),
+            ("a `display: contents` box", r#"{"display":"contents"}"#),
+        ] {
+            assert!(scan("div", shown, json), "{what} below a box that is shown");
+            assert!(!scan("div", r#"{"display":"none"}"#, json), "{what} below a `display: none` box");
+        }
+        assert!(scan("div", shown, r#"{"position":"fixed"}"#));
+        assert!(!scan("div", r#"{"display":"none","position":"fixed"}"#, "{}"), "a hidden box is no fixed one");
+        assert!(!scan("virtual-list", r#"{"display":"none"}"#, "{}"), "nor a hidden virtual list");
+        assert!(scan("virtual-list", shown, "{}"));
+    }
+
+    #[test]
+    fn the_declared_check_counts_an_exclusion_the_tree_does_not_declare_and_one_it_declares_and_the_build_did_not_make() {
+        let mismatches = |style: &str, built: &[Exclusion]| {
+            let mut page = Units::new();
+            let style = Arc::new(style_of(style));
+            page.tree.set_style_arc(3, style.clone());
+            crate::perf_counters::reset();
+            page.frame(&[], false, |page| {
+                page.element(1, None, |page| {
+                    page.element(3, None, |page| {
+                        for reason in built {
+                            page.retain.exclude(*reason);
+                        }
+                        page.retain.check_declared(&page.tree, &page.tree.elements[&3], Some(&style));
+                    });
+                });
+            });
+            crate::perf_counters::snapshot().declared_mismatches
+        };
+        assert_eq!(mismatches(r#"{"overflow":"auto"}"#, &[Exclusion::Scroller]), 0);
+        assert_eq!(mismatches(r#"{"position":"sticky"}"#, &[Exclusion::Sticky]), 0);
+        assert_eq!(mismatches("{}", &[]), 0);
+        assert_eq!(mismatches("{}", &[Exclusion::Scroller]), 1, "built and not declared");
+        assert_eq!(mismatches(r#"{"overflow":"auto"}"#, &[]), 1, "declared and not built");
+        assert_eq!(mismatches(r#"{"position":"fixed"}"#, &[Exclusion::Sticky]), 1, "another reason");
+        // What no declared fact says is not compared.
+        assert_eq!(mismatches("{}", &[Exclusion::CustomElement, Exclusion::Svg]), 0);
+    }
+
+    #[test]
+    fn a_patch_root_scan_holds_a_scroller_and_a_display_contents_box_only_where_the_build_makes_one() {
+        let excludes = |kind: &str, json: &str, scroll_listener: bool| {
+            let mut page = Units::new();
+            page.tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), kind, None), (5, Some(1), "div", None)]);
+            page.tree.set_style_arc(3, Arc::new(style_of(json)));
+            if scroll_listener {
+                page.tree.set_event_listener(3, "scroll".to_owned(), true);
+            }
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).excludes
+        };
+        // Only a host element has a scroll handle, and a `display: contents` one is built apart from it.
+        for kind in ["div", "section", "ul"] {
+            assert!(excludes(kind, r#"{"overflow":"auto"}"#, false), "{kind}");
+            assert!(excludes(kind, r#"{"display":"contents"}"#, false), "{kind}");
+            assert!(excludes(kind, r#"{"overflow":"hidden"}"#, true), "{kind} reports its scroll");
+        }
+        for kind in ["svg", "markdown", "code-block"] {
+            assert!(!excludes(kind, r#"{"overflow":"auto"}"#, false), "{kind} has no scroll handle");
+            assert!(!excludes(kind, r#"{"display":"contents"}"#, false), "{kind} is no `display: contents` host");
+            assert!(!excludes(kind, r#"{"overflow":"hidden"}"#, true), "{kind} has nothing to report");
+        }
+        assert!(excludes("svg", r#"{"position":"sticky"}"#, false), "a position is read of every kind");
+    }
+
+    #[test]
+    fn a_patch_root_scan_holds_the_props_listeners_and_kinds_the_build_excludes() {
+        let scan = |page: &mut Units| page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).excludes;
+        for key in ["highlight", "layout"] {
+            let mut page = Units::new();
+            assert!(!scan(&mut page));
+            page.tree.set_custom_prop(3, key.to_owned(), serde_json::json!("x"));
+            assert!(scan(&mut page), "a {key} below");
+        }
+        for kind in ["virtual-list", "anchored"] {
+            let mut page = Units::new();
+            page.tree = tree_of(&[(1, None, "div", None), (2, Some(1), "div", None), (3, Some(2), kind, None), (4, Some(2), "div", None), (5, Some(1), "div", None)]);
+            assert!(scan(&mut page), "{kind} below");
+        }
+        // `onScroll` is a paint reporter only on an element that has an offset: a clipped one does, a visible one has no handle.
+        for (style, reports) in [(r#"{"overflow":"hidden"}"#, true), ("{}", false)] {
+            let mut page = Units::new();
+            page.tree.set_style_arc(3, Arc::new(style_of(style)));
+            page.tree.set_event_listener(3, "scroll".to_owned(), true);
+            assert_eq!(scan(&mut page), reports, "{style}");
+        }
     }
 
     #[test]
@@ -7906,7 +8598,6 @@ mod tests {
         assert!(!refused(scan_of([(2, style_of(&format!(r##"{{{faded},"hover":{{"backgroundColor":"#eee"}}}}"##))), (3, dot()), (4, plain())])));
         for restyled in [
             r#""animation":"fade-in 1s forwards""#,
-            r#""transition":"opacity 1s""#,
             r#""active":{"opacity":1}"#,
             r#""focus":{"opacity":1}"#,
             r#""focusWithin":{"opacity":1}"#,
@@ -7916,6 +8607,14 @@ mod tests {
             let scan = scan_of([(2, style_of(&format!("{{{faded},{restyled}}}"))), (3, dot()), (4, plain())]);
             assert!(refused(scan), "{restyled}: the opacity may not be the one the element is built with");
         }
+        // A transition list is no state: it lifts nothing until a run is current (`Retain::runs_a_lift_in`), so the opacity that is
+        // declared is the one the element is built with, and the scan says that the list could run one.
+        let scan = scan_of([(2, style_of(&format!(r#"{{{faded},"transition":"opacity 1s"}}"#))), (3, dot()), (4, plain())]);
+        assert!(!refused(scan) && scan.can_run_a_lift);
+        let scan = scan_of([(2, plain()), (3, style_of(r#"{"transition":"opacity 1s"}"#)), (4, plain())]);
+        assert!(!scan.lifts && !scan.lifts_out && scan.can_run_a_lift);
+        let scan = scan_of([(2, plain()), (3, style_of(r#"{"transition":"color 1s"}"#)), (4, plain())]);
+        assert!(!scan.can_run_a_lift);
         // A lifted child below an element with a state that is not a hover: it may form no context.
         let scan = scan_of([(2, style_of(r#"{"opacity":0.5,"active":{"opacity":1}}"#)), (3, dot()), (4, plain())]);
         assert!(scan.lifts_out);
@@ -7973,6 +8672,267 @@ mod tests {
         assert!(scan.lifts_out);
         let scan = scan_from(1, [(1, plain()), (2, plain()), (3, plain()), (4, plain()), (5, plain())]);
         assert!(!scan.lifts_out && !scan.lifts);
+    }
+
+    /// The card `2` of `1 > 2 > (3, 4), 5`: a `relative` box that a hover repaints.
+    const POSITIONED_CARD: &str = r##"{"position":"relative","hover":{"backgroundColor":"#eee"}}"##;
+
+    fn vars_of(json: &str) -> crate::style::StyleDesc {
+        crate::css::var_substitution::parse(json.as_bytes()).expect("a style")
+    }
+
+    #[test]
+    fn a_relative_card_holds_what_is_lifted_in_it_while_nothing_in_it_can_have_a_z_index() {
+        let plain = || style_of("{}");
+        let card = || style_of(POSITIONED_CARD);
+        let held = |child: crate::style::StyleDesc| {
+            let scan = scan_of([(2, card()), (3, child), (4, plain())]);
+            assert!(scan.lifts, "the card lifts itself");
+            (scan.pseudo_context, scan.lifts_out)
+        };
+        // The badge is at `auto` or 0 in every state: it paints as it would in the card were it a context at 0.
+        for badge in [
+            r#"{"position":"absolute"}"#,
+            r#"{"position":"absolute","zIndex":0}"#,
+            r#"{"position":"absolute","zIndex":"auto"}"#,
+            r#"{"position":"relative","transition":"color 1s"}"#,
+            r#"{"position":"absolute","transition":"opacity 1s, transform 1s"}"#,
+            r#"{"position":"absolute","opacity":0.5}"#,
+            r#"{"position":"absolute","transform":"scale(1.1)"}"#,
+            r##"{"position":"absolute","hover":{"backgroundColor":"#eee"}}"##,
+        ] {
+            assert_eq!(held(style_of(badge)), (true, false), "{badge}");
+        }
+        // Another z-index is placed in the context around the card, below or above it.
+        for badge in [
+            r#"{"position":"absolute","zIndex":1}"#,
+            r#"{"position":"absolute","zIndex":-1}"#,
+            r#"{"position":"absolute","zIndex":0.6}"#,
+            // In a state, a variant or a container rule.
+            r##"{"position":"absolute","hover":{"zIndex":5}}"##,
+            r##"{"position":"absolute","focus":{"zIndex":5}}"##,
+            r##"{"position":"absolute","focusWithin":{"zIndex":5}}"##,
+            r##"{"position":"absolute","hover":{"backgroundColor":"#eee","hover":{"zIndex":5}}}"##,
+            r##"{"position":"absolute","groupHover":{"zIndex":5}}"##,
+            // Which a run gives it: an animation (its keyframes are not known), or a transition from one it left.
+            r#"{"position":"absolute","animation":"rise 1s"}"#,
+            r#"{"position":"absolute","active":{"animation":"rise 1s"}}"#,
+            r#"{"position":"absolute","transition":"all 1s"}"#,
+            r#"{"position":"absolute","transition":"z-index 1s"}"#,
+            r#"{"position":"absolute","zIndex":0,"transition":"all 1s"}"#,
+            r#"{"position":"absolute","transitionDuration":"1s"}"#,
+        ] {
+            assert_eq!(held(style_of(badge)), (false, true), "{badge}");
+        }
+        // A `var()` that may be a z-index, in the base style or in a state, and a transition list that is not known yet.
+        for badge in [
+            r#"{"position":"absolute","zIndex":"var(--z)"}"#,
+            r##"{"position":"absolute","hover":{"zIndex":"var(--z)"}}"##,
+            r#"{"position":"absolute","transition":"var(--list)"}"#,
+        ] {
+            assert_eq!(held(vars_of(badge)), (false, true), "{badge}");
+        }
+        // Motion can move any property of it.
+        let mut page = Units::new();
+        page.tree.set_style_arc(2, Arc::new(card()));
+        page.tree.set_style_arc(3, Arc::new(style_of(r#"{"position":"absolute"}"#)));
+        page.tree.set_style_arc(4, Arc::new(plain()));
+        let colors = page.inherited.colors.clone();
+        let lengths = page.inherited.lengths.clone();
+        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default()).pseudo_context);
+        page.tree.set_custom_prop(3, "motion".to_string(), serde_json::json!({"animate": {"x": 1}}));
+        let scan = page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default());
+        assert!(!scan.pseudo_context && scan.lifts_out, "motion on the badge");
+    }
+
+    #[test]
+    fn a_relative_card_is_no_context_where_its_own_style_can_give_it_a_z_index_or_hide_what_it_holds() {
+        let plain = || style_of("{}");
+        let badge = || style_of(r#"{"position":"absolute"}"#);
+        let hover = r##""hover":{"backgroundColor":"#eee"}"##;
+        let held = |card: &str| scan_of([(2, style_of(card)), (3, badge()), (4, plain())]).pseudo_context;
+        for card in [r#"{"position":"relative","#, r#"{"position":"absolute","#] {
+            assert!(held(&format!("{card}{hover}}}")), "{card}");
+        }
+        for card in [
+            // Not positioned, or a context already.
+            format!("{{{hover}}}"),
+            format!(r#"{{"position":"static",{hover}}}"#),
+            format!(r#"{{"position":"fixed",{hover}}}"#),
+            format!(r#"{{"position":"relative","zIndex":2,{hover}}}"#),
+            format!(r#"{{"position":"relative","zIndex":0,{hover}}}"#),
+            format!(r#"{{"position":"relative","opacity":0.5,{hover}}}"#),
+            // A z-index or a visibility that a state, a run or a var() gives it.
+            format!(r#"{{"position":"relative","focus":{{"zIndex":2}},{hover}}}"#),
+            format!(r#"{{"position":"relative","active":{{"visibility":"hidden"}},{hover}}}"#),
+            format!(r#"{{"position":"relative","visibility":"visible",{hover}}}"#),
+            format!(r#"{{"position":"relative","animation":"rise 1s",{hover}}}"#),
+        ] {
+            assert!(!held(&card), "{card}");
+        }
+        let scan = scan_of([(2, vars_of(r##"{"position":"relative","zIndex":"var(--z)","hover":{"backgroundColor":"#eee"}}"##)), (3, badge()), (4, plain())]);
+        assert!(!scan.pseudo_context);
+        // The element that declares the hover is the one that benefits: a container of hover rows (a virtual list's `relative`
+        // box of absolute rows) is recorded as before, and its rows are its roots.
+        let scan = scan_of([(2, style_of(r#"{"position":"relative"}"#)), (3, badge()), (4, plain())]);
+        assert!(!scan.pseudo_context && scan.lifts_out);
+        let rows = style_of(r##"{"position":"relative","width":10}"##);
+        let hover_row = style_of(r##"{"position":"absolute","hover":{"backgroundColor":"#eee"}}"##);
+        let scan = scan_of([(2, rows), (3, hover_row), (4, plain())]);
+        assert!(scan.hovers && !scan.pseudo_context && scan.lifts_out);
+        // Nothing lifted in it, nothing to hold.
+        let scan = scan_of([(2, style_of(POSITIONED_CARD)), (3, plain()), (4, plain())]);
+        assert!(!scan.pseudo_context && !scan.lifts_out);
+    }
+
+    #[test]
+    fn a_z_index_that_is_in_a_context_below_the_card_is_not_one_in_the_card() {
+        let plain = || style_of("{}");
+        let badge = |z: i32| style_of(&format!(r#"{{"position":"absolute","zIndex":{z}}}"#));
+        let held = |inner: &str, z: i32| {
+            // `1 > 2 > (3 > 6, 4), 5`: the card is 2, holding 3, which holds the badge 6.
+            let mut page = Units::new();
+            page.tree.create_element(6, "div".into());
+            page.tree.append_child(3, 6);
+            for (id, style) in [(2, style_of(POSITIONED_CARD)), (3, style_of(inner)), (4, plain()), (6, badge(z))] {
+                page.tree.set_style_arc(id, Arc::new(style));
+            }
+            page.retain.scan_patch_root(&page.tree, 2, &page.inherited.colors, &page.inherited.lengths, &Default::default()).pseudo_context
+        };
+        // The badge sorts in the context that 3 forms, in every state it is built in.
+        assert!(held(r#"{"opacity":0.5}"#, 5));
+        assert!(held(r#"{"position":"relative","zIndex":0}"#, 5));
+        assert!(held(r#"{"transform":"scale(1.1)"}"#, -3));
+        assert!(held(r##"{"opacity":0.5,"hover":{"backgroundColor":"#eee"}}"##, 5));
+        // The badge is in the card's context when 3 forms none, or only in some states.
+        assert!(!held(r#"{}"#, 5));
+        assert!(!held(r#"{"position":"relative"}"#, 5));
+        assert!(!held(r#"{"opacity":0.5,"active":{"opacity":1}}"#, 5));
+        assert!(!held(r#"{"opacity":0.5,"animation":"fade 1s"}"#, 5));
+        // 3 is a context at 0, but is lifted into the card at its own z-index, which it may not have.
+        assert!(!held(r#"{"position":"relative","zIndex":5}"#, 0));
+        assert!(!held(r#"{"opacity":0.5,"position":"relative","zIndex":5}"#, 0));
+        assert!(held(r#"{"opacity":0.5,"position":"relative","zIndex":0}"#, 5));
+        // The badge at 0 is held either way.
+        assert!(held(r#"{}"#, 0));
+    }
+
+    /// Whether the build of the card 2 of `1 > 2 > 3, 4` makes it the context of what it lifts, as the page `page` is in.
+    fn forms_pseudo_context(page: &mut Units, hides_above: bool) -> bool {
+        let style = style_of(POSITIONED_CARD);
+        let resolved = crate::resolved_style::Resolved::of_style(&style, &page.inherited.colors, &page.inherited.lengths);
+        let mut inherited = page.inherited.clone();
+        inherited.visibility_set = hides_above;
+        page.retain.forms_pseudo_context(&page.tree, 2, &resolved, false, Some(&style), false, &inherited, &Default::default())
+    }
+
+    #[test]
+    fn a_transition_that_gives_a_z_index_only_to_an_item_is_the_container_s_to_count() {
+        let mut page = Units::new();
+        let colors = page.inherited.colors.clone();
+        let lengths = page.inherited.lengths.clone();
+        let card = |display: &str| style_of(&format!(r##"{{"position":"relative","display":"{display}","hover":{{"backgroundColor":"#eee"}}}}"##));
+        // 3 is in flow with a list that names `z-index`, and 4 is the badge the card lifts.
+        page.tree.set_style_arc(3, Arc::new(style_of(r#"{"transition":"all 1s"}"#)));
+        page.tree.set_style_arc(4, Arc::new(style_of(r#"{"position":"absolute"}"#)));
+        page.tree.set_style_arc(2, Arc::new(card("block")));
+        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default()).pseudo_context, "in flow, a z-index does not apply to it");
+        let child = page.retain.scan_patch_root(&page.tree, 3, &colors, &lengths, &Default::default());
+        assert!(!child.z_escapes && child.z_escapes_as_item, "what the subtree of 3 says does not depend on what it is in");
+        // The container's style changes and the child's subtree does not: what the child said is read again by the container.
+        for display in ["flex", "grid"] {
+            page.tree.set_style_arc(2, Arc::new(card(display)));
+            assert!(!page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default()).pseudo_context, "an item of a {display} container");
+        }
+        page.tree.set_style_arc(2, Arc::new(card("block")));
+        assert!(page.retain.scan_patch_root(&page.tree, 2, &colors, &lengths, &Default::default()).pseudo_context);
+    }
+
+    #[test]
+    fn an_element_that_hides_what_is_above_it_hands_its_lifts_to_the_context_around_it() {
+        let mut page = Units::new();
+        page.tree.set_style_arc(2, Arc::new(style_of(POSITIONED_CARD)));
+        page.tree.set_style_arc(3, Arc::new(style_of(r#"{"position":"absolute"}"#)));
+        let colors = page.inherited.colors.clone();
+        let lengths = page.inherited.lengths.clone();
+        assert!(forms_pseudo_context(&mut page, false));
+        // A lift barrier above it holds `visible` elements too, so what is lifted in the card is not lifted anywhere.
+        assert!(!forms_pseudo_context(&mut page, true));
+        page.frame(&[], false, |page| {
+            assert!(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false, &Default::default()));
+            assert!(!page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, true, &Default::default()));
+        });
+    }
+
+    #[test]
+    fn a_run_on_a_z_index_or_a_visibility_that_no_style_says_refuses_the_card() {
+        let colors = Units::new().inherited.colors.clone();
+        let lengths = Units::new().inherited.lengths.clone();
+        // `1 > 2 > (3, 4), 5`, with a `var()`-free badge: the style of the subtree says it holds.
+        let run_on = |element: u64, runs: u8| {
+            let mut page = Units::new();
+            page.tree.set_style_arc(2, Arc::new(style_of(POSITIONED_CARD)));
+            page.tree.set_style_arc(3, Arc::new(style_of(r#"{"position":"absolute"}"#)));
+            page.stacking_runs = vec![(element, runs)];
+            let patch_root = {
+                let mut answer = false;
+                page.frame(&[], false, |page| answer = page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false, &Default::default()));
+                answer
+            };
+            (forms_pseudo_context(&mut page, false), patch_root)
+        };
+        assert_eq!(run_on(5, crate::motion::Z_INDEX_RUN), (true, true), "a run outside the card");
+        for (element, runs, what) in [
+            (3, crate::motion::Z_INDEX_RUN, "a z-index run on the badge"),
+            (2, crate::motion::Z_INDEX_RUN, "a z-index run on the card"),
+            (3, crate::motion::VISIBILITY_RUN, "a visibility run on the badge"),
+            (2, crate::motion::VISIBILITY_RUN, "a visibility run on the card"),
+            (1, crate::motion::VISIBILITY_RUN, "a visibility run above the card"),
+        ] {
+            assert_eq!(run_on(element, runs), (false, false), "{what}");
+        }
+        // A z-index run above the card is the card's own `z-index`, which the context around it sorts: not a reason.
+        assert_eq!(run_on(1, crate::motion::Z_INDEX_RUN), (true, true), "a z-index run above the card");
+    }
+
+    #[test]
+    fn a_root_is_no_patch_root_while_a_run_that_lifts_is_current_in_it() {
+        #[derive(Clone, Copy)]
+        enum Run {
+            None,
+            Lifts,
+            Colour,
+        }
+        let mut page = Units::new();
+        page.tree.set_style_arc(2, Arc::new(style_of(r##"{"backgroundColor":"#fff","hover":{"backgroundColor":"#eee"}}"##)));
+        // The list names an opacity, which lifts nothing until a run of it is current.
+        page.tree.set_style_arc(3, Arc::new(style_of(r#"{"transition":"all 1s"}"#)));
+        let (colors, lengths) = (page.inherited.colors.clone(), page.inherited.lengths.clone());
+        let mut answers = Vec::new();
+        for run in [Run::None, Run::None, Run::Lifts, Run::Lifts, Run::Lifts, Run::Colour, Run::None] {
+            // Built whole, as the frame of a run's start or end is.
+            [1, 2, 3].into_iter().for_each(|id| page.edit(id));
+            page.frame(&[], false, |page| {
+                answers.push(page.retain.can_be_patch_root(&page.tree, 2, &colors, &lengths, false, &Default::default()));
+                page.element(1, None, |page| {
+                    assert!(!page.enter(2));
+                    assert!(!page.enter(3));
+                    match run {
+                        Run::None => {}
+                        Run::Lifts => {
+                            page.retain.dynamic(Dynamic::Transition);
+                            page.retain.lift_run(true);
+                            page.retain.stacking(|| (Some(0), false));
+                        }
+                        Run::Colour => page.retain.dynamic(Dynamic::Transition),
+                    }
+                    page.retain.exit();
+                    page.retain.exit();
+                });
+            });
+        }
+        // A run is known from the frame that built it: the frame that starts one is built whole, and the root is judged again after it.
+        assert_eq!(answers, [true, true, true, false, false, false, true]);
     }
 
     #[test]

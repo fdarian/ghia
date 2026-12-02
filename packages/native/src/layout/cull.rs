@@ -42,6 +42,29 @@ impl Subtree {
         Self { ink: Some(font_size + 2.0 + line_reach), painted: Some(font_size + 2.0 + line_reach), escapes: false }
     }
 
+    /// An atomic inline of a paragraph, whose `subtree` was built as the element it is: what it
+    /// draws past its own box, and how far the paragraph puts its box from the line it sits on
+    /// (a `position: relative` offset, a negative margin), `None` when that depends on a
+    /// percentage of the paragraph.
+    pub(crate) fn of_atomic(
+        subtree: Subtree,
+        offset: &gpui::Point<gpui::DefiniteLength>,
+        margin: &gpui::Edges<gpui::DefiniteLength>,
+    ) -> Subtree {
+        let displaced = [offset.x, offset.y]
+            .into_iter()
+            .map(|length| fixed_px(length).map(f32::abs))
+            .chain([margin.top, margin.right, margin.bottom, margin.left].map(|length| fixed_px(length).map(|px| (-px).max(0.0))))
+            .try_fold(0.0f32, |reach, length| length.map(|length| reach.max(length)));
+        let Some(displaced) = displaced else {
+            return Subtree::blocked();
+        };
+        let mut subtree = subtree;
+        subtree.ink = subtree.ink.map(|ink| ink + displaced);
+        subtree.painted = subtree.painted.map(|painted| painted + displaced);
+        subtree
+    }
+
     /// Something here may draw or be hit outside its box in a way this cannot bound, or needs its
     /// own prepaint and paint (a custom element, a virtual list), so it and what holds it stay.
     pub(crate) fn block(&mut self) {
@@ -113,6 +136,14 @@ impl Subtree {
             painted: painted_ink_outset(style, colors, lengths).zip(held.painted).map(|(own, below)| own.max(below)),
             escapes: escapes || (!positioned && held.escapes),
         }
+    }
+}
+
+/// `length` in px if it does not depend on the size of anything.
+fn fixed_px(length: gpui::DefiniteLength) -> Option<f32> {
+    match length {
+        gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(px)) => Some(f32::from(px)),
+        _ => None,
     }
 }
 
@@ -501,5 +532,37 @@ mod tests {
             Subtree::of_element(parent, Some(&clipping), false, &colors, &LengthContext::for_tests()).ink,
             None
         );
+    }
+
+    fn atomic(subtree: Subtree, offset: (gpui::DefiniteLength, gpui::DefiniteLength), margin: [gpui::DefiniteLength; 4]) -> Option<f32> {
+        let margin = gpui::Edges { top: margin[0], right: margin[1], bottom: margin[2], left: margin[3] };
+        Subtree::of_atomic(subtree, &gpui::Point { x: offset.0, y: offset.1 }, &margin).ink
+    }
+
+    #[test]
+    fn an_atomic_inline_reaches_by_its_own_ink_and_by_how_far_the_paragraph_displaces_it() {
+        let px = |value: f32| gpui::DefiniteLength::from(gpui::px(value));
+        let zero = px(0.0);
+        let mut shadowed = Subtree::empty();
+        shadowed.reach(6.0);
+        assert_eq!(atomic(Subtree::empty(), (zero, zero), [zero; 4]), Some(0.0));
+        assert_eq!(atomic(shadowed, (zero, zero), [zero; 4]), Some(6.0));
+        // A `position: relative` offset moves the box and its ink in either direction.
+        assert_eq!(atomic(shadowed, (px(-5.0), px(3.0)), [zero; 4]), Some(11.0));
+        // The line holds the margin box: a positive margin leaves the border box inside it, a negative one does not.
+        assert_eq!(atomic(Subtree::empty(), (zero, zero), [px(8.0); 4]), Some(0.0));
+        assert_eq!(atomic(Subtree::empty(), (zero, zero), [zero, zero, px(-4.0), zero]), Some(4.0));
+    }
+
+    #[test]
+    fn an_atomic_inline_displaced_by_a_percentage_or_that_cannot_be_culled_blocks_the_paragraph() {
+        let px = |value: f32| gpui::DefiniteLength::from(gpui::px(value));
+        let zero = px(0.0);
+        assert_eq!(atomic(Subtree::empty(), (gpui::relative(0.5), zero), [zero; 4]), None);
+        assert_eq!(atomic(Subtree::empty(), (zero, zero), [zero, gpui::relative(0.1), zero, zero]), None);
+        assert_eq!(atomic(Subtree::blocked(), (zero, zero), [zero; 4]), None);
+        let mut paragraph = Subtree::of_text(16.0, 0.0);
+        paragraph.merge(Subtree::of_atomic(Subtree::blocked(), &gpui::Point::default(), &gpui::Edges::default()));
+        assert_eq!(paragraph.outset(), None);
     }
 }

@@ -302,8 +302,17 @@ impl GpuixView {
             }
         };
         let by_commit = !self.tree.lock().unwrap().pending_restyles().is_empty();
-        for &id in ids.iter().filter(|id| self.retain.is_patch_root(**id) || self.retain.is_anchor(**id) || self.retain.is_box_root(**id)) {
-            if let Some(blocker) = window.patch_blocker(&crate::renderer::retained_id(id)) {
+        for &id in ids.iter().filter(|id| self.retain.is_patch_root(**id) || self.retain.is_unit(**id) || self.retain.is_anchor(**id) || self.retain.is_box_root(**id)) {
+            let retained = crate::renderer::retained_id(id);
+            // A root that lies outside its clip is declined only where a run in it is what is painted again: a root that runs,
+            // or one a hover may start a run in. An idle root there (a row of the overdraw that data updates, the row a hover
+            // leaves after a scroll took it out of view) is a patch.
+            let blocker = window.patch_blocker(&retained).or_else(|| {
+                let outside = window.patch_blocker_while_running(&retained)?;
+                let tree = self.tree.lock().unwrap();
+                self.retain.asks_outside_clip(&tree, id, by_commit).then_some(outside)
+            });
+            if let Some(blocker) = blocker {
                 let by = if self.retain.is_anchor(id) {
                     "Anchor"
                 } else if self.retain.is_box_root(id) && self.relays_out(id) {
@@ -352,16 +361,6 @@ impl GpuixView {
                 return None;
             };
             let patch_root = self.retain.is_patch_root(id);
-            // A frame built whole records no run in a `div` scroller (`Node::holds_only_a_run_a_patch_follows`), so a patch root there
-            // that left one would be a frame the verifier finds no root to compare with, and its ticks would paint what a scroll
-            // moved from where the build left it. The frame is built whole instead. Only a patch root in a `div` scroller: a patch
-            // root there never holds a run a frame found, so what it finds is what the patch started, where a unit in a scroller holds
-            // the run a frame found in it and its ticks patch it. A row of a list is no such root: a frame that moves the rows builds
-            // the ones that hold a run again where it puts them.
-            if patch_root && unit.in_div_scroller && unit.dynamic.iter().any(|&(_, bits)| bits & TRANSITION != 0) {
-                self.patch.decline(declining.key("RunningInScroller".to_owned()));
-                return None;
-            }
             // An anchor or a box root is not among the roots the ticks of a run select (`Retain::root_holding`), and the frame
             // built whole after the patch does not record one while a run is in it, so a run that a patch started in one
             // would have no root to tick. The frame is built whole, which records it as the unit it is then.
@@ -371,6 +370,21 @@ impl GpuixView {
                     self.patch.decline(declining.key("RunInRelaidRoot".to_owned()));
                     return None;
                 }
+            }
+            // A root that is one only because nothing runs in the window (`Retain::can_be_patch_root`) is no root once a run starts in
+            // it: the frame built whole after the patch is not quiet, records nothing there, and has nothing for the verifier to
+            // compare the patch with. A hover root keeps its recording whatever runs in it, so a hover that starts a run is a patch.
+            if patch_root && self.retain.starts_a_run_in_a_quiet_root(id, &unit.dynamic) {
+                self.patch.decline(declining.key("RunInQuietRoot".to_owned()));
+                return None;
+            }
+            // A tick that ends the run of an `<svg>` is a frame built whole. The row that holds it is no patch root (a shape's run is not one
+            // a patch root may hold), so nothing records it while the run goes on, and the frame after the end records it: a root recorded
+            // around the `<svg>` leaves it, a unit, no recording of its own, and the patch of the last tick has none for the verifier to
+            // compare. A unit that is the row itself has no root above it.
+            if self.retain.is_unit(id) && self.ends_an_svg_run(id, &unit.dynamic) {
+                self.patch.decline(declining.key("RunEnded".to_owned()));
+                return None;
             }
             tapes.push((id, unit.tape));
             units.push((unit.id, unit.element));
@@ -384,6 +398,13 @@ impl GpuixView {
             }
         }
         Some(Built { units, tapes, anchors, dynamic, started, stepped })
+    }
+
+    /// Whether the unit `id`, an `<svg>`, found no transition running that it was found running when the frame was built whole.
+    fn ends_an_svg_run(&self, id: u64, found: &[(u64, u8)]) -> bool {
+        let tree = self.tree.lock().unwrap();
+        tree.elements.get(&id).is_some_and(|element| element.element_type == "svg")
+            && found.iter().any(|&(element, bits)| element == id && bits & TRANSITION == 0 && self.retain.runs_a_transition(element))
     }
 
     /// Lays out and prepaints the patch the tree is waiting for, ahead of the draw, so that a read of
