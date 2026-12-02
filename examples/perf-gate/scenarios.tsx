@@ -327,9 +327,9 @@ function sortedEntries(counts: Record<string, number>): [string, number][] {
 type Crossings = 'patched' | { patched: number; whole: Record<string, number> }
 
 /** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour.
- *  `crossings` says how the span is drawn, for a section that is drawn whole today or in part (a `patch.unpatchable` reason names
- *  the frames that were built whole), or that is patched and could regress to whole frames with its counts re-recorded. */
-function idiomHover(name: string, section: SectionName, transitions: boolean, crossings?: Crossings): Scenario {
+ *  `crossings` says how the span is drawn: every hover-idiom scenario names it, so a regression to whole frames fails here instead of being
+ *  re-recorded (a `patch.unpatchable` reason names the frames that were built whole). */
+function idiomHover(name: string, section: SectionName, transitions: boolean, crossings: Crossings): Scenario {
   return {
     name,
     fixture: { name: 'hover-idioms' },
@@ -355,22 +355,20 @@ function idiomHover(name: string, section: SectionName, transitions: boolean, cr
           }
         },
         verify() {
-          if (crossings !== undefined) {
-            const outcome = patchOutcome(session)
-            const patched = outcome.patchedFrames - outcomeBefore.patchedFrames
-            const whole: Record<string, number> = {}
-            for (const [reason, count] of Object.entries(outcome.unpatchable)) {
-              const moved = count - (outcomeBefore.unpatchable[reason] ?? 0)
-              if (moved !== 0) whole[reason] = moved
-            }
-            if (crossings === 'patched') {
-              if (patched < STEPS) throw new Error(`${name}: ${patched} frames of the span were patched, expected at least ${STEPS}`)
-              if (Object.keys(whole).length > 0) throw new Error(`${name}: frames were built whole: ${JSON.stringify(whole)}`)
-            } else if (patched !== crossings.patched || JSON.stringify(sortedEntries(whole)) !== JSON.stringify(sortedEntries(crossings.whole))) {
-              throw new Error(
-                `${name}: ${patched} frames of the span were patched and ${JSON.stringify(whole)} built whole, expected ${crossings.patched} and ${JSON.stringify(crossings.whole)}`,
-              )
-            }
+          const outcome = patchOutcome(session)
+          const patched = outcome.patchedFrames - outcomeBefore.patchedFrames
+          const whole: Record<string, number> = {}
+          for (const [reason, count] of Object.entries(outcome.unpatchable)) {
+            const moved = count - (outcomeBefore.unpatchable[reason] ?? 0)
+            if (moved !== 0) whole[reason] = moved
+          }
+          if (crossings === 'patched') {
+            if (patched < STEPS) throw new Error(`${name}: ${patched} frames of the span were patched, expected at least ${STEPS}`)
+            if (Object.keys(whole).length > 0) throw new Error(`${name}: frames were built whole: ${JSON.stringify(whole)}`)
+          } else if (patched !== crossings.patched || JSON.stringify(sortedEntries(whole)) !== JSON.stringify(sortedEntries(crossings.whole))) {
+            throw new Error(
+              `${name}: ${patched} frames of the span were patched and ${JSON.stringify(whole)} built whole, expected ${crossings.patched} and ${JSON.stringify(crossings.whole)}`,
+            )
           }
           // Outside the span: the runs that the crossings started finish.
           if (transitions) for (let i = 0; i < IDIOM_TRANSITION_FRAMES; i++) session.frame()
@@ -514,15 +512,15 @@ export const scenarios: Scenario[] = [
   },
   hover('hover', 'inline'),
   hover('hover-transition', 'transition'),
-  idiomHover('hover-idiom-baseline', 'baseline', false),
-  idiomHover('hover-positioned-child', 'positioned-child', false),
-  idiomHover('hover-positioned-child-static-row', 'positioned-child-static-row', false),
-  idiomHover('hover-transition-default', 'transition-default', true),
-  idiomHover('hover-transition-all', 'transition-all', true),
-  idiomHover('hover-listener', 'listener', false),
-  idiomHover('hover-table-row', 'table-row', false),
-  idiomHover('hover-row-transition-child', 'row-transition-child', false),
-  idiomHover('hover-transition-colors-var', 'transition-colors-var', true),
+  idiomHover('hover-idiom-baseline', 'baseline', false, 'patched'),
+  idiomHover('hover-positioned-child', 'positioned-child', false, { patched: STEPS - 1, whole: { Hover: 1 } }),
+  idiomHover('hover-positioned-child-static-row', 'positioned-child-static-row', false, { patched: 0, whole: { Hover: STEPS } }),
+  idiomHover('hover-transition-default', 'transition-default', true, 'patched'),
+  idiomHover('hover-transition-all', 'transition-all', true, 'patched'),
+  idiomHover('hover-listener', 'listener', false, 'patched'),
+  idiomHover('hover-table-row', 'table-row', false, { patched: 0, whole: { Hover: STEPS } }),
+  idiomHover('hover-row-transition-child', 'row-transition-child', false, 'patched'),
+  idiomHover('hover-transition-colors-var', 'transition-colors-var', true, 'patched'),
   // The rows of a `div` scroller run a colour transition: a crossing is a patched frame, and so is each tick of the run it starts.
   idiomHover('hover-scroller-transition', 'scroller-transition', true, 'patched'),
   // The rows hold design-system buttons (`:focus-visible`, `:active`, `:disabled` blocks), and a row is a patch root while its button is enabled. Whole: the first
