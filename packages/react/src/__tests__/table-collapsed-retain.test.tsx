@@ -35,19 +35,27 @@ const SHEET = `
   tr.fade { transition: border-bottom-color 160ms linear }
   tr.fade:hover { border-bottom-color: #00aa00 }
   td.rim:hover { border-left-color: #0000ff }
+  tr.tint:hover { color: #0000ff }
+  tr.blue { color: #0000ff }
+  tr.cfade { transition: color 160ms linear }
+  tr.cfade:hover { color: #00aa00 }
 `
 
 const BORDERS = {
   rows: "tr { border-bottom: 1px solid #cccccc } thead { border-bottom: 1px solid #cccccc }",
   cells: "td, th { border: 1px solid #999999 }",
+  /** Borders with no colour of their own, which are the text colour of the part (`currentColor`). */
+  current: "tr { border-bottom: 1px solid } td, th { border-left: 1px solid }",
   groups:
     "tr { border-bottom: 1px solid #dddddd } thead { border-bottom: 3px solid #333333 } tfoot { border-top: 2px solid #aa3333 } table { border: 2px solid #3333aa }",
 }
 
-type Mode = { retain: boolean; patch: boolean; translate: boolean }
+type Mode = { retain: boolean; patch: boolean; translate: boolean; digest?: boolean }
 const ON: Mode = { retain: true, patch: true, translate: true }
 const PATCH_OFF: Mode = { retain: true, patch: false, translate: false }
 const RETAIN_OFF: Mode = { retain: false, patch: false, translate: false }
+/** Every frame built whole, and every element judged unchanged hashed: it has to hash as it did (`Retain::digest`). */
+const DIGEST: Mode = { retain: true, patch: false, translate: false, digest: true }
 
 type Scene = {
   rows: number[]
@@ -65,6 +73,10 @@ type Scene = {
   /** `t`: a transition of the background of every row. */
   transition?: boolean
   scroller?: boolean
+  /** The parts of an anonymous table: `rows` are `tr` in a `div`, `cells` are `td` in a `div`. */
+  anonymous?: "rows" | "cells"
+  /** An inline style for the `col` of a column, which is in a `colgroup`. */
+  cols?: Record<number, Record<string, string | number>>
 }
 
 const refs: Record<number, HTMLElement> = {}
@@ -74,14 +86,30 @@ function cell(row: number, column: number, scene: Scene) {
   const spans = scene.spans?.[key]
   const words = column === 1 ? (scene.grow?.[row] ?? 0) : 0
   const rim = column === 0 && scene.classes?.[row] === "rim"
+  // Without a row to hover, the first cell of a row stands for it.
+  const stands = scene.anonymous === "cells" && column === 0
   return (
-    <td key={column} className={rim ? "rim" : undefined} style={scene.cells?.[key]} {...spans}>
+    <td
+      key={column}
+      ref={
+        stands
+          ? (node) => {
+              if (node) refs[row] = node
+            }
+          : undefined
+      }
+      className={rim ? "rim" : undefined}
+      style={scene.cells?.[key]}
+      {...spans}
+    >
       {`r${row} c${column} text${" word".repeat(words)}`}
     </td>
   )
 }
 
 function Row(props: { row: number; scene: Scene }) {
+  const cells = Array.from({ length: COLUMNS }, (_, column) => cell(props.row, column, props.scene)).filter((_, column) => !hidden(props.scene, props.row, column))
+  if (props.scene.anonymous === "cells") return <>{cells}</>
   const className = [props.scene.transition ? "t" : "", props.scene.classes?.[props.row] === "rim" ? "" : (props.scene.classes?.[props.row] ?? "")]
     .filter(Boolean)
     .join(" ")
@@ -93,7 +121,7 @@ function Row(props: { row: number; scene: Scene }) {
       className={className || undefined}
       testId={`row-${props.row}`}
     >
-      {Array.from({ length: COLUMNS }, (_, column) => cell(props.row, column, props.scene)).filter((_, column) => !hidden(props.scene, props.row, column))}
+      {cells}
     </tr>
   )
 }
@@ -110,8 +138,23 @@ function hidden(scene: Scene, row: number, column: number) {
 
 function Table({ scene }: { scene: Scene }) {
   const body = scene.rows.map((row) => <Row key={row} row={row} scene={scene} />)
+  if (scene.anonymous) {
+    return (
+      <div testId="table" style={{ display: "block", borderCollapse: "collapse", width: "100%" }}>
+        {body}
+      </div>
+    )
+  }
+  const columns = scene.cols ? (
+    <colgroup>
+      {Array.from({ length: COLUMNS }, (_, column) => (
+        <col key={column} style={scene.cols[column]} />
+      ))}
+    </colgroup>
+  ) : null
   return (
     <table testId="table">
+      {columns}
       {scene.groups ? (
         <>
           <thead>
@@ -148,7 +191,7 @@ function Table({ scene }: { scene: Scene }) {
 function Page({ scene }: { scene: Scene }) {
   return (
     <div style={{ width: WIDTH, height: 440, backgroundColor: "#ffffff" }}>
-      <style>{SHEET + BORDERS[scene.borders ?? "rows"]}</style>
+      <style>{SHEET + BORDERS[scene.borders ?? "rows"] + (scene.anonymous === "cells" ? " td:hover { background-color: #664422 }" : "")}</style>
       {scene.scroller ? (
         <div testId="scroller" style={{ height: 300, overflow: "auto" }}>
           <Table scene={scene} />
@@ -169,6 +212,10 @@ function open(scene: Scene, mode: Mode) {
   renderer.setRetainEnabled(mode.retain)
   renderer.setPatchEnabled(mode.patch)
   renderer.setScrollPatchEnabled(mode.translate)
+  if (mode.digest) {
+    renderer.setRetainVerify(true)
+    renderer.setRetainPlanning(false)
+  }
   root.render(<Page scene={scene} />)
   for (let frame = 0; frame < 3; frame++) {
     renderer.flush()
@@ -333,6 +380,10 @@ function expectEqualToWhole(scene: Scene, steps: Parameters<typeof play>[2]) {
   const on = play(scene, ON, steps)
   for (const [name, mode] of MODES) expectSameShots(on.shots, play(scene, mode, steps).shots, name)
   expect(on.mismatches).toBe(0)
+  // The verifier's second mode: nothing is replayed, and an element whose key did not change must have been built as it was.
+  const digest = play(scene, DIGEST, steps)
+  expectSameShots(on.shots, digest.shots, "digest")
+  expect(digest.mismatches, "elements judged unchanged that hashed differently").toBe(0)
   return on
 }
 
@@ -581,5 +632,140 @@ describeNative("rows of a table with collapsed borders are retained roots", { ti
       record("hover next", () => move(renderer, [20, 190]))
     })
     for (const name of ["hover", "hover next"]) expect(on.counts[name].patched, `${name} ${on.counts[name].reasons}`).toBe(1)
+  })
+})
+
+describeNative("a text colour that the borders of a collapsed table follow", { timeout: TIMEOUT }, () => {
+  const scene: Scene = { rows: range(ROWS), borders: "current" }
+
+  it("a hover that changes the colour of a row repaints the borders that have none of their own", () => {
+    const tinted: Scene = { ...scene, classes: { 3: "tint", 4: "tint", 6: "tint" } }
+    const on = expectEqualToWhole(tinted, hoverWalk([2, 3, 4, 3, 6]))
+    expect(on.shots.find((shot) => shot.name === "hover 2").picture).not.toBe(on.shots.find((shot) => shot.name === "hover 3").picture)
+  })
+
+  it("a commit that changes the colour of a row repaints them", () => {
+    const blue: Scene = { ...scene, classes: { 5: "blue", 9: "blue" } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 4", () => move(renderer, center(4)))
+      record("blue", () => rerender(root, blue), blue)
+      record("hover 5", () => move(renderer, center(5)))
+      record("hover 8", () => move(renderer, center(8)))
+      record("plain", () => rerender(root, scene), scene)
+      record("hover 9", () => move(renderer, center(9)))
+    }
+    const on = expectEqualToWhole(scene, steps)
+    expect(on.shots.find((shot) => shot.name === "blue").picture).not.toBe(on.shots[0].picture)
+  })
+
+  it("a commit that changes the colour of a cell repaints its borders", () => {
+    const blue: Scene = { ...scene, cells: { "5:2": { color: "#0000ff" }, "6:0": { color: "#00aa00" } } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 4", () => move(renderer, center(4)))
+      record("blue", () => rerender(root, blue), blue)
+      record("hover 5", () => move(renderer, center(5)))
+      record("plain", () => rerender(root, scene), scene)
+      record("hover 6", () => move(renderer, center(6)))
+    }
+    const on = expectEqualToWhole(scene, steps)
+    expect(on.shots.find((shot) => shot.name === "blue").picture).not.toBe(on.shots[0].picture)
+  })
+
+  it("a row with a transition of its colour: the hover and the ticks of its run show what patching off shows", () => {
+    const fading: Scene = { ...scene, classes: { 3: "cfade", 4: "cfade" } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      for (let index = 0; index < 6; index++) record(`tick ${index}`, () => elapse(renderer))
+      record("hover 4", () => move(renderer, center(4)))
+      for (let index = 0; index < 12; index++) record(`tick b${index}`, () => elapse(renderer))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+      for (let index = 0; index < 12; index++) record(`tick c${index}`, () => elapse(renderer))
+    }
+    expectEqualToWhole(fading, steps)
+  })
+
+  it("the same on the groups: thead, tbody and tfoot", () => {
+    const grouped: Scene = { rows: range(8), groups: true, borders: "current", classes: { 2: "tint", 3: "cfade" } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 2", () => move(renderer, center(2)))
+      record("hover head", () => move(renderer, center(-1)))
+      record("hover 3", () => move(renderer, center(3)))
+      for (let index = 0; index < 6; index++) record(`tick ${index}`, () => elapse(renderer))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    }
+    expectEqualToWhole(grouped, steps)
+  })
+
+  unverified("a colour that no border follows leaves the row a patch root", () => {
+    const tinted: Scene = { ...scene, borders: "cells", classes: { 3: "tint", 4: "tint" } }
+    const on = play(tinted, ON, (root, record) => {
+      const renderer = root.renderer
+      for (const row of [3, 4, 5, 3]) record(`hover ${row}`, () => move(renderer, center(row)))
+    })
+    for (const name of ["hover 3", "hover 4", "hover 5"]) expect(on.counts[name].patched, `${name} ${on.counts[name].reasons}`).toBe(1)
+  })
+})
+
+describeNative("parts of a collapsed table that are not the usual rows", { timeout: TIMEOUT }, () => {
+  const walk = [2, 3, 4, 3, 5]
+
+  for (const anonymous of ["rows", "cells"] as const) {
+    for (const borders of ["cells", "current"] as const) {
+      it(`an anonymous table of ${anonymous}, borders ${borders}: hovers and a commit show what a build without retention shows`, () => {
+        const scene: Scene = { rows: range(12), anonymous, borders }
+        const wide: Scene = { ...scene, cells: { "4:1": { borderRight: "5px solid #cc0000" }, "6:0": { borderTop: "4px solid #00aa00", color: "#0000ff" } } }
+        const steps = (root, record) => {
+          const renderer = root.renderer
+          for (const row of walk) record(`hover ${row}`, () => move(renderer, center(row)))
+          record("wide", () => rerender(root, wide), wide)
+          record("hover 6", () => move(renderer, center(6)))
+          record("hover 4", () => move(renderer, center(4)))
+          record("narrow", () => rerender(root, scene), scene)
+          record("hover 5", () => move(renderer, center(5)))
+        }
+        const on = expectEqualToWhole(scene, steps)
+        expect(on.shots.find((shot) => shot.name === "wide").picture).not.toBe(on.shots[0].picture)
+      })
+    }
+  }
+
+  it("a col and a colgroup that change their border: the cells of the column, and the borders of the table, move", () => {
+    const scene: Scene = { rows: range(12), borders: "cells", cols: { 1: {}, 2: {} } }
+    const wide: Scene = { ...scene, cols: { 1: { borderLeft: "6px solid #cc0000" }, 2: { borderRight: "4px solid #0000ff" } } }
+    const recoloured: Scene = { ...scene, cols: { 1: { borderLeft: "6px solid #00aa00" }, 2: {} } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      record("wide", () => rerender(root, wide), wide)
+      record("hover 4", () => move(renderer, center(4)))
+      record("recoloured", () => rerender(root, recoloured), recoloured)
+      record("hover 5", () => move(renderer, center(5)))
+      record("plain", () => rerender(root, scene), scene)
+      record("hover 3 again", () => move(renderer, center(3)))
+    }
+    const on = expectEqualToWhole(scene, steps)
+    expect(on.shots.find((shot) => shot.name === "wide").picture).not.toBe(on.shots[0].picture)
+    expect(on.shots.find((shot) => shot.name === "recoloured").picture).not.toBe(on.shots.find((shot) => shot.name === "wide").picture)
+  })
+
+  it("a rowspan whose spanned row changes height", () => {
+    const spanning: Scene = { rows: range(12), borders: "cells", spans: { "3:0": { rowSpan: 3 }, "6:1": { rowSpan: 2, colSpan: 2 } } }
+    const taller: Scene = { ...spanning, grow: { 4: 30, 7: 20 } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      record("grow", () => rerender(root, taller), taller)
+      record("hover 4", () => move(renderer, center(4)))
+      record("hover 8", () => move(renderer, center(8)))
+      record("shrink", () => rerender(root, spanning), spanning)
+      record("hover 5", () => move(renderer, center(5)))
+      record("hover 7", () => move(renderer, center(7)))
+    }
+    const on = expectEqualToWhole(spanning, steps)
+    expect(on.shots.find((shot) => shot.name === "grow").boxes).not.toBe(on.shots[0].boxes)
   })
 })

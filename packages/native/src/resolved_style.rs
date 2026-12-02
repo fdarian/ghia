@@ -153,6 +153,13 @@ fn display_flags(element: &RetainedElement, display: Option<&str>) -> (bool, boo
     )
 }
 
+/// The borders a part of a collapsed table was painted with, see [`ResolvedStyles::record_borders`].
+#[derive(Clone, Copy)]
+struct PaintedBorders {
+    sides: [crate::css::border::SideBorder; 4],
+    follows_color: bool,
+}
+
 /// One [`Resolved`] per element that has been built, kept in the tree so that the walks over it
 /// need nothing else. An element's entry is rewritten by every build of it and dropped when it is
 /// destroyed. A subtree that a frame replays instead of rebuilding keeps its last entry, which is
@@ -162,7 +169,7 @@ pub(crate) struct ResolvedStyles {
     by_element: FxHashMap<u64, Resolved>,
     /// The borders a part of a table with collapsed borders was painted with, which the table reads
     /// to share the edges between its parts. See [`Self::record_borders`].
-    borders: FxHashMap<u64, [crate::css::border::SideBorder; 4]>,
+    borders: FxHashMap<u64, PaintedBorders>,
     /// What the tables with collapsed borders resolved when they were last built.
     pub(crate) collapsed: crate::layout::table::Collapsed,
     /// How many entries are `absolute` or `fixed`: a clip above them may not reach them.
@@ -177,7 +184,7 @@ impl ResolvedStyles {
     }
 
     pub(crate) fn forget(&mut self, id: u64) {
-        self.borders.remove(&id);
+        self.forget_borders(id);
         self.collapsed.forget(id);
         if let Some(before) = self.by_element.remove(&id) {
             self.escaping -= usize::from(before.escapes());
@@ -188,12 +195,28 @@ impl ResolvedStyles {
     /// transitions, animations and `motion` included. The table is built first, so it reads
     /// the last pass's and builds again when a part has moved in width or style since. It paints
     /// the colours its parts have by the time they are built.
-    pub(crate) fn record_borders(&mut self, id: u64, borders: [crate::css::border::SideBorder; 4]) {
-        self.borders.insert(id, borders);
+    ///
+    /// `follows_color` is whether they depend on the text colour (`currentColor`), which a change of the colour of the part or
+    /// of a part above one repaints in the table and no patch of the part does.
+    pub(crate) fn record_borders(&mut self, id: u64, sides: [crate::css::border::SideBorder; 4], follows_color: bool) {
+        self.borders.insert(id, PaintedBorders { sides, follows_color });
+    }
+
+    /// `id` is no part of a collapsed table (any more): it has no borders to share.
+    pub(crate) fn forget_borders(&mut self, id: u64) {
+        if !self.borders.is_empty() {
+            self.borders.remove(&id);
+        }
     }
 
     pub(crate) fn borders_of(&self, id: u64) -> Option<[crate::css::border::SideBorder; 4]> {
-        self.borders.get(&id).copied()
+        self.borders.get(&id).map(|painted| painted.sides)
+    }
+
+    /// Whether the borders `id` was painted with depend on its text colour; `None` for an element that is no part of a
+    /// collapsed table, or was not built as one.
+    pub(crate) fn follows_color(&self, id: u64) -> Option<bool> {
+        self.borders.get(&id).map(|painted| painted.follows_color)
     }
 
     /// Gives the table `key` the colours its parts were painted with, once they are built.

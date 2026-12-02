@@ -2057,14 +2057,14 @@ impl CssTransitions {
         }
     }
 
-    /// Whether a transition of the colour of a border is running on `id`.
-    pub(crate) fn animates_border_colour(&self, id: u64) -> bool {
+    /// Whether a transition of a property that `is` names is running on `id`.
+    pub(super) fn animates(&self, id: u64, is: impl Fn(AnimProp) -> bool) -> bool {
         self.states.get(&id).is_some_and(|state| {
             state
                 .running
                 .keys()
                 .chain(state.disowned.iter().map(|(key, _)| key))
-                .any(|key| matches!(key, PropKey::Style(prop) if prop.is_border_colour()))
+                .any(|key| matches!(key, PropKey::Style(prop) if is(*prop)))
         })
     }
 

@@ -2069,10 +2069,10 @@ impl CssAnimations {
         }
     }
 
-    /// Whether a run on `id` animates the colour of a border.
-    pub(crate) fn animates_border_colour(&self, id: u64) -> bool {
+    /// Whether a run on `id` animates a property that `is` names.
+    pub(super) fn animates(&self, id: u64, is: impl Fn(AnimProp) -> bool) -> bool {
         self.states.get(&id).is_some_and(|state| {
-            state.every_run().any(|run| run.properties.iter().any(|key| matches!(key, PropKey::Style(prop) if prop.is_border_colour())))
+            state.every_run().any(|run| run.properties.iter().any(|key| matches!(key, PropKey::Style(prop) if is(*prop))))
         })
     }
 

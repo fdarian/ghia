@@ -533,6 +533,23 @@ fn motion_description(tree: &crate::retained_tree::RetainedTree, id: u64) -> Opt
 /// The nearest ancestor whose `motion` hands variant names down (`controls`), which is where
 /// the gestures of a target that came from a variant label are read. Mirrors the React and Solid
 /// variant context, which nests the same way.
+/// Whether something runs on `id` that changes the colour of a border, which a collapsed table paints and no part repaints:
+/// a border colour, or the text colour when the borders of the part follow it (`follows_color`, asked only then).
+pub(crate) fn animates_border_colour(
+    transitions: &CssTransitions,
+    animations: &CssAnimations,
+    states: &HashMap<u64, MotionState>,
+    id: u64,
+    follows_color: impl FnOnce() -> bool,
+) -> bool {
+    let border = AnimProp::is_border_colour;
+    if transitions.animates(id, border) || animations.animates(id, border) || states.get(&id).is_some_and(|state| state.animates(border)) {
+        return true;
+    }
+    let text = AnimProp::is_text_colour;
+    (transitions.animates(id, text) || animations.animates(id, text) || states.get(&id).is_some_and(|state| state.animates(text))) && follows_color()
+}
+
 pub(crate) fn gesture_controller(tree: &crate::retained_tree::RetainedTree, id: u64) -> Option<u64> {
     let inherits = motion_description(tree, id)?
         .get("inherit")
@@ -1108,9 +1125,9 @@ impl MotionState {
             })
     }
 
-    /// Whether the description animates the colour of a border, which moves or rests.
-    pub(crate) fn animates_border_colour(&self) -> bool {
-        self.tracks.keys().any(|key| matches!(key, PropKey::Style(prop) if prop.is_border_colour()))
+    /// Whether the description animates a property that `is` names, which moves or rests.
+    fn animates(&self, is: impl Fn(AnimProp) -> bool) -> bool {
+        self.tracks.keys().any(|key| matches!(key, PropKey::Style(prop) if is(*prop)))
     }
 
     /// Whether the `opacity` track is moving at `now`: an animation of the opacity is current.

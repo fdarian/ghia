@@ -1447,9 +1447,10 @@ pub(crate) struct Retain {
     /// The tables with collapsed borders that built a part with other borders than the ones they resolved with: the pass
     /// that follows resolves them again, so it builds them (`Retain::borders_unsettled`).
     unsettled: FxHashSet<u64>,
-    /// The parts that a verified frame replayed with the widths of the pass before, which the pass after it gives others, and
-    /// the elements above them (`Retain::borders_stale`), until a frame that plans.
-    stale: FxHashSet<u64>,
+    /// With the digests checked (`Retain::verifying`): the parts the table being built gave other border widths than the ones
+    /// they were built with, and the elements above them, whose digests hold theirs. They are not judged unchanged for this
+    /// pass (`Retain::borders_moved`).
+    widened: FxHashSet<u64>,
     summary: Summary,
     /// The element `exit` left was built absent, until `take_exited_absent`.
     exited_absent: bool,
@@ -1671,7 +1672,7 @@ impl Retain {
             deltas: Deltas::default(),
             unbuilt: FxHashSet::default(),
             unsettled: FxHashSet::default(),
-            stale: FxHashSet::default(),
+            widened: FxHashSet::default(),
             summary: Summary::default(),
             exited_absent: false,
             mismatches: Vec::new(),
@@ -1858,6 +1859,7 @@ impl Retain {
         self.nodes.clear();
         self.below.clear();
         self.stack.clear();
+        self.widened.clear();
         // The pass that rebuilds a frame to compare it plans nothing, and builds the elements the
         // frame left dormant, which must stay dormant for what they ask of the window.
         if !sources.reference && !(self.open && self.planning) {
@@ -1866,7 +1868,6 @@ impl Retain {
         self.debug.begin_frame(sources.pass);
         crate::tape::clear_build_effects();
         if self.open && self.planning {
-            self.stale.clear();
             self.find_deltas(&sources);
         }
     }
@@ -4135,30 +4136,27 @@ impl Retain {
         self.unsettled.insert(table);
     }
 
-    /// The parts `ids` of a table are laid out with other widths than the pass that follows gives them, and the frame in
-    /// which that was found has replayed some. That pass builds them (`borders_unsettled`), but a verified frame builds the
-    /// frame again whole in its place and compares what it built with what the frame replayed, which the parts differ in:
-    /// they are left out of that comparison, with the elements above them, whose digests hold theirs.
-    pub(crate) fn borders_stale(&mut self, tree: &crate::retained_tree::RetainedTree, ids: &[u64]) {
-        if !self.verify {
-            return;
-        }
-        for &id in ids {
-            let mut at = Some(id);
-            while let Some(id) = at {
-                if !self.stale.insert(id) {
-                    break;
-                }
-                at = tree.elements.get(&id).and_then(|element| element.parent);
-            }
-        }
-    }
-
     /// The table being built gave the parts `ids` other border widths than the ones they were laid out with. A part the
     /// frame replays keeps those of the build that made it, so these are changed like any element the frame found different:
     /// they and the roots above them (up to the table) are built.
     pub(crate) fn borders_moved(&mut self, tree: &crate::retained_tree::RetainedTree, ids: &[u64]) {
-        if !self.open || !self.planning || self.unit.is_some() || self.patch_root_unit.is_some() {
+        if !self.open {
+            return;
+        }
+        if self.verifying() {
+            // Nothing is replayed here, but an element whose key did not change has to hash as it did, and a cell that has
+            // other widths does not: the table gave them, no edit of the cell did.
+            for &id in ids {
+                let mut at = Some(id);
+                while let Some(id) = at {
+                    if !self.widened.insert(id) {
+                        break;
+                    }
+                    at = tree.elements.get(&id).and_then(|element| element.parent);
+                }
+            }
+        }
+        if !self.planning || self.unit.is_some() || self.patch_root_unit.is_some() {
             return;
         }
         for &id in ids {
@@ -4591,7 +4589,7 @@ impl Retain {
             }
             unsteady |= node.exclusion.is_some_and(Exclusion::varies_with_time);
             self.unbuilt.remove(&node.id);
-            if self.retained[at] && self.verify && !self.planning && !self.stale.contains(&node.id) {
+            if self.retained[at] && self.verify && !self.planning && !self.widened.contains(&node.id) {
                 check(&self.records, &mut self.mismatches, node.id, own.digest, eligible);
             }
             if !self.dormant.is_empty() && self.dormant.contains_key(&node.id) {
@@ -8391,6 +8389,83 @@ mod tests {
         assert!(page.retain.begin_unit(true).is_none(), "a tick builds a unit, and no tick builds a row");
         page.retain.exit();
         page.retain.finish_row();
+    }
+
+    impl Units {
+        /// The page `1 > (2 > (3, 4), 5)` with 2 a table with collapsed borders, which 3 (a row) and 4 are the parts of. `row` is
+        /// what runs on the row: `Some(true)` a border colour (which only paints, and the table paints: the build of a part notes
+        /// `borders_run`), `Some(false)` something that moves a box. `cell` is what 4 notes (an exclusion, for instance).
+        fn table(&mut self, row: Option<bool>, cell: impl Fn(&mut Retain)) {
+            self.frame(&[], false, |page| {
+                page.element(1, None, |page| {
+                    page.element(2, None, |page| {
+                        page.retain.collapsed_table();
+                        page.inherited.table.collapse = true;
+                        page.element(3, row, |page| {
+                            if row == Some(true) {
+                                page.retain.paints_only(false);
+                                page.retain.borders_run();
+                            }
+                        });
+                        page.element(4, None, |page| cell(&mut page.retain));
+                        page.inherited.table.collapse = false;
+                    });
+                    page.leaf(5);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_table_with_collapsed_borders_is_the_unit_of_the_border_colour_run_of_its_parts() {
+        let mut page = Units::new();
+        page.table(Some(true), |_| {});
+        assert_eq!(page.ids(), Vec::<u64>::new(), "a unit is made once a build found something running");
+        page.table(Some(true), |_| {});
+        assert_eq!(page.ids(), vec![2], "the table, not the row that runs it");
+        assert_eq!(page.preview(&[], false), Ok(vec![2]));
+        page.table(Some(true), |_| {});
+        assert_eq!(page.ids(), vec![2]);
+
+        // The frame that finds it over is still built as the unit, and the one after as none.
+        page.table(None, |_| {});
+        assert_eq!(page.ids(), vec![2]);
+        page.table(None, |_| {});
+        assert_eq!(page.ids(), Vec::<u64>::new(), "nothing runs in the table any more");
+    }
+
+    #[test]
+    fn a_table_with_collapsed_borders_is_no_unit_when_a_part_moves_what_it_lays_out() {
+        let mut page = Units::new();
+        page.table(Some(false), |_| {});
+        page.table(Some(false), |_| {});
+        assert_eq!(page.ids(), Vec::<u64>::new());
+        assert_eq!(page.preview(&[], false), Err(Unpatchable::Refused(Refusal::LayoutAnimation)));
+    }
+
+    #[test]
+    fn a_table_with_collapsed_borders_is_no_unit_when_a_part_is_excluded() {
+        for (what, exclude) in [("a scroller", Exclusion::Scroller), ("a code block", Exclusion::CustomElement)] {
+            let mut page = Units::new();
+            page.table(Some(true), |retain| retain.exclude(exclude));
+            page.table(Some(true), |retain| retain.exclude(exclude));
+            assert_eq!(page.ids(), Vec::<u64>::new(), "{what} in a part");
+        }
+    }
+
+    #[test]
+    fn the_table_is_no_reason_to_build_what_is_around_it() {
+        let mut page = Units::new();
+        page.table(None, |_| {});
+        for id in [1, 2, 3, 4, 5] {
+            assert_eq!(page.retain.records.get(&id).map(|record| record.eligible), Some(true), "{id}: the table and its parts are retained");
+        }
+        // What is excluded in a part is what keeps the table and the elements above it from being skipped, and nothing else.
+        let mut page = Units::new();
+        page.table(None, |retain| retain.exclude(Exclusion::CustomElement));
+        for (id, eligible) in [(1, false), (2, false), (3, true), (4, false), (5, true)] {
+            assert_eq!(page.retain.records.get(&id).map(|record| record.eligible), Some(eligible), "{id}");
+        }
     }
 
     /// `1 > 2 > (3, 4)` with the styles `styles` gives, as a patch root scan sees it from the root 2.

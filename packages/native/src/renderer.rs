@@ -36,6 +36,7 @@ use wasm_bindgen::JsCast as _;
 
 use crate::accessibility::{apply_a11y_click, apply_accessibility};
 use crate::batch::BatchOp;
+use crate::layout::collapsed_build::CollapsedTable;
 use crate::css::length::LengthContext;
 use crate::custom_elements::{CustomElementRegistry, CustomRenderContext};
 use crate::events::app_region::AppRegion;
@@ -11376,7 +11377,7 @@ impl gpui::Render for GpuixView {
 
 // ── Element builders ─────────────────────────────────────────────────
 
-static EMPTY_STYLE: std::sync::LazyLock<StyleDesc> = std::sync::LazyLock::new(StyleDesc::default);
+pub(crate) static EMPTY_STYLE: std::sync::LazyLock<StyleDesc> = std::sync::LazyLock::new(StyleDesc::default);
 
 /// What an element that has no box in the layout is built as. It has the id of the element, like
 /// every host does, and not the id-less `Empty`: a retained root names its layout node by its
@@ -12470,13 +12471,9 @@ fn build_element_unpumped(
             ctx.keyframes,
             ctx.now,
         );
-        // The table paints the borders of its parts, which a patch of a part does not repaint: a run of a border colour in
-        // one is the table's to draw, as a unit, and no part's.
-        let borders_are_the_tables = ctx.inherited.table.collapse
-            && crate::layout::table::part(element).is_some()
-            && (ctx.css_transitions.animates_border_colour(id)
-                || ctx.css_animations.animates_border_colour(id)
-                || ctx.motion_states.get(&id).is_some_and(|state| state.animates_border_colour()));
+        // The table paints the borders of its parts, which a patch of a part does not repaint: a run of one's colour is the
+        // table's to draw, as a unit, and no part's.
+        let borders_are_the_tables = crate::layout::collapsed_build::borders_are_the_tables(ctx, element);
         if paints_only && borders_are_the_tables {
             ctx.retain.borders_run();
         }
@@ -12657,16 +12654,7 @@ fn build_element_unpumped(
         )
     });
     // The table this is a part of reads these to share the edges of its grid, and it was built first.
-    if ctx.inherited.table.collapse && crate::layout::table::part(element).is_some() {
-        tree.resolved.borrow_mut().record_borders(
-            id,
-            crate::css::border::sides(
-                focus_folded.as_deref().unwrap_or(&EMPTY_STYLE),
-                &ctx.inherited.colors,
-                &ctx.inherited.lengths,
-            ),
-        );
-    }
+    crate::layout::collapsed_build::record_part(ctx, element, focus_folded.as_deref());
     // After the fold above: a group is its descendants' to follow, so the
     // element's own `groupHover` reads the groups outside it.
     if let Some(name) = style.and_then(StyleDesc::declared_group) {
@@ -13340,7 +13328,7 @@ pub(crate) fn build_host_container(
     let used_from = ctx.collapsed.len();
     if collapsed_table {
         ctx.retain.collapsed_table();
-        resolve_collapsed_borders(ctx, CollapsedTable::Element(element, style), window.scale_factor());
+        crate::layout::collapsed_build::resolve(ctx, CollapsedTable::Element(element, style), window.scale_factor());
     }
     el = crate::layout::table::apply(el, ctx.tree, element, style, &ctx.inherited.table, &ctx.tree.resolved.borrow().collapsed);
     el = crate::scroll::apply_container(el, window.window_handle().window_id(), element.id, style, &ctx.inherited.colors, ctx.scroll_handles);
@@ -13491,7 +13479,7 @@ pub(crate) fn build_host_container(
     ctx.inside_marker = outer_inside_marker;
     if collapsed_table {
         let key = crate::layout::table_grid::BoxKey::Element(element.id);
-        settle_collapsed_borders(ctx, CollapsedTable::Element(element, style), used_from, window);
+        crate::layout::collapsed_build::settle(ctx, CollapsedTable::Element(element, style), used_from, window);
         el = crate::layout::table::repainted(el, &ctx.tree.resolved.borrow().collapsed, key);
     }
     ctx.scroller = outer_scroller;
@@ -13606,156 +13594,6 @@ fn nativeview_layer(
     });
     ctx.retain.custom_built(element.id, ctx.custom_registry.retain_state(element.id));
     layer
-}
-
-/// The table a collapsed border is resolved for.
-#[derive(Clone, Copy)]
-enum CollapsedTable<'a> {
-    Element(&'a crate::retained_tree::RetainedElement, Option<&'a StyleDesc>),
-    /// The anonymous table around these table parts, which has no style of its own.
-    Anonymous(crate::layout::table_grid::BoxKey, &'a [u64]),
-}
-
-/// Resolves the collapsed borders of `table` for its cells and itself, keeps them in the tree for its parts to read, and
-/// notes the borders its parts are resolved with in `ctx.collapsed`.
-fn resolve_collapsed_borders(ctx: &mut BuildCtx, table: CollapsedTable, scale: f32) {
-    let (key, resolved, used) = resolve_borders(ctx, table, scale);
-    if let Some(resolved) = resolved {
-        let moved = ctx.tree.resolved.borrow_mut().collapsed.insert(key, resolved);
-        // A part the frame replays keeps the widths of the build that made it: one that has others now is built.
-        ctx.retain.borders_moved(ctx.tree, &moved);
-    }
-    ctx.collapsed.note(used);
-}
-
-/// The collapsed borders of `table` as its parts' records say they are painted now, the key the table is kept under, and
-/// the borders each part was read with.
-fn resolve_borders(
-    ctx: &BuildCtx,
-    table: CollapsedTable,
-    scale: f32,
-) -> (crate::layout::table_grid::BoxKey, Option<crate::layout::collapse::Resolved>, Vec<(u64, [crate::css::border::SideBorder; 4])>) {
-    use crate::css::border::{LineStyle, SideBorder};
-    use crate::layout::table_grid::{BoxKey, Grid};
-
-    /// The borders of `element` and, below a table, row group, row or column group, of its children, each read
-    /// with the colours and lengths it inherits. A child is built after the table, so its borders are the ones
-    /// its last build painted, transitions, animations and `motion` included, else the ones it declares with the
-    /// pointer's states folded in. The table builds again when a child is painted with other widths or styles, and
-    /// paints the colours its children were painted with (`settle_collapsed_borders`).
-    fn walk(
-        ctx: &BuildCtx,
-        element: &crate::retained_tree::RetainedElement,
-        style: Option<&StyleDesc>,
-        inherited: &Inherited,
-        is_table: bool,
-        sides: &mut HashMap<u64, [SideBorder; 4]>,
-    ) {
-        sides.insert(
-            element.id,
-            crate::css::border::sides(style.unwrap_or(&EMPTY_STYLE), &inherited.colors, &inherited.lengths),
-        );
-        use crate::layout::table::Part;
-        if !is_table && !matches!(crate::layout::table::part(element), Some(Part::RowGroup(_) | Part::Row | Part::ColumnGroup)) {
-            return;
-        }
-        let children = crate::layout::order::children_in_order(ctx.tree, element);
-        for child in children.iter().filter_map(|id| ctx.tree.elements.get(id)) {
-            walk_child(ctx, child, inherited, sides);
-        }
-    }
-
-    fn walk_child(
-        ctx: &BuildCtx,
-        child: &crate::retained_tree::RetainedElement,
-        inherited: &Inherited,
-        sides: &mut HashMap<u64, [SideBorder; 4]>,
-    ) {
-        if crate::layout::box_generation::is_display_none(child) {
-            return;
-        }
-        let states = child
-            .style
-            .as_deref()
-            .map(|style| ctx.pointer_states(child.id, style, child.has_inert_prop()))
-            .unwrap_or_default();
-        let folded = child
-            .style
-            .as_deref()
-            .filter(|_| states.any())
-            .map(|style| crate::events::state_styles::resolve_pointer_states(style, states));
-        let child_style = folded.as_ref().or(child.style.as_deref());
-        let child_inherited = inherited.clone().descend(child_style, child.has_inert_prop());
-        walk(ctx, child, child_style, &child_inherited, false, sides);
-        if let Some(painted) = ctx.tree.resolved.borrow().borders_of(child.id) {
-            sides.insert(child.id, painted);
-        }
-    }
-
-    let none = || SideBorder { style: LineStyle::None, width: gpui::px(0.0), color: gpui::transparent_black() };
-    let mut sides = HashMap::new();
-    let (key, grid, own) = match table {
-        CollapsedTable::Element(element, style) => {
-            walk(ctx, element, style, &ctx.inherited, true, &mut sides);
-            // A table whose width is definite lays its columns out fixed when it says so, and keeps the columns no
-            // cell starts in.
-            let fixed = style.is_some_and(|style| {
-                style.table_layout == Some(crate::css::table::TableLayout::Fixed)
-                    && style.width.as_ref().is_some_and(|width| !matches!(width, crate::style::DimensionValue::Auto))
-            });
-            (
-                BoxKey::Element(element.id),
-                Grid::build(ctx.tree, element, !fixed),
-                sides[&element.id],
-            )
-        }
-        CollapsedTable::Anonymous(key, parts) => {
-            for part in parts.iter().filter_map(|id| ctx.tree.elements.get(id)) {
-                walk_child(ctx, part, &ctx.inherited, &mut sides);
-            }
-            (key, Grid::build_anonymous(ctx.tree, parts, true), [none(); 4])
-        }
-    };
-    let table_id = match table {
-        CollapsedTable::Element(element, _) => Some(element.id),
-        CollapsedTable::Anonymous(..) => None,
-    };
-    let resolved = crate::layout::collapse::resolve(grid, table_id, own, scale, ctx.inherited.direction.direction.is_rtl(), &|id| sides.get(&id).copied().unwrap_or([none(); 4]));
-    (key, resolved, sides.into_iter().filter(|(id, _)| Some(*id) != table_id).collect())
-}
-
-/// Settles the collapsed borders of the table `key` once its parts are built, which came after the table resolved them
-/// with the borders their last build painted. The colours are the ones they are painted with now: the table paints the
-/// edges with them. A part painted with other widths or styles has moved the lines the table laid out by, so the table
-/// builds again before it is presented. `used_from` is [`UsedBorders::len`](crate::layout::table::UsedBorders) before
-/// the table resolved them.
-fn settle_collapsed_borders(ctx: &mut BuildCtx, table: CollapsedTable, used_from: usize, window: &mut gpui::Window) {
-    use crate::layout::table_grid::BoxKey;
-    let key = match table {
-        CollapsedTable::Element(element, _) => BoxKey::Element(element.id),
-        CollapsedTable::Anonymous(key, _) => key,
-    };
-    let used = ctx.collapsed.since(used_from);
-    let moved = {
-        let resolved = ctx.tree.resolved.borrow();
-        used.iter().any(|(id, used)| {
-            resolved.borders_of(*id).is_some_and(|painted| !crate::layout::collapse::same_geometry(&painted, used))
-        })
-    };
-    if moved {
-        window.request_redraw_before_present();
-        // The pass that follows resolves the table again, so it has to be built, and the cells whose widths changed with it.
-        ctx.retain.borders_unsettled(match key {
-            BoxKey::Element(id) => id,
-            BoxKey::Anonymous { container, .. } => container,
-        });
-        // The parts this frame replayed that those records give other widths are stale, and no record of them says they are not.
-        if let (_, Some(next), _) = resolve_borders(ctx, table, window.scale_factor()) {
-            let stale = ctx.tree.resolved.borrow().collapsed.differing(&next);
-            ctx.retain.borders_stale(ctx.tree, &stale);
-        }
-    }
-    ctx.tree.resolved.borrow_mut().repaint_collapsed(key);
 }
 
 /// Where a child of a host element paints, and where it sits in the document.
@@ -13912,7 +13750,7 @@ fn build_plan(
                 let ids: Vec<u64> = parts.iter().map(|(id, _)| *id).collect();
                 if ctx.inherited.table.collapse {
                     ctx.retain.collapsed_table();
-                    resolve_collapsed_borders(ctx, CollapsedTable::Anonymous(key, &ids), window.scale_factor());
+                    crate::layout::collapsed_build::resolve(ctx, CollapsedTable::Anonymous(key, &ids), window.scale_factor());
                 }
                 let blocks: Vec<_> = parts.iter().map(|(id, at)| (crate::text::inline::Child::Block(*id), *at)).collect();
                 let mut inside = Vec::new();
@@ -13921,7 +13759,7 @@ fn build_plan(
                 (ctx.inherited.table_row, ctx.inherited.table_cell) = (Some(key.token()), None);
                 build_plan(element, &blocks, gpui::TextBoxTrim::default(), probe, label_paragraphs, false, &mut 0, &mut inside, &mut inside_placements, ctx, window, cx);
                 (ctx.inherited.table_row, ctx.inherited.table_cell) = outside;
-                settle_collapsed_borders(ctx, CollapsedTable::Anonymous(key, &ids), used_from, window);
+                crate::layout::collapsed_build::settle(ctx, CollapsedTable::Anonymous(key, &ids), used_from, window);
                 let mut table = crate::layout::table::anonymous_table(&ctx.inherited.table, ctx.tree.resolved.borrow().collapsed.table(key));
                 ctx.inherited.direction.apply(&mut table);
                 if inside_placements.iter().any(|placement| placement.rank != 0) {
