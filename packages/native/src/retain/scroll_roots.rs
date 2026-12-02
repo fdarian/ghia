@@ -55,11 +55,12 @@ pub(crate) struct ScrollRoot {
 pub(crate) struct ScrollRoots(FxHashMap<u64, ScrollRoot>);
 
 impl Retain {
-    /// The key the element on top of the stack was entered with, if it is in a `div` scroller: the element a frame is building,
-    /// which may be recorded to be put elsewhere.
+    /// The key the element on top of the stack was entered with, if it is in a `div` scroller and small enough to be a root the
+    /// scroller moves: the element a frame is building, which may be recorded to be put elsewhere. A box too big for a root (the
+    /// column that holds a chat's messages) is built, and what is in it is judged by itself.
     pub(crate) fn scroll_root_entry(&self) -> Option<EnterKey> {
         let node = &self.nodes[*self.stack.last()? as usize];
-        node.scroller.is_some_and(|scroller| scroller.div).then_some(EnterKey(node.enter))
+        node.scroller.is_some_and(|scroller| scroller.div && scroller.holds(node.id)).then_some(EnterKey(node.enter))
     }
 
     /// Keeps the root `id` that the frame recorded to be put elsewhere.
