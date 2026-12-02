@@ -1582,10 +1582,12 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
   its subtree again. The element is the one `retained_root` hands gpui, built from the tree as it is, under the place the root has among its siblings now. The window lays it out
   onto the node the root has and declines the translate when the build asks for another (`Height`), builds it as a whole frame does (not replayed from the culled recording),
   and splices its operations in the place of the empty run (`Splice` when the place cannot be found). The surroundings a root is built in (the element ids above it, the offset,
-  the clip, the hitbox parent) are captured at the root: at the child culling leaves out (zed `elements/div.rs`, `prepaint_unlifted_child`, and where its box paints its children),
-  once per box that holds culled roots, kept with the run (`DivFrame::places`), and only while a builder is installed. The root can be in any box of the scroller (the messages
+  the clip, the hitbox parent) are captured at every root, culled or not (zed `elements/div.rs`, `prepaint_unlifted_child`, and where its box paints its children),
+  once per box that holds roots, kept with the run (`DivFrame::places`, kept for a root that was built again too), and only while a builder is installed. The root can be in any box of the scroller (the messages
   of a chat are in one column). The code is zed `window/scroll_patch/rebuild.rs`. A child that is no relocatable root, an id the builder does not know, or a page without a builder
-  is `NotRelocatable.entered`.
+  is `NotRelocatable.entered`. The same build serves a root that is not culled whose recording runs out: when a scroll puts it where its region does not cover the clip
+  (`Region.top`, `.bottom`, `.side`) or under a clip that differs (`Clip`), the translate builds it again where it is (and records it around where it is now) when the builder knows
+  it, as the list does for a row, and holds the frame as before when it does not; a culled root that stays apart is not built for that.
 
 - **Roots with differing z-indexes decline.** Roots that differ in `z-index` and are lifted into a stacking context outside the scroller are painted where that
   context paints them, ordered by it, so what a run left in the frame is not the recording's operations placed one after the other. The classifier calls such a frame

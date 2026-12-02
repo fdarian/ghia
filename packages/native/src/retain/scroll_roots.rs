@@ -1,7 +1,7 @@
 //! The roots of a `div` scroller that the last frame built whole recorded to be put elsewhere when the scroller moves them, kept to be
 //! built again by a translate of the scroller (`Window::set_scroll_patch_builder`): a root that culling left out and a scroll puts into
 //! reach is built where it is, and not the frame whole. Every root in the scroller is kept, whichever box holds it (the messages of a
-//! chat are in a column): gpui captures the surroundings of each culled root itself; see
+//! chat are in a column): gpui captures the surroundings of each root itself, to build one a scroll brings out of culling or whose recording runs out; see
 //! [patch-frames.md](../../../../docs/fork/patch-frames.md).
 //!
 //! What the window asks for is the element the last frame built for the root's id. It is the element `retained_root` hands gpui for
