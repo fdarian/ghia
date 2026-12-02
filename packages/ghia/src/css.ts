@@ -95,11 +95,12 @@ if (import.meta.hot) {
               throw new Error(`${chunk.fileName} imports the CSS file ${file}, but the build did not emit it`)
             }
             const css = typeof asset.source === "string" ? asset.source : new TextDecoder().decode(asset.source)
-            calls.push(`updateStyle(${JSON.stringify(file)}, ${JSON.stringify(css)});`)
+            calls.push(`__ghia_updateStyle(${JSON.stringify(file)}, ${JSON.stringify(css)});`)
             consumed.add(file)
           }
+          // Aliased like the dev module: a server build is not minified, and the chunk may bind `updateStyle` itself.
           // No newline: the lines of the chunk, and with them its source map, stay where they are.
-          chunk.code = `import { updateStyle } from ${JSON.stringify(STYLES_MODULE)}; ${calls.join(" ")} ${chunk.code}`
+          chunk.code = `import { updateStyle as __ghia_updateStyle } from ${JSON.stringify(STYLES_MODULE)}; ${calls.join(" ")} ${chunk.code}`
         }
         for (const file of consumed) delete bundle[file]
       },
