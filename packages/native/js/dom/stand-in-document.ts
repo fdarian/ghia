@@ -12,6 +12,7 @@
  */
 
 import { createElementMethods } from "../host-runtime.js"
+import { defineWindowHandlerMembers } from "./window-handler-members.js"
 import { readBoundingClientRect } from "../bounds.js"
 import { createDetachedRenderer } from "../detached-renderer.js"
 import { defineDomMembers, type DomElement, type DomElementBinding } from "../dom-members.js"
@@ -51,6 +52,9 @@ class StandInElement extends HTMLElement {
 
   constructor(readonly elementType: string) {
     super()
+    // They reflect the document's window, which exists before a root mounts, so `document.body.onscroll = f` needs
+    // no replay when the root takes the stand-in's place.
+    defineWindowHandlerMembers(this, elementType)
   }
 
   [DOM_BINDING](): ElementBinding {

@@ -23,7 +23,8 @@ export function defineWindowHandlerMembers(element: object, tag: string): void {
       configurable: true,
       get(this: Element) {
         const window = reflectedWindow(this)
-        return window === undefined ? undefined : window.handlerOf(type)
+        // A document with no browsing context (a `DOMParser` one) answers null until a write makes an own property.
+        return window === undefined ? null : window.handlerOf(type)
       },
       set(this: Element, value: unknown) {
         const window = reflectedWindow(this)

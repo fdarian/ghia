@@ -94,6 +94,22 @@ describe.skipIf(!hasNativeTestRenderer)("stand-in document elements, carried ont
     observer.disconnect()
   })
 
+  it("reflects the window's handlers on the stand-in <body>, so nothing is carried for them", () => {
+    const handler = () => {}
+    try {
+      expect(document.body.onscroll).toBeNull()
+      document.body.onscroll = handler
+      expect(window.onscroll).toBe(handler)
+      expect(document.body.onscroll).toBe(handler)
+      expect("onscroll" in document.documentElement).toBe(false)
+      mount()
+      expect(window.onscroll).toBe(handler)
+      expect(document.body.onscroll).toBe(handler)
+    } finally {
+      window.onscroll = null
+    }
+  })
+
   it("leaves the stand-ins as nodes in no document", () => {
     const html = document.documentElement
     const head = document.head

@@ -533,7 +533,8 @@ describe.skipIf(!hasNativeTestRenderer)("document.body reflects the window's eve
     const handler = () => {}
     try {
       const parsed = new DOMParser().parseFromString("<body>text</body>", "text/html")
-      expect(parsed.body.onscroll).toBeUndefined()
+      expect(parsed.body.onscroll).toBeNull()
+      expect(parsed.body.onblur).toBeNull()
       parsed.body.onscroll = handler
       expect(parsed.body.onscroll).toBe(handler)
       expect(window.onscroll).toBeNull()
