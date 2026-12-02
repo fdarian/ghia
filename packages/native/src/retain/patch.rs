@@ -304,11 +304,13 @@ impl GpuixView {
         let by_commit = !self.tree.lock().unwrap().pending_restyles().is_empty();
         for &id in ids.iter().filter(|id| self.retain.is_patch_root(**id) || self.retain.is_anchor(**id) || self.retain.is_box_root(**id)) {
             let retained = crate::renderer::retained_id(id);
-            // A root that lies outside its clip is declined only where a run in it is what is painted again: a tick, a hover,
-            // or a commit to a root that runs. A commit to an idle root there (a row of the overdraw that data updates) is a patch.
+            // A root that lies outside its clip is declined only where a run in it is what is painted again: a root that runs,
+            // or one a hover may start a run in. An idle root there (a row of the overdraw that data updates, the row a hover
+            // leaves after a scroll took it out of view) is a patch.
             let blocker = window.patch_blocker(&retained).or_else(|| {
                 let outside = window.patch_blocker_while_running(&retained)?;
-                (!by_commit || self.retain.root_runs(&self.tree.lock().unwrap(), id)).then_some(outside)
+                let tree = self.tree.lock().unwrap();
+                self.retain.asks_outside_clip(&tree, id, by_commit).then_some(outside)
             });
             if let Some(blocker) = blocker {
                 let by = if self.retain.is_anchor(id) {

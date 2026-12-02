@@ -3040,9 +3040,52 @@ impl Retain {
         Some(rows.into_iter().collect())
     }
 
+    /// Whether a transition that `drives` says runs is in a root that a translate would move from its recording and not build again:
+    /// one that is no row of a list (`Self::running_rows` is the rows). `ClockAsked` does not say it for a root a scroll took wholly
+    /// out of its clip: the run is culled with the root and asks for no frames, but it goes on, so the recording of the root is of an
+    /// instant before the translate that brings it back into view. The elements asked are the ones that were found to run
+    /// (`Self::dynamic`, or `Self::dormant` for one asleep), since `drives` alone says nothing of where they are.
+    pub(crate) fn runs_outside_rows(&self, tree: &crate::retained_tree::RetainedTree, drives: impl Fn(u64) -> bool) -> bool {
+        let in_a_row = |id: u64| {
+            self.root_holding(tree, id).is_some_and(|root| {
+                self.plan.patch_root_ids.contains(&root)
+                    && tree.elements.get(&root).is_some_and(|element| crate::layout::stacking::is_virtual_row(tree, element))
+            })
+        };
+        let asleep = self.dormant.iter().filter(|(id, _)| !self.woken.contains(id));
+        self.dynamic
+            .iter()
+            .chain(asleep)
+            .any(|(&id, &bits)| bits & Dynamic::Transition as u8 != 0 && drives(id) && !in_a_row(id))
+    }
+
     /// Whether an element that runs (a transition, a keyframe, a clock) is in the patch root or unit `root` of the last frame built whole.
     pub(crate) fn root_runs(&self, tree: &crate::retained_tree::RetainedTree, root: u64) -> bool {
         self.dynamic.keys().any(|&id| !self.sleeps(id) && self.root_holding(tree, id) == Some(root))
+    }
+
+    /// Whether a patch of the root `root` asks gpui for `OutsideClip` (`Window::patch_blocker_while_running`): it is declined when
+    /// the root lies wholly outside the clip it was recorded under and a run in it is what the patch paints again. That is a root that
+    /// runs, or a root that a hover may start a run in. A commit starts none: a commit to an idle root there (a row of the overdraw
+    /// that data updates) is a patch.
+    pub(crate) fn asks_outside_clip(&self, tree: &crate::retained_tree::RetainedTree, root: u64, by_commit: bool) -> bool {
+        self.root_runs(tree, root) || (!by_commit && self.root_may_start_run(tree, root))
+    }
+
+    /// Whether a hover could start a transition in the patch root or unit `root`: an element in it declares one that is more than
+    /// `none`, a state style included. Which property the hover changes is not asked: a hover patch is of a change that only paints, and
+    /// the transition lists that a colour change starts nothing on are rare (`motion::transitions_start_only_colours` answers it for
+    /// a list and a change that are known at the build, which a root outside its clip is not asked).
+    pub(crate) fn root_may_start_run(&self, tree: &crate::retained_tree::RetainedTree, root: u64) -> bool {
+        let mut open = vec![root];
+        while let Some(id) = open.pop() {
+            let Some(element) = tree.elements.get(&id) else { continue };
+            if element.style.as_deref().is_some_and(crate::motion::declares_transitions) {
+                return true;
+            }
+            open.extend(element.children.iter().copied());
+        }
+        false
     }
 
     /// Whether the last frame built whole has the element `id` as an anchor.
@@ -7678,6 +7721,87 @@ mod tests {
         retain.dynamic.remove(&5);
         retain.dynamic.insert(4, TRANSITION | Dynamic::Animation as u8);
         assert_eq!(retain.running_rows(&tree), None, "an animation in the row");
+    }
+
+    #[test]
+    fn a_hover_may_start_a_run_in_a_root_only_where_an_element_declares_a_transition() {
+        // 1 > [2 (a root) > 3 > 4, 5 (a root beside) > 6]
+        let mut tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "div", None),
+            (3, Some(2), "div", None),
+            (4, Some(3), "div", None),
+            (5, Some(1), "div", None),
+            (6, Some(5), "div", None),
+        ]);
+        let retain = Retain::new();
+        assert!(!retain.root_may_start_run(&tree, 2), "no transition declared");
+        let declared = |transition: &str| {
+            Arc::new(crate::style::StyleDesc { transition: Some(transition.to_owned()), ..Default::default() })
+        };
+        tree.set_style_arc(4, declared("none"));
+        assert!(!retain.root_may_start_run(&tree, 2), "`none` starts nothing");
+        tree.set_style_arc(4, declared("background-color 150ms"));
+        assert!(retain.root_may_start_run(&tree, 2), "an element below the root declares one");
+        assert!(!retain.root_may_start_run(&tree, 5), "the root beside declares none");
+    }
+
+    #[test]
+    fn a_root_outside_its_clip_is_asked_about_when_it_runs_or_a_hover_may_start_a_run_in_it() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        // 1 > [2 (a root) > 3, 4 (a root) > 5]
+        let mut tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "div", None),
+            (3, Some(2), "div", None),
+            (4, Some(1), "div", None),
+            (5, Some(4), "div", None),
+        ]);
+        let mut retain = Retain::new();
+        retain.plan.patch_root_ids.extend([2, 4]);
+        let (hover, commit) = (false, true);
+        assert!(!retain.asks_outside_clip(&tree, 2, hover), "an idle root with no transition: the hover that leaves it is a patch");
+        assert!(!retain.asks_outside_clip(&tree, 2, commit));
+        tree.set_style_arc(3, Arc::new(crate::style::StyleDesc { transition: Some("color 150ms".to_owned()), ..Default::default() }));
+        assert!(retain.asks_outside_clip(&tree, 2, hover), "an idle root where a hover starts a run");
+        assert!(!retain.asks_outside_clip(&tree, 2, commit), "a commit to an idle root is a patch, whatever it declares");
+        assert!(!retain.asks_outside_clip(&tree, 4, hover), "the root beside declares none");
+        retain.dynamic.insert(5, TRANSITION);
+        assert!(retain.asks_outside_clip(&tree, 4, hover) && retain.asks_outside_clip(&tree, 4, commit), "a root that runs, whoever changes it");
+        retain.dormant.insert(5, TRANSITION);
+        assert!(!retain.asks_outside_clip(&tree, 4, commit), "a run asleep is no run that a patch paints");
+    }
+
+    #[test]
+    fn a_run_in_a_root_that_is_no_row_holds_what_a_translate_would_move_though_no_frame_asks_for_it() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        // 1 > [2 (a div scroller) > 3 (a root of it) > 4, 5 (virtual-list) > 6 (a row) > 7]
+        let tree = tree_of(&[
+            (1, None, "div", None),
+            (2, Some(1), "div", None),
+            (3, Some(2), "div", None),
+            (4, Some(3), "div", None),
+            (5, Some(1), "virtual-list", None),
+            (6, Some(5), "div", None),
+            (7, Some(6), "div", None),
+        ]);
+        let mut retain = Retain::new();
+        retain.plan.patch_root_ids.extend([3, 6]);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "nothing runs");
+        retain.dormant.insert(7, TRANSITION);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "a row of a list is built again by the translate");
+        retain.dormant.insert(4, Dynamic::Blink as u8);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "only a transition");
+        retain.dormant.insert(4, TRANSITION);
+        assert!(retain.runs_outside_rows(&tree, |_| true), "a root of a div scroller is moved from its recording");
+        retain.woken.insert(4);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "the bits of one asleep that a build woke are the bits of `dynamic` now");
+        retain.dynamic.insert(4, TRANSITION);
+        assert!(retain.runs_outside_rows(&tree, |_| true), "a run the last build found, in a root that no frame asked another for");
+        assert!(!retain.runs_outside_rows(&tree, |id| id != 4), "bits that no transition running is behind are what a run left when it ended");
+        retain.dynamic.remove(&4);
+        retain.dynamic.insert(7, TRANSITION);
+        assert!(!retain.runs_outside_rows(&tree, |_| true), "a run in a row of a list");
     }
 
     #[test]

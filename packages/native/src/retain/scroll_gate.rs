@@ -151,7 +151,7 @@ impl ScrollGate {
         // rows is built again by a translate of their list (`Retain::running_rows`, `ScrollGate::running`): a transition of
         // a colour is no reason, anything else that runs is.
         let asked = self.clock_asked.0.get();
-        if asked.other || asked.transitions && self.running(cx).is_none_or(|rows| rows.is_empty()) {
+        if asked.other || asked.transitions && self.running(cx).is_none_or(|rows| rows.is_empty()) || self.runs_outside_rows(cx) {
             return answer(Some(ScrollPatchReason::Clock));
         }
         // The view notifies for other sources than the tree too (a press that restyles, a selection, a
@@ -178,6 +178,21 @@ impl ScrollGate {
         }
         let tree = self.tree.try_lock().ok()?;
         view.retain.running_rows(&tree)
+    }
+
+    /// Whether a run is in a root that a translate would show from a recording of an instant before (`Retain::runs_outside_rows`),
+    /// though the last frame did not ask for another for it: a row that a scroll took out of the clip, which the scroll that brings it
+    /// back builds whole, where the run is at the instant of the frame. A view or tree that cannot be read holds it, as
+    /// `Self::running` does.
+    fn runs_outside_rows(&self, cx: &gpui::App) -> bool {
+        let Some(view) = self.view.upgrade().filter(|view| !view.is_updating(cx)) else {
+            return true;
+        };
+        let Ok(tree) = self.tree.try_lock() else {
+            return true;
+        };
+        let view = view.read(cx);
+        view.retain.runs_outside_rows(&tree, |id| view.css_transitions.runs(id))
     }
 
     /// What a frame that moves the content of a scroller does for the children `removed` and `added` (each with its parent), or

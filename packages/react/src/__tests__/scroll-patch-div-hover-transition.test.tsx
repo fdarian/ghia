@@ -68,7 +68,21 @@ type Layout = "flow" | "absolute"
 
 const base = { width: 150, height: ROW, flexShrink: 0 }
 
-function Row({ index, variant, layout, log }: { index: number; variant: Variant; layout: Layout; log: (what: string) => void }) {
+function Row({
+  index,
+  variant,
+  layout,
+  log,
+  transition,
+  tinted,
+}: {
+  index: number
+  variant: Variant
+  layout: Layout
+  log: (what: string) => void
+  transition: boolean
+  tinted: boolean
+}) {
   const events = {
     onTransitionRun: (event) => log(`run ${index} ${event.propertyName}`),
     onTransitionEnd: (event) => log(`end ${index} ${event.propertyName}`),
@@ -88,11 +102,11 @@ function Row({ index, variant, layout, log }: { index: number; variant: Variant;
         ...base,
         ...place,
         color: "#ffffff",
-        backgroundColor: "#223344",
+        backgroundColor: tinted ? "#335544" : "#223344",
         hover: { color: "#ff0000", backgroundColor: "#664422" },
-        transitionProperty: V3_PROPERTY,
-        transitionDuration: `${DURATION}ms`,
-        transitionTimingFunction: "cubic-bezier(0.4, 0, 0.2, 1)",
+        ...(transition
+          ? { transitionProperty: V3_PROPERTY, transitionDuration: `${DURATION}ms`, transitionTimingFunction: "cubic-bezier(0.4, 0, 0.2, 1)" }
+          : {}),
       }}
       {...events}
     >
@@ -103,16 +117,33 @@ function Row({ index, variant, layout, log }: { index: number; variant: Variant;
 
 let heat!: () => void
 let slide!: (first: number) => void
+let tint!: (row: number | null) => void
 let caption!: (text: string) => void
 
-function Page({ variant, layout, log, beside, bar }: { variant: Variant; layout: Layout; log: (what: string) => void; beside: boolean; bar: boolean }) {
+function Page({
+  variant,
+  layout,
+  log,
+  beside,
+  bar,
+  transition,
+}: {
+  variant: Variant
+  layout: Layout
+  log: (what: string) => void
+  beside: boolean
+  bar: boolean
+  transition: boolean
+}) {
   const [hot, setHot] = React.useState(false)
   const [first, setFirst] = React.useState(0)
   const [title, setTitle] = React.useState("a")
+  const [tinted, setTinted] = React.useState<number | null>(null)
+  tint = (row) => flushSync(() => setTinted(row))
   caption = (text) => flushSync(() => setTitle(text))
   heat = () => flushSync(() => setHot(true))
   slide = (next) => flushSync(() => setFirst(next))
-  const rows = Array.from({ length: COUNT - first }, (_, at) => <Row key={first + at} index={first + at} variant={variant} layout={layout} log={log} />)
+  const rows = Array.from({ length: COUNT - first }, (_, at) => <Row key={first + at} index={first + at} variant={variant} layout={layout} log={log} transition={transition} tinted={tinted === first + at} />)
   return (
     <div style={{ display: "flex", flexDirection: "column", width: 400, height: 200 }}>
       {variant === "v4" ? <style>{TAILWIND_V4}</style> : null}
@@ -154,6 +185,15 @@ function leave(renderer) {
   renderer.drawFrame()
 }
 
+/** A display-link tick `ms` later with a wheel event of `by` in it at `x`, a column the rows do not reach, so the pointer is over no row. */
+function tickBeside(renderer, by: number, ms = VSYNC) {
+  renderer.clockAdvance(ms)
+  renderer.advanceTime(ms)
+  renderer.nativeSimulateScrollWheel(190, ROW_Y(1), 0, by)
+  renderer.dispatchNativeEvents()
+  renderer.drawFrame()
+}
+
 function move(renderer, row: number) {
   renderer.nativeSimulateMouseMove(50, ROW_Y(row))
   renderer.dispatchNativeEvents()
@@ -172,14 +212,14 @@ function picture(renderer): string {
 
 type Mode = "on" | "patch-off" | "translate-off"
 
-function open(variant: Variant, mode: Mode, options: { layout?: Layout; beside?: boolean; bar?: boolean } = {}) {
+function open(variant: Variant, mode: Mode, options: { layout?: Layout; beside?: boolean; bar?: boolean; transition?: boolean } = {}) {
   const events: string[] = []
   let step = 0
   const log = (what: string) => events.push(`${step} ${what}`)
   const root = createTestRoot({ width: 400, height: 200 })
   const renderer = root.renderer
   renderer.clockPause()
-  root.render(<Page variant={variant} layout={options.layout ?? "flow"} log={log} beside={options.beside ?? false} bar={options.bar ?? false} />)
+  root.render(<Page variant={variant} layout={options.layout ?? "flow"} log={log} beside={options.beside ?? false} bar={options.bar ?? false} transition={options.transition ?? true} />)
   for (let frame = 0; frame < 3; frame++) {
     renderer.flush()
     renderer.dispatchNativeEvents()
@@ -511,15 +551,15 @@ describeNative("a row of a div scroller with a colour transition under the hover
     })
   }
 
-  const smooth = (mode: Mode) => {
+  const smooth = (mode: Mode, to = 120, ticks = 20) => {
     const { renderer, unmount, scroller, events } = open("v3", mode)
     try {
       const pictures: string[] = []
       const done = (label: string) => pictures.push(`${label} ${picture(renderer)}`)
       move(renderer, 1)
       tick(renderer, undefined)
-      renderer.scrollTo(scroller, 0, 120, "smooth")
-      for (let index = 0; index < 20; index++) {
+      renderer.scrollTo(scroller, 0, to, "smooth")
+      for (let index = 0; index < ticks; index++) {
         tick(renderer, undefined)
         done("smooth")
       }
@@ -527,7 +567,13 @@ describeNative("a row of a div scroller with a colour transition under the hover
         tick(renderer, undefined)
         done("end")
       }
-      return { pictures, events: [...events], offset: renderer.getScrollOffset(scroller), mismatches: renderer.getRetainedCounters().mismatches }
+      return {
+        pictures,
+        events: [...events],
+        offset: renderer.getScrollOffset(scroller),
+        mismatches: renderer.getRetainedCounters().mismatches,
+        unpatchable: JSON.parse(renderer.getPatchCounters().unpatchable),
+      }
     } finally {
       unmount()
     }
@@ -542,6 +588,16 @@ describeNative("a row of a div scroller with a colour transition under the hover
     expect(on.offset).toEqual(off.offset)
     expect(on.events).toEqual(off.events)
     expect(on.mismatches).toBe(0)
+  })
+
+  // Far enough for the row that ran to be wholly outside the clip when the pointer's hover moves off it: the tick that runs it back is declined,
+  // counted without the verifier (which builds whole and counts more).
+  it("declines the tick of the row that a smooth scroll took out of the clip while it runs back", () => {
+    const on = smooth("on", 400, 40)
+    sameAsOff(on, smooth("patch-off", 400, 40), "patching off")
+    expect(on.offset).toEqual(smooth("patch-off", 400, 40).offset)
+    expect(on.mismatches).toBe(0)
+    if (!verifying) expect(on.unpatchable["Hover:OutsideClip"], "the run of the row outside the clip").toBeGreaterThanOrEqual(1)
   })
 
   // The thumb of a classic bar: dragging it writes the offset every move.
@@ -624,5 +680,133 @@ describeNative("a row of a div scroller with a colour transition under the hover
     expect(on.offset).toEqual(off.offset)
     expect(on.events).toEqual(off.events)
     expect(on.mismatches).toBe(0)
+  })
+
+  // A wheel step in the run takes its row wholly out of the clip (a frame built whole, which culls the row) and nothing else runs: the run
+  // asks for no frames, so the next step would be a translate that brings the row back into view from its recording, mid-run, if the gate
+  // did not hold it (`Retain::runs_outside_rows`). The pointer is over no row, so no hover starts another run that would hold the step.
+  const asleep = (mode: Mode, layout: Layout, steps: [number, number][]) => {
+    const { renderer, unmount, scroller, events } = open("v3", mode, { layout })
+    try {
+      const pictures: string[] = []
+      const done = (label: string) => pictures.push(`${label} ${picture(renderer)}`)
+      move(renderer, 1)
+      tick(renderer, undefined)
+      done("run")
+      const before = counters(renderer)
+      for (const [by, ms] of steps) {
+        tickBeside(renderer, by, ms)
+        done(`wheel ${by}`)
+        tick(renderer, undefined)
+        done("tick")
+      }
+      for (let index = 0; index < 16; index++) {
+        tick(renderer, undefined)
+        done("end")
+      }
+      const after = counters(renderer)
+      return {
+        pictures,
+        events: [...events],
+        mismatches: renderer.getRetainedCounters().mismatches,
+        translated: after.translated - before.translated,
+      }
+    } finally {
+      unmount()
+    }
+  }
+
+  const sleepSteps: Record<string, [number, number][]> = {
+    "out and back at once": [[100, VSYNC], [-100, VSYNC]],
+    "out, one tick, back": [[100, VSYNC], [-100, 2 * VSYNC]],
+    "out, back a part, the rest": [[100, VSYNC], [-50, VSYNC], [-50, VSYNC]],
+    "out and further out": [[100, VSYNC], [-30, VSYNC], [60, VSYNC], [-130, VSYNC]],
+  }
+  for (const layout of ["flow", "absolute"] as Layout[]) {
+    for (const [name, steps] of Object.entries(sleepSteps)) {
+      it(`shows what patching off and the translate off show for a run that sleeps in the scroller: ${name}, rows in the ${layout}`, () => {
+        const on = asleep("on", layout, steps)
+        sameAsOff(on, asleep("patch-off", layout, steps), "patching off")
+        sameAsOff(on, asleep("translate-off", layout, steps), "the translate off")
+        expect(on.events).toEqual(asleep("patch-off", layout, steps).events)
+        expect(on.mismatches).toBe(0)
+        // The steps are all within the run of 200 ms; the translate is back after it (the steps after are in `end`, which has no wheel).
+        if (!verifying) expect(on.translated, "no step in the run is a translate").toBe(0)
+      })
+    }
+  }
+
+  const declined = (renderer): Record<string, number> => JSON.parse(renderer.getPatchCounters().declines)
+
+  const unpatchable = (renderer): Record<string, number> => JSON.parse(renderer.getPatchCounters().unpatchable)
+
+  // A wheel step with no run in the scroller is a translate: it moves the recordings of the rows without a build, and takes the row under the
+  // pointer wholly out of the clip while its hover stays (a scroll does not recompute it). The pointer then moves off the row.
+  const leaves = (transition: boolean) => {
+    const { renderer, unmount } = open("v3", "on", { transition })
+    try {
+      move(renderer, 1)
+      // The run of the hover ends, and the translate is back: the row is idle.
+      for (let index = 0; index < 16; index++) tick(renderer, undefined)
+      const scrolled = frames(renderer, () => {
+        for (let index = 0; index < 60; index++) {
+          tick(renderer, 2)
+          tick(renderer, undefined)
+        }
+      })
+      const left = frames(renderer, () => {
+        renderer.nativeSimulateMouseMove(190, 100)
+        renderer.dispatchNativeEvents()
+        renderer.drawFrame()
+      })
+      return { scrolled, left, unpatchable: unpatchable(renderer), mismatches: renderer.getRetainedCounters().mismatches }
+    } finally {
+      unmount()
+    }
+  }
+
+  unverified("patches the hover that leaves an idle row translated outside the clip", () => {
+    const idle = leaves(false)
+    expect(idle.scrolled.translated, "the row is taken out of the clip by translates").toBeGreaterThanOrEqual(40)
+    expect(idle.left.patchedFrames, "the hover leaving the idle row is a patch").toBeGreaterThanOrEqual(1)
+    expect(idle.left.painted).toBe(0)
+    expect(idle.unpatchable["Hover:OutsideClip"] ?? 0).toBe(0)
+    expect(idle.mismatches).toBe(0)
+  })
+
+  const commitTo = (transition: boolean) => {
+    const { renderer, unmount } = open("v3", "on", { transition })
+    try {
+      if (transition) {
+        move(renderer, 1)
+        tick(renderer, undefined)
+      }
+      tickBeside(renderer, 200)
+      for (let index = 0; index < 2; index++) tick(renderer, undefined)
+      const committed = frames(renderer, () => {
+        tint(1)
+        renderer.dispatchNativeEvents()
+        renderer.drawFrame()
+      })
+      return { committed, unpatchable: unpatchable(renderer), mismatches: renderer.getRetainedCounters().mismatches }
+    } finally {
+      unmount()
+    }
+  }
+
+  // The row the commit restyles is wholly outside the clip: an idle one (a row of the overdraw that data updates) is a patch, one that runs is not.
+  unverified("patches a commit to an idle row wholly outside the clip", () => {
+    const idle = commitTo(false)
+    expect(idle.committed.patchedFrames).toBe(1)
+    expect(idle.committed.painted).toBe(0)
+    expect(idle.unpatchable["Commit:OutsideClip"] ?? 0).toBe(0)
+    expect(idle.mismatches).toBe(0)
+  })
+
+  unverified("declines a commit to a row that runs wholly outside the clip", () => {
+    const runs = commitTo(true)
+    expect(runs.unpatchable["Commit:OutsideClip"]).toBe(1)
+    expect(runs.committed.patchedFrames).toBe(0)
+    expect(runs.mismatches).toBe(0)
   })
 })

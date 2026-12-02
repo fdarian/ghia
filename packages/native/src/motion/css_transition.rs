@@ -2221,6 +2221,11 @@ impl CssTransitions {
         })
     }
 
+    /// Whether a transition is running on `id`, whether or not a frame has stepped it since it was culled.
+    pub(crate) fn runs(&self, id: u64) -> bool {
+        self.states.get(&id).is_some_and(|state| state.drives())
+    }
+
     /// Whether the last frame left `id` dormant.
     pub(crate) fn is_dormant(&self, id: u64) -> bool {
         self.dormant.contains(&id)
