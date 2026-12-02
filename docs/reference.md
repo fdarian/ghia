@@ -95,7 +95,7 @@ export default defineConfig({
 })
 ```
 
-`ghia()` returns two plugins (the main one and `ghia:workers`), so put its
+`ghia()` returns several plugins (the main one, `ghia:workers`, the font and the CSS import plugins), so put its
 result in the `plugins` array as it is; do not index into it or wrap it in a
 single `Plugin`.
 
@@ -10682,6 +10682,18 @@ sheet.replaceSync(`
 document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]
 ```
 
+### CSS imports
+
+In a Vite app, a bare `import './app.css'` adds the file as a stylesheet, as it does on the web. It works for every language Vite compiles (`.scss`, `.less`, `.styl`), runs PostCSS, and takes `@import` and `url()` through Vite. A CSS module (`import styles from './card.module.css'`) gives its class map and adds its rules the same way.
+
+Each imported file is one `<style>` in the `<head>` of every window's document, like each Electron window loading the page's CSS. It comes before the `<style>` elements an app renders in its body and before constructed sheets, and files keep the order they were first imported in.
+
+- **`ghia dev`:** an edit to the file updates its `<style>` in place, with no re-run of the entry and no loss of state. Editing a CSS module re-runs the modules that import it, since they read its class map. A file the entry no longer imports is removed from every window when the entry runs again.
+- **`ghia build`:** the CSS is turned into code in the bundle (a call at the top of the chunk that imports it), so the build still writes JavaScript only and no `.css` file. Other imported assets (an image past `build.assetsInlineLimit`) are now written to `dist` like any Vite build.
+- **`?inline`, `?raw` and `?url`** behave as they do in Vite: the text, the text of the file, and the URL, with nothing added to the windows.
+
+StyleX works unchanged in a build when the app imports a CSS file: StyleX appends its rules to that file's CSS asset, as it does on the web, and the build turns the asset into code. Under `ghia dev`, StyleX's runtime fetches its CSS over HTTP from a dev origin that `ghia dev` does not have yet, so a dev app needs a bridge that hands the collected CSS over as a module (`stylexCss()` in `examples/vite.config.mts`, rendered in a `<style>` by `examples/solid/mailbox-stack/stack.tsx`).
+
 ### `CSSStyleSheet`
 
 `CSSStyleSheet`, `CSSRule`, `CSSStyleRule`, `CSSMediaRule`, `CSSSupportsRule`, `MediaList` and `CSSRuleList` are exported by `@ghia/native/host` and installed as globals where the runtime has none (not on the browser build, which has the browser's).
@@ -10723,7 +10735,7 @@ The rule stands where `@keyframes` and `@property` do (the top of a sheet, `@lay
 - `url(...)`, read as an [`<img>` `src`](#img) is (and a `url()` in a `background`): an absolute path, a path relative to the process's working directory (there is no document base URL), a `file://` URL or a `data:` URL. A `format()` hint other than `truetype`, `opentype`, `collection`, `woff`, `woff2` and their `-variations` forms (`truetype-variations`, `opentype-variations`, `woff-variations`, `woff2-variations`) skips the source without reading it. The file has to be TrueType, OpenType, WOFF or WOFF2 (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`), with the family, full and PostScript names GPUI needs, as `registerFont()` asks; a broken or nameless file is skipped and logged, and the next source is tried. `http:` and `https:` addresses are not fetched, which is logged too.
 - `local(name)`: the installed font family of that name.
 
-A Vite app gets this from a CSS import: `import css from './app.css?inline'` gives the text of the file with each `url()` rewritten by Vite, and `ghia()` makes every font in one (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`) a `data:` URL, in `ghia dev` and in `ghia build`, whatever its size (a build would otherwise emit `/assets/name-hash.ttf`, and the dev server answers `/src/name.ttf`, and the document has no base URL that either resolves against). Put the text in a `<style>` element, or a constructed sheet. A bare `import './app.css'` adds nothing in the UI process. Set `build.assetsInlineLimit` on the `ghia` environment to take over the inlining of the build.
+A Vite app gets this from a CSS import: `import css from './app.css?inline'` gives the text of the file with each `url()` rewritten by Vite, and `ghia()` makes every font in one (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`) a `data:` URL, in `ghia dev` and in `ghia build`, whatever its size (a build would otherwise emit `/assets/name-hash.ttf`, and the dev server answers `/src/name.ttf`, and the document has no base URL that either resolves against). Put the text in a `<style>` element, or a constructed sheet. A bare `import './app.css'` applies the file as a stylesheet ([CSS imports](#css-imports)). Set `build.assetsInlineLimit` on the `ghia` environment to take over the inlining of the build.
 
 Faces are loaded synchronously in the frame that first builds with the rule, and text that names the family is laid out again when the face is there, also when the rule arrives or goes after the text. `font-weight`, `font-style` and `font-stretch` do not select among faces yourself: GPUI matches the weight and style of the files registered under one family name, so give the faces of one family files whose own family names agree. What differs from CSS is in [deviations](./fork/deviations.md#stylesheets).
 
