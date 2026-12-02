@@ -13745,7 +13745,7 @@ fn settle_collapsed_borders(ctx: &mut BuildCtx, table: CollapsedTable, used_from
         // The parts this frame replayed that those records give other widths are stale, and no record of them says they are not.
         if let (_, Some(next), _) = resolve_borders(ctx, table, window.scale_factor()) {
             let stale = ctx.tree.resolved.borrow().collapsed.differing(&next);
-            ctx.retain.borders_stale(&stale);
+            ctx.retain.borders_stale(ctx.tree, &stale);
         }
     }
     ctx.tree.resolved.borrow_mut().repaint_collapsed(key);

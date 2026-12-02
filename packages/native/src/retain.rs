@@ -1442,6 +1442,9 @@ pub(crate) struct Retain {
     /// The tables with collapsed borders that built a part with other borders than the ones they resolved with: the pass
     /// that follows resolves them again, so it builds them (`Retain::borders_unsettled`).
     unsettled: FxHashSet<u64>,
+    /// The parts that a verified frame replayed with the widths of the pass before, which the pass after it gives others, and
+    /// the elements above them (`Retain::borders_stale`), until a frame that plans.
+    stale: FxHashSet<u64>,
     summary: Summary,
     /// The element `exit` left was built absent, until `take_exited_absent`.
     exited_absent: bool,
@@ -1663,6 +1666,7 @@ impl Retain {
             deltas: Deltas::default(),
             unbuilt: FxHashSet::default(),
             unsettled: FxHashSet::default(),
+            stale: FxHashSet::default(),
             summary: Summary::default(),
             exited_absent: false,
             mismatches: Vec::new(),
@@ -1857,6 +1861,7 @@ impl Retain {
         self.debug.begin_frame(sources.pass);
         crate::tape::clear_build_effects();
         if self.open && self.planning {
+            self.stale.clear();
             self.find_deltas(&sources);
         }
     }
@@ -4106,11 +4111,21 @@ impl Retain {
     }
 
     /// The parts `ids` of a table are laid out with other widths than the pass that follows gives them, and the frame in
-    /// which that was found has replayed some: no record of a part says what it is built from now (a verified frame builds the
-    /// frame again, and compares what it built with the records), so the records go and the pass that follows builds them.
-    pub(crate) fn borders_stale(&mut self, ids: &[u64]) {
-        for id in ids {
-            self.records.remove(id);
+    /// which that was found has replayed some. That pass builds them (`borders_unsettled`), but a verified frame builds the
+    /// frame again whole in its place and compares what it built with what the frame replayed, which the parts differ in:
+    /// they are left out of that comparison, with the elements above them, whose digests hold theirs.
+    pub(crate) fn borders_stale(&mut self, tree: &crate::retained_tree::RetainedTree, ids: &[u64]) {
+        if !self.verify {
+            return;
+        }
+        for &id in ids {
+            let mut at = Some(id);
+            while let Some(id) = at {
+                if !self.stale.insert(id) {
+                    break;
+                }
+                at = tree.elements.get(&id).and_then(|element| element.parent);
+            }
         }
     }
 
@@ -4515,7 +4530,7 @@ impl Retain {
             }
             unsteady |= node.exclusion.is_some_and(Exclusion::varies_with_time);
             self.unbuilt.remove(&node.id);
-            if self.retained[at] && self.verify && !self.planning {
+            if self.retained[at] && self.verify && !self.planning && !self.stale.contains(&node.id) {
                 check(&self.records, &mut self.mismatches, node.id, own.digest, eligible);
             }
             if !self.dormant.is_empty() && self.dormant.contains_key(&node.id) {
