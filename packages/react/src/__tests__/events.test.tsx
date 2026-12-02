@@ -65,6 +65,7 @@ const OCCLUDED_REPORT = JSON.stringify({
   keys: [],
   idleWakesAfter: 0,
   idleWakesLater: 0,
+  uptimeMs: 0,
   maxFramesInOneTick: 0,
   maxFramesInOneFrameCall: 0,
 })
@@ -153,7 +154,7 @@ describe("frame loop", () => {
         "  for (;;) {",
         "    const now = performance.now()",
         "    const quiet = now - (wakes.length === 0 ? launchedAt : wakes[wakes.length - 1])",
-        "    if (quiet >= 800 && now - launchedAt >= 7000) return quiet",
+        "    if (quiet >= 1200 && now - launchedAt >= 7000) return quiet",
         '    if (now - launchedAt > 20000) throw new Error("the wake loop did not settle in 20 s")',
         "    await sleep(20)",
         "  }",
@@ -235,17 +236,27 @@ describe("frame loop", () => {
       idleWakesAfter: number
       // The wakes over 3 s more of idleness, after the one the trim made.
       idleWakesLater: number
+      // The process's uptime when the run ended.
+      uptimeMs: number
       // The most frames any one tick or frame call painted after the first key's (cold) tick.
       maxFramesInOneTick: number
       maxFramesInOneFrameCall: number
     }
-    // The wakes an idle window makes after its last key frame: the trim's check (a check armed during the burst may fire
-    // first and re-arm itself, so one or two, and a loaded machine adds a stray one), then at most a stray one over 3 s more, where a repeating check would make about three.
-    const expectTrimWakes = (report: InputFrameReport) => {
+    // The wakes an idle window makes after its last key frame are two at most, and are all the window's own. The keys come
+    // about 0.57 s apart, and the check a burst armed re-arms itself for a second after the last present it finds (`idle_drawables.rs`),
+    // so it fires once between the last key and the trim (at about 0.46 s after the last present, which the 0.27 s before the count
+    // starts leaves in it), then the trim fires at 1.02 s. Its phase can put the first before the count, so one wake is a pass too.
+    // Over 3 s more nothing wakes. The one other wake an idle process has is CoreFoundation's: about 30 s after launch a
+    // main-queue block of its run loop (`____CFRunLoopSetOptionsReason_block_invoke`) takes an App Nap assertion from
+    // RunningBoardServices with a synchronous XPC call, once per process (sampled: it was the only main-thread work at that wake,
+    // and the same wake came at 31.3 s of the script's uptime in every run of 40 and 75 s). A run that goes on past 29 s of
+    // uptime can have it in a counted window and says nothing about the trim, so it skips.
+    const APP_NAP_ASSERTION_FROM_MS = 29_000
+    const expectTrimWakes = (report: InputFrameReport, context: { skip: (note: string) => void }) => {
+      if (report.uptimeMs > APP_NAP_ASSERTION_FROM_MS) context.skip("the run lasted into the wake CoreFoundation makes once, about 30 s after launch")
       expect(report.idleWakesAfter).toBeGreaterThanOrEqual(1)
-      expect(report.idleWakesAfter).toBeLessThanOrEqual(3)
-      // A repeating check would wake about once a second here: one stray wake of other main-queue work is not it.
-      expect(report.idleWakesLater).toBeLessThanOrEqual(1)
+      expect(report.idleWakesAfter).toBeLessThanOrEqual(2)
+      expect(report.idleWakesLater).toBe(0)
     }
     const keyCount = 12
     const animationKeyCount = 30
@@ -361,7 +372,7 @@ describe("frame loop", () => {
         "    await sleep(20)",
         "  }",
         "}",
-        "await quietFor(800, 7000)",
+        "await quietFor(1200, 7000)",
         "const windowVisible = renderer.isWindowVisible()",
         // An occluded window (a locked screen) starts no link, so each key would wait out its deadline.
         `if (!windowVisible) { console.log(${JSON.stringify(OCCLUDED_REPORT)}); process.exit(0) }`,
@@ -402,7 +413,7 @@ describe("frame loop", () => {
         "await watchedSleep(3000)",
         "const idleWakesLater = wakes - laterFrom",
         "const windowStable = !statusChanged && windowStatus() === statusAtStart && strayInput === 0",
-        "console.log(JSON.stringify({ windowVisible, windowStable, strayInput, idleWakes, handled, keys, idleWakesAfter, idleWakesLater, maxFramesInOneTick, maxFramesInOneFrameCall }))",
+        "console.log(JSON.stringify({ windowVisible, windowStable, strayInput, idleWakes, handled, keys, idleWakesAfter, idleWakesLater, uptimeMs: performance.now(), maxFramesInOneTick, maxFramesInOneFrameCall }))",
         "process.exit(0)",
       ].join("\n")
       const env = { ...process.env }
@@ -434,7 +445,7 @@ describe("frame loop", () => {
         // (`set_release_idle_drawables`), and never again until the next frame. The check a burst armed
         // 1 s after an earlier present of it may fire inside this window first and re-arm itself, so the
         // two seconds from the last key hold that wake and the trim's.
-        expectTrimWakes(report)
+        expectTrimWakes(report, context)
         // No double draw: a tick that stepped a link and the frame call after it draw at most one frame each.
         expect(report.maxFramesInOneTick).toBeLessThanOrEqual(1)
         expect(report.maxFramesInOneFrameCall).toBeLessThanOrEqual(1)
@@ -452,7 +463,7 @@ describe("frame loop", () => {
         // A vsync inside a long tick steps the window there, so not every key is late, but some are.
         expect(report.keys.some((key) => key.drawnByEndOfKeyFrame === 0 && key.drawnByLaterSteps !== null && key.drawnByLaterSteps > 0)).toBe(true)
         // The same for the link that drew the frames: it stops after its idle steps, and the trim wakes.
-        expectTrimWakes(report)
+        expectTrimWakes(report, context)
       },
       120_000,
     )
@@ -473,7 +484,7 @@ describe("frame loop", () => {
         }
         // A vsync that wakes the loop in the tick right after the commit steps the window there instead.
         expect(report.keys.filter((key) => key.frameCallStepped).length).toBeGreaterThan(keyCount / 2)
-        expectTrimWakes(report)
+        expectTrimWakes(report, context)
         expect(report.maxFramesInOneFrameCall).toBeLessThanOrEqual(1)
       },
       120_000,
@@ -559,7 +570,7 @@ describe("frame loop", () => {
         "  })),",
         "})",
         ...WINDOW_SETTLE_SCRIPT,
-        "await quietFor(800, 7000)",
+        "await quietFor(1200, 7000)",
         "const windowVisible = renderer.isWindowVisible()",
         // An occluded window (a locked screen) starts no link, so each key would wait out its deadline.
         `if (!windowVisible) { console.log(${JSON.stringify(OCCLUDED_REPORT)}); process.exit(0) }`,
@@ -676,7 +687,7 @@ describe("frame loop", () => {
         "  })),",
         "})",
         ...WINDOW_SETTLE_SCRIPT,
-        'await quietFor(800, 7000)',
+        'await quietFor(1200, 7000)',
         "const windowVisible = renderer.isWindowVisible()",
         // An occluded window (a locked screen) starts no link, so each key would wait out its deadline.
         `if (!windowVisible) { console.log(${JSON.stringify(OCCLUDED_REPORT)}); process.exit(0) }`,
@@ -795,7 +806,7 @@ describe("frame loop", () => {
         "for (;;) {",
         "  const now = performance.now()",
         "  const quiet = now - (wakes.length === 0 ? launchedAt : wakes[wakes.length - 1])",
-        "  if (quiet >= 800 && now - launchedAt >= 7000) break",
+        "  if (quiet >= 1200 && now - launchedAt >= 7000) break",
         '  if (now - launchedAt > 20000) throw new Error("the wake loop did not settle in 20 s")',
         "  await sleep(20)",
         "}",
@@ -870,7 +881,7 @@ describe("frame loop", () => {
             for (;;) {
               const now = performance.now()
               const quiet = now - (wakes.length === 0 ? launchedAt : wakes[wakes.length - 1])
-              if (quiet >= 800 && now - launchedAt >= 7000) return quiet
+              if (quiet >= 1200 && now - launchedAt >= 7000) return quiet
               if (now - launchedAt > 20_000) throw new Error("the wake loop did not settle in 20 s")
               await sleep(20)
             }

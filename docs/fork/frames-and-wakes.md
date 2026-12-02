@@ -196,7 +196,6 @@ about 9.5% on a fresh profile, which is not frame production).
   after the first present when the startup frames are slow. Each poll is main-queue work and wakes JS, so a few seconds
   after launch cost extra ticks (it still wakes JS about 2.5 s and 5.3 s after start).
 
-
 ### The idle-drawable wake
 
 An idle window wakes once, 1 s after its last present, and never again until the next frame. A window sets
@@ -206,9 +205,14 @@ again for a second after that frame, otherwise it trims the `CAMetalLayer`'s spa
 1x, [syncing-upstream.md](syncing-upstream.md#engine-patches-we-carry)) and is not armed again. That main-queue block is
 a run-loop wake like any other, so `tick()` runs once for it and the loop goes quiet. There is no timer: a window that
 presents nothing costs one wake after a burst. The #77 rule ("an idle window gets no wakes") holds from then on, and the
-"frame of a key for an idle window" tests in `packages/react/src/__tests__/events.test.tsx` count it: one or two wakes (three on a loaded machine) in
-the 2 s after the last key (the check a burst armed earlier may fire first and arm itself again, then the trim's), at
-most one stray wake over 3 s more (a repeating check would make about three).
+"frame of a key for an idle window" tests in `packages/react/src/__tests__/events.test.tsx` count it: one or two wakes in
+the 2 s after the last key (the check a burst armed earlier fires once more, about 0.46 s after the last present, and arms
+itself again, then the trim's at 1.02 s; the first can fall before the count starts) and none over 3 s more. The idle
+windows of those tests are quiet for 1.2 s before a wake is counted, more than the 1 s delay of the trim. The one other wake
+an idle process makes is CoreFoundation's: about 30 s after launch a main-queue block of its run loop takes an App Nap
+assertion from RunningBoardServices (a synchronous XPC call; seen in a `sample` of the main thread, and at the same uptime
+in every run). The tests skip when a run lasts past 29 s of uptime.
+
 ### Input to an idle window (#93)
 
 With only the watch, an idle window did not wake on input: a key down, a mouse move, a click or a scroll sat in AppKit's
