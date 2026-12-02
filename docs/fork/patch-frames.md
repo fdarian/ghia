@@ -1432,7 +1432,11 @@ through the parents the tapes record, so `TapeStore::shift` moves exactly what a
 not to an absolute place: the boxes of `getBoundingClientRect` (the replays that put a root back are further by it; the boxes a frame
 wrote for a root it built are moved where they are kept), the matrices of the text registry and the start regions (a press hits the text
 where it is), and the replays that have not been read. The paragraphs and the text layouts move by their handles. A registry that gains
-a writer has to be shifted here. The alternative (leave the window dirty so that the next read lays out) was not taken: a dirty window is
+a writer has to be shifted here. A div translate asks it of every root of the scroller, the ones clipped away before and after too (their
+boxes are read by `getBoundingClientRect` and the observers all the same), so the work is a call for each root and the call allocates
+nothing: the lists it holds and the boxes it moves are read from a scratch set and from the tape as it goes. A shift of the offset
+instead of every entry was not taken: the observers read the registries after every frame, which would make the pending offset land
+on each. The alternative (leave the window dirty so that the next read lays out) was not taken: a dirty window is
 drawn again whole by the frame loop.
 
 ### The accessibility tree
