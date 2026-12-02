@@ -279,4 +279,14 @@ describe("the document before a root", () => {
     const other = await import("../dom/pre-render-document.js")
     expect(other.claimPreRenderDocumentElements(document as unknown as Document, "fake")).toBe(made)
   })
+
+  it("agrees on the document through another copy of the node module, which registered nothing itself", async () => {
+    register("fake")
+    const element = document.createElement("div")
+    vi.resetModules()
+    const other = await import("../dom/nodes.js")
+    expect(other.runtimeDocument()).toBe(document)
+    expect(other.ownerDocumentOf(element)).toBe(document)
+    expect(other.makerDocumentOf(element)).toBe(document)
+  })
 })
