@@ -52,6 +52,13 @@ async function runToExit(command: string[], cwd: string): Promise<string> {
   return run.output()
 }
 
+async function runToFailure(command: string[], cwd: string): Promise<string> {
+  const run = spawn(command, cwd)
+  const code = await run.process.exited
+  if (code === 0) throw new Error(`${command.join(" ")} succeeded, but was expected to fail:\n${run.output()}`)
+  return run.output()
+}
+
 function lines(output: string, prefix: string): string[] {
   return output
     .split("\n")
@@ -188,6 +195,53 @@ describe("ghia build with imported CSS", () => {
       const css = sheets[0]?.css ?? ""
       expect(css).toContain(".app{color:red}")
       expect(css).toContain(`.${classes(output).card}{padding:4px}`)
+    },
+    TIMEOUT_MS * 2
+  )
+  test(
+    "fails when a stylesheet is only imported dynamically, because no chunk would apply it",
+    async () => {
+      writeFileSync(join(appDir, "lazy.css"), ".lazy { color: blue; }\n")
+      const entry = join(appDir, "main.ts")
+      writeFileSync(entry, `${readFileSync(entry, "utf8")}\nvoid import("./lazy.css")\n`)
+
+      const failure = await runToFailure(["bun", CLI, "build", "--no-compile"], appDir)
+      expect(failure).toContain("The build produced CSS that no chunk applies")
+      expect(failure).toContain("Import the CSS statically from a module")
+    },
+    TIMEOUT_MS * 2
+  )
+
+  test(
+    "fails when build.cssCodeSplit is false, because the one CSS file is applied by no chunk",
+    async () => {
+      writeFileSync(
+        join(appDir, "vite.config.ts"),
+        `import { defineConfig } from "vite"
+import { ghia } from "ghia"
+
+export default defineConfig({
+  plugins: [ghia({ entry: "main.ts" })],
+  environments: { ghia: { build: { cssCodeSplit: false } } },
+})
+`
+      )
+
+      const failure = await runToFailure(["bun", CLI, "build", "--no-compile"], appDir)
+      expect(failure).toContain("The build produced CSS that no chunk applies")
+    },
+    TIMEOUT_MS * 2
+  )
+
+  test(
+    "keeps a stylesheet that a module imports as a URL",
+    async () => {
+      writeFileSync(join(appDir, "theme.css"), ".theme { color: blue; }\n")
+      const entry = join(appDir, "main.ts")
+      writeFileSync(entry, `import themeUrl from "./theme.css?url"\nconsole.log(themeUrl)\n${readFileSync(entry, "utf8")}`)
+
+      await runToExit(["bun", CLI, "build", "--no-compile"], appDir)
+      expect(readdirSync(join(appDir, "dist", "assets")).filter((file) => file.endsWith(".css"))).toHaveLength(1)
     },
     TIMEOUT_MS * 2
   )

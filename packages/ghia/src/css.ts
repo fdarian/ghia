@@ -1,4 +1,4 @@
-import { isCSSRequest, type Plugin, type ResolvedConfig } from "vite"
+import { isCSSRequest, type Plugin, type ResolvedConfig, type Rolldown } from "vite"
 import { inlineDevFontUrls } from "./font-urls.js"
 
 const STYLES_MODULE = "@ghia/native/imported-styles"
@@ -103,9 +103,32 @@ if (import.meta.hot) {
           chunk.code = `import { updateStyle as __ghia_updateStyle } from ${JSON.stringify(STYLES_MODULE)}; ${calls.join(" ")} ${chunk.code}`
         }
         for (const file of consumed) delete bundle[file]
+        assertNoStrayCss(bundle)
       },
     },
   }
 
   return [capture, install, build]
+}
+
+/**
+ * CSS that no chunk applies is dropped by the build without a trace: a sheet only `import()`ed lives in a chunk of CSS
+ * that Vite deletes (a server consumer gets `Promise.resolve({})`), and `build.cssCodeSplit: false` gathers every sheet
+ * in one file that no chunk lists. The CSS a module takes as a URL (`?url`) is the exception: that is a file, written on purpose.
+ */
+function assertNoStrayCss(bundle: Rolldown.OutputBundle): void {
+  const urlAssets = new Set<string>()
+  for (const chunk of Object.values(bundle)) {
+    if (chunk.type !== "chunk" || chunk.viteMetadata === undefined) continue
+    for (const file of chunk.viteMetadata.importedAssets) urlAssets.add(file)
+  }
+  const stray = Object.values(bundle).filter(
+    (output) => output.type === "asset" && output.fileName.endsWith(".css") && !urlAssets.has(output.fileName)
+  )
+  if (stray.length === 0) return
+  throw new Error(
+    `The build produced CSS that no chunk applies: ${stray.map((asset) => asset.fileName).join(", ")}. ` +
+      "A stylesheet applies only where a module imports it statically (`import \"./x.css\"`), not through `import(\"./x.css\")` or a single `build.cssCodeSplit: false` file. " +
+      "Import the CSS statically from a module."
+  )
 }
