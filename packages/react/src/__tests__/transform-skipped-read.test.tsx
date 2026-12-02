@@ -576,10 +576,10 @@ describeNative("the same reads with the boxes in flow", () => {
   }
 
   for (const mode of ["hidden", "auto"] as const) {
-    // Known bug, not caused by the absolute boxes a parent places: an in-flow root that holds the host of content a read
-    // forced is recorded in the forced layout-only pass and replays a tape that republishes boxes of the skipped content.
-    const keeps = verifying ? it.fails : it
-    keeps(`keeps the pass of a read of skipped content for a write to an element that is not on its chain (${mode})`, () => {
+    // An in-flow root that holds the host of content a read forced is recorded in the forced layout-only pass with the key of
+    // a forced element: the next frame takes the host as a source (`Relevance::take_pending`), so the root is built, and
+    // not replayed with a tape that republishes boxes of the skipped content.
+    it(`keeps the pass of a read of skipped content for a write to an element that is not on its chain (${mode})`, () => {
       inFlow(() => {
         const mounted = mountScene(mode, TRANSFORMED)
         try {

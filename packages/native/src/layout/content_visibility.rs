@@ -350,6 +350,9 @@ struct Known {
     elements: FxHashMap<u64, Element>,
     /// The elements a read of geometry below them lays out the content of, see [`Relevance::force`].
     forced: Vec<u64>,
+    /// The elements that were forced and are not now. Their last build, if it was the forced pass, has the key of a forced
+    /// element, which is not the one the next frame asks for (`Relevance::key`): they are a source of that frame, taken by it.
+    released: Vec<u64>,
     /// The ancestors of the element a layout pass is run for, which join `forced` when the build finds
     /// they skip, see [`Relevance::force_for_read`].
     chain: Vec<u64>,
@@ -450,6 +453,12 @@ struct Holds<'a> {
 }
 
 impl Known {
+    /// Notes the elements that are forced and are not among `now`.
+    fn release_but(&mut self, now: &[u64]) {
+        let gone: Vec<u64> = self.forced.iter().copied().filter(|id| !now.contains(id) && !self.released.contains(id)).collect();
+        self.released.extend(gone);
+    }
+
     fn holds(&self) -> Holds<'_> {
         Holds { focus_within: &self.focus_within, found: &self.found }
     }
@@ -599,7 +608,15 @@ impl Relevance {
             .filter(|(id, element)| element.auto && element.wanted_skipped(&known.holds(), **id) != element.skipped_in_build)
             .map(|(id, _)| *id)
             .chain(known.forced.iter().copied())
+            .chain(known.released.iter().copied())
             .collect()
+    }
+
+    /// [`Self::pending`] for the frame that is built, which takes the released elements.
+    pub(crate) fn take_pending(&self) -> Vec<u64> {
+        let pending = self.pending();
+        self.0.lock().released.clear();
+        pending
     }
 
     pub(crate) fn any_forced(&self) -> bool {
@@ -614,6 +631,7 @@ impl Relevance {
     /// [`Relevance::unforce`]. They are a source of the frame, so the roots above them are built.
     pub(crate) fn force(&self, ids: Vec<u64>) {
         let mut known = self.0.lock();
+        known.release_but(&ids);
         known.forced = ids;
         self.0.forced.store(known.forced.len(), Ordering::Relaxed);
     }
@@ -633,6 +651,7 @@ impl Relevance {
         known.read_timed = None;
         self.0.chain.store(chain.len(), Ordering::Relaxed);
         known.chain = chain;
+        known.release_but(&forced);
         known.forced = forced;
         self.0.forced.store(known.forced.len(), Ordering::Relaxed);
     }
@@ -1237,6 +1256,8 @@ mod tests {
         assert!(relevance.was_skipped(1));
         assert_eq!(relevance.remembered(1), None);
         assert!(skips(&relevance, ContentVisibility::Auto, 1) && skips(&relevance, ContentVisibility::Hidden, 2));
+        // A build that was forced recorded the key of a forced element, which the next frame does not ask for.
+        assert_eq!(relevance.take_pending(), vec![1, 2]);
         assert!(relevance.pending().is_empty());
         assert_eq!(relevance.key(2, ContentVisibility::Hidden), None);
     }
@@ -1352,5 +1373,17 @@ mod tests {
         assert!(remembers(r#"{"containIntrinsicHeight":"auto 40px"}"#));
         assert!(!remembers(r#"{"contentVisibility":"hidden","containIntrinsicSize":"40px"}"#));
         assert!(!remembers("{}"));
+    }
+
+    #[test]
+    fn an_element_that_is_not_forced_any_more_is_pending_until_a_frame_takes_it() {
+        let relevance = Relevance::default();
+        relevance.force(vec![4, 5]);
+        relevance.force(vec![5]);
+        assert_eq!(relevance.take_pending(), vec![5, 4], "forced now, and released by the second call");
+        relevance.unforce();
+        assert_eq!(relevance.pending(), vec![5], "a peek leaves it");
+        assert_eq!(relevance.take_pending(), vec![5]);
+        assert!(relevance.pending().is_empty());
     }
 }

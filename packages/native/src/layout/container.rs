@@ -397,11 +397,18 @@ pub(crate) struct Size {
 /// What the last layout produced for each container, by element id. Shared by the
 /// view, which reads it while it builds, and the prepaint listeners, which write it.
 #[derive(Clone, Default)]
-pub(crate) struct ContainerStore(Rc<RefCell<rustc_hash::FxHashMap<u64, Size>>>);
+pub(crate) struct ContainerStore(Rc<RefCell<Sizes>>);
+
+#[derive(Default)]
+struct Sizes {
+    known: rustc_hash::FxHashMap<u64, Size>,
+    /// The containers whose size layout changed (or gave for the first time) since a frame took them.
+    resized: Vec<u64>,
+}
 
 impl ContainerStore {
     pub(crate) fn get(&self, id: u64) -> Option<Size> {
-        self.0.borrow().get(&id).copied()
+        self.0.borrow().known.get(&id).copied()
     }
 
     /// What the size of container `id` adds to the key of the element, which builds the scope
@@ -419,14 +426,32 @@ impl ContainerStore {
     }
 
     fn record(&self, id: u64, size: Size) {
-        self.0.borrow_mut().insert(id, size);
+        let mut sizes = self.0.borrow_mut();
+        if sizes.known.insert(id, size) != Some(size) && !sizes.resized.contains(&id) {
+            sizes.resized.push(id);
+        }
+    }
+
+    /// The containers `key` says another size for than the frame before built them with, which that frame
+    /// found in the layout after it: a source of the next frame, like a measurement. The key of a container
+    /// and of what it holds is made of that size, and a root that holds them is replayed by a frame that finds
+    /// no source, with the keys of its elements moved under it: a build of the same page (the verifier's reference)
+    /// then makes other roots of them than the replay holds.
+    pub(crate) fn peek_resized(&self) -> Vec<u64> {
+        self.0.borrow().resized.clone()
+    }
+
+    /// [`Self::peek_resized`], for the frame that is built.
+    pub(crate) fn take_resized(&self) -> Vec<u64> {
+        std::mem::take(&mut self.0.borrow_mut().resized)
     }
 
     /// Drops the containers `keep` no longer names.
     pub(crate) fn retain(&self, mut keep: impl FnMut(u64) -> bool) {
         let mut sizes = self.0.borrow_mut();
-        if !sizes.is_empty() {
-            sizes.retain(|id, _| keep(*id));
+        if !sizes.known.is_empty() {
+            sizes.known.retain(|id, _| keep(*id));
+            sizes.resized.retain(|id| keep(*id));
         }
     }
 
@@ -998,5 +1023,20 @@ mod tests {
         let folded = fold(&own, &chain_of(None)).unwrap();
         assert_eq!(folded.color.as_deref(), Some("#000001"), "with no container at all the parent still answers");
         assert_eq!(folded.opacity, None, "and a size feature has no container");
+    }
+
+    #[test]
+    fn a_size_that_layout_gives_or_changes_is_taken_once_by_the_next_frame() {
+        let store = ContainerStore::default();
+        store.set(1, 10.0, 20.0);
+        store.set(1, 10.0, 20.0);
+        store.set(2, 5.0, 5.0);
+        assert_eq!(store.peek_resized(), vec![1, 2], "the first size, once");
+        assert_eq!(store.take_resized(), vec![1, 2]);
+        assert!(store.take_resized().is_empty());
+        store.set(1, 10.0, 20.0);
+        assert!(store.peek_resized().is_empty(), "the same size is no change");
+        store.set(1, 11.0, 20.0);
+        assert_eq!(store.take_resized(), vec![1]);
     }
 }
