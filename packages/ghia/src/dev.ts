@@ -5,6 +5,8 @@ import type { RunOptions } from "./options.js"
 import { createFullReload, createSerialQueue } from "./reload.js"
 import { clearImportedStyles } from "@ghia/native/imported-styles"
 import { unmountAllRoots } from "@ghia/native/roots"
+import { installDevFetch } from "./dev-origin/fetch.js"
+import { devSocketPlugin } from "./dev-origin/ws.js"
 import { SERVER_PORT_SLOT, type WorkerInit } from "./protocol.js"
 
 export interface DevHandle {
@@ -24,6 +26,7 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
     root: options.root,
     appType: "custom",
     environments: entryEnvironments(options.entry),
+    plugins: [devSocketPlugin()],
     server: { middlewareMode: true, ws: false },
   })
   const environment = server.environments[ENVIRONMENT_NAME]
@@ -31,10 +34,12 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
     await server.close()
     throw new Error(`The "${ENVIRONMENT_NAME}" environment is not a runnable dev environment`)
   }
+  const uninstallDevFetch = installDevFetch(server)
   let worker: Worker | undefined
   let closed: Promise<void> | undefined
   const close = () => {
     closed ??= Promise.all([worker?.terminate(), server.close()]).then(() => {
+      uninstallDevFetch()
       Reflect.deleteProperty(globalThis, SERVER_PORT_SLOT)
     })
     return closed
