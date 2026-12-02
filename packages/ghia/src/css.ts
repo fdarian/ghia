@@ -40,18 +40,20 @@ export function cssPlugins(environmentName: string): [Plugin, Plugin, Plugin] {
 
   const install: Plugin = {
     name: "ghia:css-install",
+    // After `vite:css-post` and before `vite:css-analysis` and `vite:import-analysis`, which read the code this appends. A hook
+    // `order: "post"` would run after them, and import analysis would then have marked the module as not self-accepting.
+    enforce: "post",
     apply: "serve",
     applyToEnvironment,
     transform: {
-      order: "post",
       handler(code, id) {
         if (!isImportedStyle(id)) return
         const css = compiled.get(id)
         if (css === undefined) throw new Error(`The CSS of ${id} was not captured before vite:css-post ran`)
         compiled.delete(id)
         // Vite's own client does the same for a browser: a plain sheet accepts itself, a CSS module leaves the update to the
-        // modules that import its class map. importAnalysis does not look at the HMR code of a CSS module, `vite:css-analysis`
-        // marks plain CSS as self-accepting, and the runner needs the `accept()` to know what to re-import.
+        // modules that import its class map. `vite:css-analysis` marks plain CSS as self-accepting, and the runner needs the
+        // `accept()` to know what to re-import.
         const hot = CSS_MODULE.test(id) ? "" : "import.meta.hot.accept()\n  "
         const idJson = JSON.stringify(id)
         return {
