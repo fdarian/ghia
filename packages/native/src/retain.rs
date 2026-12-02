@@ -4130,7 +4130,7 @@ impl Retain {
         }
     }
 
-    /// The table `table` built a part with other borders than the ones it resolved with (`settle_collapsed_borders`), and a
+    /// The table `table` built a part with other borders than the ones it resolved with (`collapsed_build::settle`), and a
     /// pass is asked for: that pass resolves its edges again, so the table is built in it.
     pub(crate) fn borders_unsettled(&mut self, table: u64) {
         self.unsettled.insert(table);
