@@ -21,7 +21,7 @@ use gpui::{
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
     Styled, TransformationMatrix, Window, WindowId,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use web_time::Instant;
 
 use crate::events::key_names::Press;
@@ -428,11 +428,11 @@ impl WindowBounds {
     /// Moves the boxes of the roots `roots` by `shift`: the replays that put them back are further
     /// by it, and the boxes that the frame wrote (a root that was built) are moved where they are
     /// kept. `ids` are the elements the roots wrote.
-    fn shift(&mut self, ids: &[u64], roots: &crate::tape::Roots, shift: Point<Pixels>) {
+    fn shift(&mut self, ids: &[u64], held: &FxHashSet<u64>, shift: Point<Pixels>) {
         let frame = self.frame;
         let moved = |live: &mut FxHashMap<u64, Point<Pixels>>| {
-            for (list, delta) in live.iter_mut() {
-                if roots.hold(*list) {
+            for list in held {
+                if let Some(delta) = live.get_mut(list) {
                     *delta = *delta + shift;
                 }
             }
@@ -443,7 +443,7 @@ impl WindowBounds {
         }
         for id in ids {
             let Some(stored) = self.boxes.get_mut(id) else { continue };
-            if stored.frame == frame && stored.recorded.as_ref().is_some_and(|(_, list)| roots.hold(*list)) {
+            if stored.frame == frame && stored.recorded.as_ref().is_some_and(|(_, list)| held.contains(list)) {
                 stored.bounds = stored.bounds.translated(shift);
             }
         }
@@ -589,12 +589,12 @@ pub(crate) fn id_of_bounds_write(data: &dyn std::any::Any) -> u64 {
     bounds_write(data).1
 }
 
-/// A frame moved the rows of a list in place: the boxes the roots `roots` hold (the elements
+/// A frame moved the rows of a list in place: the boxes the lists `held` (a root's, nested ones too) hold (the elements
 /// `ids` wrote) are `shift` further, whether the frame shown made them or put them back.
-pub(crate) fn shift(window: WindowId, ids: &[u64], roots: &crate::tape::Roots, shift: Point<Pixels>) {
+pub(crate) fn shift(window: WindowId, ids: &[u64], held: &FxHashSet<u64>, shift: Point<Pixels>) {
     BOUNDS.with(|cell| {
         if let Some(bounds) = cell.borrow_mut().get_mut(&window) {
-            bounds.shift(ids, roots, shift);
+            bounds.shift(ids, held, shift);
         }
     });
 }

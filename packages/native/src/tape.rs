@@ -756,22 +756,21 @@ impl<T> Layered<T> {
         }
     }
 
-    /// Moves every write that was made into one of the lists `roots` stand for, or into one
-    /// nested in them, `by` further, with `moves`, and every replay that puts one of them back.
-    pub(crate) fn shift(&mut self, roots: &Roots, by: Point<Pixels>, mut moves: impl FnMut(&mut T, Point<Pixels>)) {
-        for slot in &mut self.pending {
-            match slot {
-                Slot::One(value, list) if roots.hold(*list) => moves(value, by),
-                Slot::Live(live) if roots.hold(live.entries.serial) => live.delta = live.delta + by,
-                _ => {}
+    /// Moves every write that was made into one of the lists in `held` (a root's [`Roots::lists`]: the lists it stands for and
+    /// the ones nested in them) `by` further, with `moves`, and every replay that puts one of them back. Like [`Self::replace`] it
+    /// asks the index, not every write: a translate runs this once per root, so a scan of the window would make it quadratic.
+    /// A shift moves values and not positions, so the index stays as it is.
+    pub(crate) fn shift(&mut self, held: &FxHashSet<u64>, by: Point<Pixels>, mut moves: impl FnMut(&mut T, Point<Pixels>)) {
+        for run in runs_held_by(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner(), held) {
+            for slot in &mut self.pending[run] {
+                match slot {
+                    Slot::One(value, _) => moves(value, by),
+                    Slot::Live(live) => live.delta = live.delta + by,
+                }
             }
         }
-        let mut last = (u64::MAX, false);
-        for (value, list) in self.read.iter_mut().zip(&self.owners) {
-            if last.0 != *list {
-                last = (*list, roots.hold(*list));
-            }
-            if last.1 {
+        for run in runs_held_by(&mut self.placed, self.owners.len(), |at| self.owners[at], held) {
+            for value in &mut self.read[run] {
                 moves(value, by);
             }
         }
@@ -850,7 +849,7 @@ impl Roots {
     }
 
     /// Every list that [`Self::hold`] holds: the roots and the lists nested in them, however deep.
-    fn lists(&self) -> FxHashSet<u64> {
+    pub(crate) fn lists(&self) -> FxHashSet<u64> {
         let mut lists: FxHashSet<u64> = self.0.iter().copied().collect();
         CHILDREN.with(|children| {
             let children = children.borrow();
@@ -1409,8 +1408,9 @@ impl TapeStore {
         let roots = tape.roots();
         let mut boxes = Vec::new();
         tape.each(Kind::Bounds, &mut |data, _| boxes.push(crate::automation::id_of_bounds_write(data)));
-        crate::automation::shift(window, &boxes, &roots, shift);
-        crate::text::shift(window, &roots, shift);
+        let held = roots.lists();
+        crate::automation::shift(window, &boxes, &held, shift);
+        crate::text::shift(window, &held, shift);
     }
 
     /// A frame is built whole: the rows it builds are the rows of the frame shown.
@@ -2630,7 +2630,7 @@ mod tests {
         registry.push(3);
         log(window, "unrelated");
         let by = gpui::point(gpui::px(0.0), gpui::px(-5.0));
-        registry.shift(&roots(&outer), by, |value, by| *value += f32::from(by.y) as i32);
+        registry.shift(&roots(&outer).lists(), by, |value, by| *value += f32::from(by.y) as i32);
         let read: Vec<i32> = registry.all(Kind::Paragraph, |_, _, _| 0).to_vec();
         assert_eq!(read, [-4, -3, 3]);
     }

@@ -8402,6 +8402,7 @@ impl GpuixView {
             .overdraw;
         let scroller = crate::retain::Scroller::of_list(
             window.window_handle().window_id(),
+            self.virtual_lists.get(&list_id).expect("a row is built for a list that is mounted").state.scroll_key(),
             list_viewport,
             gpui::px(overdraw),
             viewport,
@@ -10035,6 +10036,7 @@ impl GpuixView {
         let pointer_state = self.pointer.clone();
         let pointer = pointer_state.borrow();
         let mut highlight_events = Vec::new();
+        self.retain.note_late_build(env.start.scroller);
         self.retain.begin_deferred(env.relocatable, env.forced);
         let env_doc = env.start.doc_path();
         // The parent that spliced the element out of its wrappers is not there to say what they hand down.
@@ -12840,8 +12842,9 @@ fn build_element_unpumped(
             };
             let svg_drawn = svg_markup.clone();
             // The image of an `<svg>` is fitted to its box, so what draws outside it is what its own
-            // style adds, as for a box. The shapes are not built, nothing below it needs a walk.
-            let svg_subtree = is_svg.then(|| {
+            // style adds, as for a box. The shapes are not built, nothing below it needs a walk. A
+            // checkbox or a radio paints nothing in its box (`input_choice`), so it is the same.
+            let own_subtree = (is_svg || crate::custom_elements::input_choice::choice_of(element).is_some()).then(|| {
                 crate::layout::cull::Subtree::of_element(
                     crate::layout::cull::Subtree::empty(),
                     style,
@@ -12876,7 +12879,7 @@ fn build_element_unpumped(
                 children: custom_children,
                 svg_markup,
                 shapes_run: running_shapes,
-                cull_outset: svg_subtree.and_then(|subtree| subtree.outset()),
+                cull_outset: own_subtree.and_then(|subtree| subtree.outset()),
                 selection: ctx.selection.clone(),
                 selectable: inherited.selectable,
                 inert: inherited.inert,
@@ -12928,8 +12931,8 @@ fn build_element_unpumped(
                 ctx.retain.digest(|| format!("{svg_drawn:?}"));
             }
             // It draws and is hit as it likes, and paints and prepaints for itself, except an `<svg>`
-            // that can be culled.
-            match svg_subtree {
+            // or a choice control that can be culled.
+            match own_subtree {
                 Some(subtree) => ctx.subtree = subtree,
                 None => ctx.subtree.block(),
             }
@@ -14166,7 +14169,7 @@ fn paragraph_content(
         .inline_line
         .take()
         .or_else(|| (paragraph.atomics().next().is_some() || paragraph.has_placeholder() || paragraph.has_generated()).then(|| paragraph.key()));
-    let (aligned_boxes, atomics) = build_atomics(paragraph, &styles, &motion, line.as_ref(), ctx, window, cx);
+    let (aligned_boxes, atomics, atomics_subtree) = build_atomics(paragraph, &styles, &motion, line.as_ref(), ctx, window, cx);
     let verifying = ctx.retain.verifying();
     let (paragraph_element, subtree, boxes_digest) = {
         let ctx = &*ctx;
@@ -14212,19 +14215,24 @@ fn paragraph_content(
             Vec::new()
         };
         let inline_focus = focusable_inline_boxes(paragraph, ctx);
-        // Plain text draws inside the boxes of its lines. What a box around part of it paints, an
-        // inline element in the line and its tab stop, is not bounded by them.
-        let plain = atomics.is_empty()
-            && inline_decorations.is_empty()
+        // Text draws inside the boxes of its lines, and so does an atomic inline: they are the
+        // boxes of the line. What a box around part of the text paints, an inline element in
+        // the line, is not bounded by them, and neither is where the cursors and regions put
+        // their hitboxes. A focusable inline box stays out: its anchor paints nothing, but its tab stop
+        // is recorded in a lifted cell when the paragraph is built and in the frame's own when it is
+        // culled, and a replay across the two differs under the retention verifier.
+        let plain = inline_decorations.is_empty()
             && inline_cursors.is_empty()
             && inline_regions.is_empty()
             && inline_focus.is_empty()
             && !insets.takes_space_along_the_line();
         let subtree = if plain {
-            crate::layout::cull::Subtree::of_text(
+            let mut subtree = crate::layout::cull::Subtree::of_text(
                 ctx.inherited.lengths.font_size as f32,
                 ctx.inherited.underline_reach.max(crate::text::paragraph::line_reach(&styles.runs)),
-            )
+            );
+            subtree.merge(atomics_subtree);
+            subtree
         } else {
             crate::layout::cull::Subtree::blocked()
         };
@@ -14297,7 +14305,7 @@ fn build_atomics(
     ctx: &mut BuildCtx,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<GpuixView>,
-) -> (Vec<crate::text::paragraph::BoxStyle>, Vec<gpui::AtomicInline>) {
+) -> (Vec<crate::text::paragraph::BoxStyle>, Vec<gpui::AtomicInline>, crate::layout::cull::Subtree) {
     use crate::css::vertical_align::ResolvedVerticalAlign;
 
     let tree = ctx.tree;
@@ -14398,6 +14406,7 @@ fn build_atomics(
     let listed = crate::text::paragraph::listed_boxes(paragraph, &styles.boxes, &shifted);
 
     let mut atomics = Vec::with_capacity(around.len());
+    let mut atomics_subtree = crate::layout::cull::Subtree::empty();
     let containing_height = Rc::new(Cell::new(gpui::Pixels::ZERO));
     for (id, piece, around) in around {
         let atomic_element = tree.elements.get(&id);
@@ -14421,7 +14430,9 @@ fn build_atomics(
         let hosts = ctx.doc_path().host(paragraph.index, piece.range.start);
         let outer_hosts = std::mem::replace(&mut ctx.doc_hosts, hosts);
         ctx.inline_line = line.cloned();
+        let enclosing = std::mem::replace(&mut ctx.subtree, crate::layout::cull::Subtree::empty());
         let (built, collected) = crate::text::atomic::collecting(|| build_element(id, ctx, window, cx));
+        let atomic_subtree = std::mem::replace(&mut ctx.subtree, enclosing);
         ctx.inline_line = None;
         ctx.doc_hosts = outer_hosts;
         ctx.inherited = outer.0;
@@ -14435,6 +14446,7 @@ fn build_atomics(
         inline.margin = extracted.margin;
         inline.width = extracted.width;
         inline.offset = extracted.offset;
+        atomics_subtree.merge(crate::layout::cull::Subtree::of_atomic(atomic_subtree, &inline.offset, &inline.margin));
         if crate::text::atomic::is_of_containing_height(inline.offset.y) {
             inline.containing_height = containing_height.clone();
             if !ctx.containing_heights.iter().any(|cell| Rc::ptr_eq(cell, &containing_height)) {
@@ -14451,7 +14463,7 @@ fn build_atomics(
         inline.baseline = crate::text::atomic::baseline(tree, kind, &collected, probe.as_ref());
         atomics.push(inline);
     }
-    (listed, atomics)
+    (listed, atomics, atomics_subtree)
 }
 
 /// The inline elements of a paragraph that report their own box.
