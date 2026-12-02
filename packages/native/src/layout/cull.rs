@@ -20,22 +20,26 @@ pub(crate) struct Subtree {
     /// box that escapes to a containing block above, and for `fixed` and `sticky`, which it does not say). Only for a
     /// root that gpui moves without building it, never for culling.
     painted: Option<f32>,
+    /// An `absolute` box in it is placed by a containing block that is not in it, so it is not cut by a clip below that
+    /// block (the rule of `Retain::end_unit`): where such a clip is in the subtree, `painted` has no value, as it does
+    /// not measure what escapes.
+    escapes: bool,
 }
 
 impl Subtree {
     pub(crate) const fn empty() -> Self {
-        Self { ink: Some(0.0), painted: Some(0.0) }
+        Self { ink: Some(0.0), painted: Some(0.0), escapes: false }
     }
 
     pub(crate) const fn blocked() -> Self {
-        Self { ink: None, painted: None }
+        Self { ink: None, painted: None, escapes: false }
     }
 
     /// A text of this font size: its glyphs may reach a line height past the box of a line that
     /// is shorter than they are. `line_reach` is how far its underlines are put from the baseline
     /// and thick (see [`line_reach`]), which the box of the line does not bound.
     pub(crate) fn of_text(font_size: f32, line_reach: f32) -> Self {
-        Self { ink: Some(font_size + 2.0 + line_reach), painted: Some(font_size + 2.0 + line_reach) }
+        Self { ink: Some(font_size + 2.0 + line_reach), painted: Some(font_size + 2.0 + line_reach), escapes: false }
     }
 
     /// Something here may draw or be hit outside its box in a way this cannot bound, or needs its
@@ -53,6 +57,7 @@ impl Subtree {
     pub(crate) fn merge(&mut self, child: Subtree) {
         self.ink = self.ink.zip(child.ink).map(|(ink, child)| ink.max(child));
         self.painted = self.painted.zip(child.painted).map(|(painted, child)| painted.max(child));
+        self.escapes |= child.escapes;
     }
 
     /// What gpui is told, if the subtree can be culled.
@@ -67,26 +72,36 @@ impl Subtree {
     }
 
     /// The subtree of an element with its own `style` over what was built below it: its own ink,
-    /// and the ink of what is below it unless it clips both axes.
+    /// and the ink of what is below it unless it clips both axes. `escapes` is whether the element is itself an
+    /// `absolute` box placed by a containing block outside it (see [`Subtree::escapes`]).
     pub(crate) fn of_element(
         below: Subtree,
         style: Option<&StyleDesc>,
+        escapes: bool,
         colors: &crate::color::ColorContext,
         lengths: &LengthContext,
     ) -> Subtree {
         let Some(style) = style else {
-            return below;
+            return Subtree { escapes: below.escapes || escapes, ..below };
         };
+        let positioned = style.position.as_deref().is_some_and(|position| position != "static");
         let axes = crate::scroll::Axes::of(style);
         let held = if axes.x.clips() && axes.y.clips() {
-            // What a clip holds is cut by it, but not what is built in it that needs more than that.
-            Subtree { ink: below.ink.map(|_| 0.0), painted: below.painted.map(|_| 0.0) }
+            // What a clip holds is cut by it, but not what is built in it that needs more than that, nor what escapes
+            // it: that is drawn outside the clip, where nothing here says how far.
+            let cuts_escape = below.escapes && !positioned;
+            Subtree {
+                ink: below.ink.map(|_| 0.0),
+                painted: below.painted.filter(|_| !cuts_escape).map(|_| 0.0),
+                escapes: below.escapes,
+            }
         } else {
             below
         };
         Subtree {
             ink: ink_outset(style, colors, lengths).zip(held.ink).map(|(own, below)| own.max(below)),
             painted: painted_ink_outset(style, colors, lengths).zip(held.painted).map(|(own, below)| own.max(below)),
+            escapes: escapes || (!positioned && held.escapes),
         }
     }
 }
@@ -287,7 +302,7 @@ mod tests {
     fn a_box_placed_by_its_own_containing_block_has_a_painted_reach_and_no_ink() {
         let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
         let lengths = LengthContext::for_tests();
-        let of = |below: Subtree, json: &str| Subtree::of_element(below, Some(&style(json)), &colors, &lengths);
+        let of = |below: Subtree, json: &str| Subtree::of_element(below, Some(&style(json)), false, &colors, &lengths);
         // A row that is absolute, with an absolute avatar that casts a shadow and a text a line taller than its box.
         let avatar = of(Subtree::empty(), r#"{"position": "absolute", "boxShadow": "0 4px 12px 2px rgba(0,0,0,.2)"}"#);
         assert_eq!((avatar.ink, avatar.painted), (None, Some(24.0)));
@@ -309,7 +324,7 @@ mod tests {
     fn a_box_that_moves_from_where_layout_puts_it_has_no_painted_reach() {
         let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
         let lengths = LengthContext::for_tests();
-        let of = |below: Subtree, json: &str| Subtree::of_element(below, Some(&style(json)), &colors, &lengths);
+        let of = |below: Subtree, json: &str| Subtree::of_element(below, Some(&style(json)), false, &colors, &lengths);
         for position in ["fixed", "sticky"] {
             let moved = of(Subtree::empty(), &format!(r#"{{"position": "{position}"}}"#));
             assert_eq!(moved.painted, None, "{position}");
@@ -332,12 +347,69 @@ mod tests {
         below.merge(Subtree::of_element(
             Subtree::empty(),
             Some(&style(r#"{"position": "absolute", "boxShadow": "0 0 20px red"}"#)),
+            false,
             &colors,
             &lengths,
         ));
         let clipping = style(r#"{"position": "absolute", "overflow": "hidden"}"#);
-        let row = Subtree::of_element(below, Some(&clipping), &colors, &lengths);
+        let row = Subtree::of_element(below, Some(&clipping), false, &colors, &lengths);
         assert_eq!((row.ink, row.painted), (None, Some(0.0)));
+    }
+
+    #[test]
+    fn a_clip_gives_up_the_painted_reach_of_a_box_that_escapes_it() {
+        let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
+        let lengths = LengthContext::for_tests();
+        let of = |below: Subtree, json: &str, escapes: bool| {
+            Subtree::of_element(below, Some(&style(json)), escapes, &colors, &lengths)
+        };
+        // An absolute row (placed by its parent, so not an escape) holds a static `overflow: hidden` wrapper that holds an
+        // absolute span with a shadow whose containing block is the row.
+        let span = of(Subtree::empty(), r#"{"position": "absolute", "top": -8, "boxShadow": "0 0 12px red"}"#, true);
+        assert!(span.escapes);
+        let mut inside = Subtree::empty();
+        inside.merge(span);
+        let wrapper = of(inside, r#"{"overflow": "hidden"}"#, false);
+        assert_eq!((wrapper.ink, wrapper.painted, wrapper.escapes), (None, None, true));
+        let mut below = Subtree::empty();
+        below.merge(wrapper);
+        let row = of(below, r#"{"position": "absolute"}"#, false);
+        assert_eq!((row.ink, row.painted, row.painted_outset()), (None, None, None));
+        assert!(!row.escapes);
+    }
+
+    #[test]
+    fn a_clip_that_is_the_containing_block_of_what_escapes_holds_it() {
+        let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
+        let lengths = LengthContext::for_tests();
+        let of = |below: Subtree, json: &str, escapes: bool| {
+            Subtree::of_element(below, Some(&style(json)), escapes, &colors, &lengths)
+        };
+        let span = of(Subtree::empty(), r#"{"position": "absolute", "boxShadow": "0 0 12px red"}"#, true);
+        let mut inside = Subtree::empty();
+        inside.merge(span);
+        let wrapper = of(inside, r#"{"position": "relative", "overflow": "hidden"}"#, false);
+        assert_eq!((wrapper.painted, wrapper.escapes), (Some(0.0), false));
+    }
+
+    #[test]
+    fn an_absolute_row_without_a_clipped_escape_has_a_painted_reach() {
+        let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
+        let lengths = LengthContext::for_tests();
+        let of = |below: Subtree, json: &str, escapes: bool| {
+            Subtree::of_element(below, Some(&style(json)), escapes, &colors, &lengths)
+        };
+        // The same row with a static clip that holds nothing that escapes, beside an escape that no clip is above.
+        let mut inside = Subtree::empty();
+        inside.merge(Subtree::of_text(16.0, 0.0));
+        let wrapper = of(inside, r#"{"overflow": "hidden"}"#, false);
+        assert_eq!((wrapper.painted, wrapper.escapes), (Some(0.0), false));
+        let mut below = Subtree::empty();
+        below.merge(wrapper);
+        below.merge(of(Subtree::empty(), r#"{"position": "absolute", "boxShadow": "0 0 12px red"}"#, true));
+        let row = of(below, r#"{"position": "absolute"}"#, false);
+        assert_eq!(row.painted, Some(18.0));
+        assert_eq!(row.ink, None);
     }
 
     #[test]
@@ -347,9 +419,9 @@ mod tests {
         let mut below = Subtree::empty();
         below.reach(30.0);
         let clipping = style(r#"{"overflow": "hidden", "boxShadow": "0 0 4px red"}"#);
-        assert_eq!(Subtree::of_element(below, Some(&clipping), &colors, &lengths).ink, Some(6.0));
+        assert_eq!(Subtree::of_element(below, Some(&clipping), false, &colors, &lengths).ink, Some(6.0));
         let open = style(r#"{"boxShadow": "0 0 4px red"}"#);
-        assert_eq!(Subtree::of_element(below, Some(&open), &colors, &lengths).ink, Some(30.0));
+        assert_eq!(Subtree::of_element(below, Some(&open), false, &colors, &lengths).ink, Some(30.0));
     }
 
     #[test]
@@ -362,7 +434,7 @@ mod tests {
         let clipping = style(r#"{"overflow": "hidden"}"#);
         let colors = crate::color::ColorContext::root(crate::color::Scheme::Light);
         assert_eq!(
-            Subtree::of_element(parent, Some(&clipping), &colors, &LengthContext::for_tests()).ink,
+            Subtree::of_element(parent, Some(&clipping), false, &colors, &LengthContext::for_tests()).ink,
             None
         );
     }

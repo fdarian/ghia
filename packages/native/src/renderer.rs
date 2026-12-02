@@ -12708,7 +12708,7 @@ fn build_element_unpumped(
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 );
-                build_host_container(element, style, stacking_root, lift_absorbed, places_absolute, ctx, window, cx)
+                build_host_container(element, style, stacking_root, lift_absorbed, places_absolute, escapes, ctx, window, cx)
             }
         }
         "virtual-list" => {
@@ -12814,6 +12814,7 @@ fn build_element_unpumped(
                 crate::layout::cull::Subtree::of_element(
                     crate::layout::cull::Subtree::empty(),
                     style,
+                    escapes,
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 )
@@ -13195,6 +13196,7 @@ pub(crate) fn build_host_container(
     stacking_root: bool,
     lift_absorbed: bool,
     places_absolute: bool,
+    escapes: bool,
     ctx: &mut BuildCtx,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<GpuixView>,
@@ -13475,6 +13477,7 @@ pub(crate) fn build_host_container(
     ctx.subtree = crate::layout::cull::Subtree::of_element(
         ctx.subtree,
         style,
+        escapes,
         &ctx.inherited.colors,
         &ctx.inherited.lengths,
     );
