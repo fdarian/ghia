@@ -207,7 +207,7 @@ a run-loop wake like any other, so `tick()` runs once for it and the loop goes q
 presents nothing costs one wake after a burst. The #77 rule ("an idle window gets no wakes") holds from then on, and the
 "frame of a key for an idle window" tests in `packages/react/src/__tests__/events.test.tsx` count it: one or two wakes in
 the 2 s after the last key (the check a burst armed earlier fires once more, about 0.46 s after the last present, and arms
-itself again, then the trim's at 1.02 s; the first can fall before the count starts) and none over 3 s more. The idle
+itself again, then the trim's at 1.02 s; the first can fall before the count starts) and at most one over 3 s more (none in a quiet run; one came in a run on a machine loaded by other builds, not explained, a repeating check would make about three). The idle
 windows of those tests are quiet for 1.2 s before a wake is counted, more than the 1 s delay of the trim. The one other wake
 an idle process makes is CoreFoundation's: about 30 s after launch a main-queue block of its run loop takes an App Nap
 assertion from RunningBoardServices (a synchronous XPC call; seen in a `sample` of the main thread, and at the same uptime
