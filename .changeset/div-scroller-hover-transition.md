@@ -1,0 +1,5 @@
+---
+"@ghia/native": patch
+---
+
+macOS: a hover on a row inside an `overflow: auto` or `scroll` div that transitions a colour (Tailwind's `transition-colors`) is a patched frame, as is each tick of its run, where the hover and every tick were frames built whole (`unpatchable.RunningInScroller`, which is gone): a root that runs a colour transition in a scroller is recorded by the frames built whole while the run goes on. A wheel step while the run goes on is a frame built whole (`scrollPatch.reasons.Clock`), because a translate would move a recording of the paint of the instant it was made, and the translate is back when the run ends. The 20 crossings of the perf gate's `hover-scroller-transition` are 20 patched frames of 72 units where they were 20 frames built whole (1544 elements built, 4860 skipped, before; 144 built, none skipped, after). One gap, a tick of a run in a row that a scroll took wholly out of its scroller's clip is a patch whose clipped-away quad the retention verifier reports (the picture is the same), is in `docs/fork/patch-frames.md`.

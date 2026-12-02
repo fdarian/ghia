@@ -815,17 +815,12 @@ builds the root that holds it: `Retain::preview` looks for the innermost unit or
 for what a hover started. A frame built whole that finds such a run does not give up the root: a patch root may hold running
 transitions that only paint (`Node::runs_a_paint_transition`, `Below::busy`; not a run of an opacity or a transform) and is still
 recorded as one while they run (`recording_as`), where any other motion in a root is a reason to build it again and record nothing.
-Not in a `div` scroller (`Node::holds_only_a_run_a_patch_follows`): a scroll moves what a scroller holds without a build, so a patch root in
-a child of a scroll container is not recorded while a run is in it. A patch does not leave a run where a frame built whole would
-not record one: a patch root inside a `div` scroller (`ScratchUnit::in_div_scroller`) whose
-build finds a transition running is declined (`RunningInScroller`, in `unpatchable`) and the frame is built whole, for a hover and a
-commit alike. The verifier has no recorded root to compare such a patch with, and a tick of the run would paint what a scroll moved from
-where the build left it. The decline is for patch roots only: a patch root in a scroller never holds a run a frame found, so a transition it finds was started by the
-patch, where a unit in a scroller holds the run that a frame found in it and its ticks are patches of it, as before. A patch root outside a scroller is not moved by one, so a patch of it
-needs no such rule. Where a root outside a scroller holds its run, a whole frame inside the run still records the root, so the
-run's ticks have a unit. The row of a `<virtual-list>` is the exception to the exception: a frame that moves the rows builds the ones that
-hold a run again where it puts them, so its patch root is recorded while the run goes on and a hover on it is a patch
-([A row of a list that runs a colour transition](#a-row-of-a-list-that-runs-a-colour-transition)).
+In a `div` scroller too, since nothing moves a recording of a root that runs: a scroll of a `div` moves its roots' recordings without a build, and
+a recording of a run is frozen at the instant it was made, so every path that moves or reuses the recordings of a `div` scroller is held while a
+root in it runs, as it is for a unit ([A root in a `div` scroller that runs a colour transition](#a-root-in-a-div-scroller-that-runs-a-colour-transition)).
+A patch root outside a scroller holds its run and a whole frame inside the run still records the root, so the run's ticks have a unit. The row of a
+`<virtual-list>` differs in what a wheel step does: a frame that moves the rows builds the ones that hold a run again where it puts them, so the root is
+patched and recorded while the run goes on and the step is a translate ([A row of a list that runs a colour transition](#a-row-of-a-list-that-runs-a-colour-transition)).
 
 - **`hasHover`.** An ancestor whose `:has(:hover)` state changed is named when its `hasHover` refinement paints only.
 - **A group is `Whole`.** An element that declares a group (`group`) restyles its followers, which may be anywhere below it, and
@@ -1744,7 +1739,7 @@ run was in it). Three parts:
   `Retain::dynamic` are `Transition` and `Spliced` and nothing else, outside the dormant set) and every element it runs on is in a row that is a patch root (`plan.patch_root_ids`);
   `Window::set_scroll_patch_running` hands them to gpui, which puts the rows of the list that scrolled among them in `Prediction::rebuilds`, the rows it already builds
   again for a `Region` or `Clip` miss (`build_rows_in`), so a running row is built again even where its recording could be placed. A list with no builder is held (`Clock`) only when a running row is among its own runs (`!builds && places.any(runs_here)`), and a frame that moves the content of a `div`
-  is held when any row runs (`runs_in_rows`): the roots of a `div` are not built again by a translate, and a `div` scroller keeps the `RunningInScroller` decline.
+  is held when any row runs (`runs_in_rows`): the roots of a `div` are not built again by a translate, so a run in a list's row holds a `div`'s translate as a run in a root of that `div` does.
 - **The clock gate does not hold it.** `ClockAsked` says whether the last frame asked for another for a transition (`transitions`) and for anything else (`other`: a keyframe animation,
   motion, a motion value that wants frames, a scroll animation). `ScrollGate::answer` is `Clock` when `other`, or when a transition runs and `running_rows` is `None` or empty: a transition in a root that
   is not a row (the box beside the list), a run of anything that is more than a colour, or patching off (the rows then ask for whole frames, which a translate could not repeat). The rows a patch does not build
@@ -1757,7 +1752,7 @@ run was in it). Three parts:
   and the rows `measure_unshown` sizes above and around what shows). `Window::is_measuring_rows` says so (set by `Window::while_measuring_rows` around those builds only; a row that is laid out to be painted is not covered), and
   `build_virtual_child` then notes nothing in the clock state and defers no request, so the animation of a row that is only measured holds neither the translate that follows nor the frames after it. Pinned by
   `scroll-patch-hover-transition.test.tsx` (a row from index 7 that animates forever, a wheel step that brings it into the overdraw as a translate or in a frame built whole, and the next step a translate with no `Clock`).
-- **A running patch root in a list is recorded and patched.** `holds_only_a_run_a_patch_follows` is false only in a `div` scroller (`Scroller::div`), and the `RunningInScroller` decline is for patch roots in one.
+- **A running patch root in a list is recorded and patched** (`holds_only_a_run_a_patch_follows`, which holds for a root of a `div` scroller too, below). A run in a root that is no row of a list is no row's: `running_rows` returns `None`, which the gate holds as `Clock`.
 
 Found on the way, and pinned by the tests below:
 
@@ -1783,6 +1778,35 @@ Found on the way, and pinned by the tests below:
 | the `hover-transition` scenario of the perf gate (20 crossings of rows of a list) | 20 frames built whole | 20 patched frames, 55 units |
 
 What is left of a wheel step in the run is the tick patch that precedes the translate in the draw and the build of the row it then makes again: skipping the patch of the rows the translate builds is not done.
+
+### A root in a `div` scroller that runs a colour transition
+
+A row in the flow of an `overflow: auto` `div` (or a root of it that is absolute) whose `:hover` paints under Tailwind's `transition-colors` is a patch root like any other: the
+hover is a patched frame, each tick of the run is one, and a frame built whole that finds the run records the root while it goes on (`Node::holds_only_a_run_a_patch_follows`, `recording_as`),
+so its ticks have a root to select. There is no decline for a patch root in a scroller (`RunningInScroller` is gone from `unpatchable`).
+
+What made the rule necessary was that a scroll of a `div` moves its roots' recordings without a build, and a recording of a run is frozen at the instant it was recorded. So nothing may move or reuse the
+recordings of a `div` scroller while a root in it runs, and the paths that could are each held or build the row again. Unlike a list's row, a `div`'s root is never built again by a translate, so the translate is held, as the translate of a unit that runs is:
+
+| Path | Where | How it does not move a running root |
+|---|---|---|
+| A wheel step over the scroller (`note_scroll_moved`, the only thing that starts a translate of a `div`) | `elements/div.rs:4680`, `4733` (the routed branch and the other) | `ScrollGate::answer` (`retain/scroll_gate.rs:154`) is `Clock` when the last frame asked for another for a transition (`ClockAsked.transitions`, noted by a built frame `renderer.rs:11362` and by a patch `retain/patch.rs:538`) and `Retain::running_rows` (`retain.rs:3009`) is `None` or empty: it is `None` for a run in any root that is no row of a list. The step is a frame built whole (`scrollPatch.reasons.Clock`), which builds the root: a root that runs is on the spine (`found.dynamic`), so no frame replays or moves it. The step after the run ends translates again, once a frame at rest recorded the roots (the frames built whole while the scroller moved recorded none: the first steps are `NotRelocatable.unrooted`) |
+| A tick patch and the translate of one draw | `window.rs` `translate_follows` | The patch lands first (`continue_after_patch` notes `transitions`) and the gate is asked after it, so the translate is held |
+| A run that a list's row has beside one that a `div` root has | `zed window/scroll_patch/div.rs:614` (`runs_in_rows`), `retain.rs:3009` | A `div`'s translate is held when any row of a list runs; `running_rows` is `None` as soon as one run is in a root that is no row, whichever other run is in a row |
+| Commits that put roots in a scroller and take them out (membership translates, D2a and D2b) | `ScrollGate::answer` builds the membership first and holds `Clock` after it, the same answer | Held: a frame built whole |
+| `scrollTop = n`, `scrollTo`, `scrollBy`, `scrollIntoView`, a key, the thumb of a scrollbar | `scroll.rs`, `scroll_write.rs`, `renderer.rs:911` (`invalidate_after_scroll`) | Not translates at all: they notify with `notify_scroll_only` and never note the scroll for the classifier (only the two wheel handlers do), so the frame is built whole whether a run goes on or not |
+| A smooth scroll (`scrollBehavior: smooth`) | `ScrollGate::answer` (`scroll_gate.rs:147`), `scroll::animating_in` | A scroll animation is a frame built whole (`ScrollAnimation`), and `other` in `ClockAsked` |
+| Frames built whole that move the scroller | `Retain::skippable` | A root that runs is on the spine, built; the roots that do not run are moved by gpui (`Retained::relocatable`) from recordings that do not hold the run |
+| Layout patches, box roots and anchors that shift what a scroller holds | `end_anchor` (`retain.rs:2955`), `box_root` (`retain.rs:4472`) | No anchor or box root is recorded while a run is in it (`own.dynamic`, `node.vol.dynamic`), and a patch that finds a run it did not start in one is declined `RunInRelaidRoot` (`retain/patch.rs:361`). An edit of the text of a scroller in the run is drawn as a frame built whole or a patch that builds the roots as they are |
+| The verifier | `Window::verify_patch` | Compares a patched tick with the root the frame built whole after it recorded, which exists now that the frame records the root |
+
+**A known gap.** A run that goes on in a row that a scroll took wholly out of the scroller's clip (a wheel or a smooth scroll while the row runs, and the hover following the scroll, which starts the run back on the row the pointer
+left) keeps its ticks as patches, and a patch paints the quad that the clip hides into the operation log, which a frame built whole leaves out. The picture and the events are the same as with patching off; the verifier compares the logs of a root outside its
+clip as it compares a root painted in its region (`TracedUnit::regional`, drawn operations only) only when the recording was made in one, so it reports one difference for such a tick (`scroll-patch-div-hover-transition.test.tsx`, the smooth scroll, which skips under the verifier; `hover-after-scroll.test.tsx`, a wheel over rows that
+transition their background). Closing it is in gpui (the verifier, or `Window::patch_blocker` for a root outside its clip), not done here.
+
+Pinned by `scroll-patch-div-hover-transition.test.tsx` (flow and absolute rows, v3 and v4 colours: the hover, ticks, wheel steps in the run held as `Clock` and translates after it, the pictures, events and boxes against patching off and the translate off, writes, `scrollIntoView`, a smooth scroll, a drag of the thumb, rows taken out and put in with and without a wheel step, a text edit in the scroller, a run beside the scroller),
+`hover-transition-patch.test.tsx` (the three div layouts), and the perf gate's `hover-scroller-transition` (20 crossings: 20 patched frames, 72 units, none built whole).
 
 ### Rows that come in and leave (slice G3)
 
