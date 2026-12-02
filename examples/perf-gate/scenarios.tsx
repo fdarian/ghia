@@ -316,12 +316,20 @@ function patchOutcome(session: Session): { patchedFrames: number; unpatchable: R
   return { patchedFrames: counters.patchedFrames, unpatchable: JSON.parse(counters.unpatchable) }
 }
 
+function sortedEntries(counts: Record<string, number>): [string, number][] {
+  return Object.entries(counts).sort(([left], [right]) => left.localeCompare(right))
+}
+
+/** What the crossings of a section are drawn as, by `patch.patchedFrames` and `patch.unpatchable` over the span: `'patched'` is
+ *  every crossing a patched frame at least and none declined; an object is exactly that many patched frames and exactly those
+ *  frames built whole for each reason (every reason that moved is in it), so a recording that accepts the counts of a section
+ *  that patches more or less than it should cannot pass. */
+type Crossings = 'patched' | { patched: number; whole: Record<string, number> }
+
 /** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour.
- *  `wholeFrames` are the reasons a section that is drawn whole today gives (`patch.unpatchable`): the span must patch none of
- *  its frames and count one of them for every one, so a recording that accepts the counts of a patched section cannot pass.
- *  `'patched'` is the opposite for a section that is patched and could regress to whole frames with its counts re-recorded: every
- *  crossing is a patched frame at least and none is declined. */
-function idiomHover(name: string, section: SectionName, transitions: boolean, wholeFrames?: string[] | 'patched'): Scenario {
+ *  `crossings` says how the span is drawn, for a section that is drawn whole today or in part (a `patch.unpatchable` reason names
+ *  the frames that were built whole), or that is patched and could regress to whole frames with its counts re-recorded. */
+function idiomHover(name: string, section: SectionName, transitions: boolean, crossings?: Crossings): Scenario {
   return {
     name,
     fixture: { name: 'hover-idioms' },
@@ -347,19 +355,22 @@ function idiomHover(name: string, section: SectionName, transitions: boolean, wh
           }
         },
         verify() {
-          if (wholeFrames === 'patched') {
+          if (crossings !== undefined) {
             const outcome = patchOutcome(session)
             const patched = outcome.patchedFrames - outcomeBefore.patchedFrames
-            if (patched < STEPS) throw new Error(`${name}: ${patched} frames of the span were patched, expected at least ${STEPS}`)
-            const declined = Object.entries(outcome.unpatchable).filter(([reason, count]) => count !== (outcomeBefore.unpatchable[reason] ?? 0))
-            if (declined.length > 0) throw new Error(`${name}: frames were built whole: ${JSON.stringify(declined)}`)
-          } else if (wholeFrames !== undefined) {
-            const outcome = patchOutcome(session)
-            if (outcome.patchedFrames !== outcomeBefore.patchedFrames) {
-              throw new Error(`${name}: ${outcome.patchedFrames - outcomeBefore.patchedFrames} frames of the span were patched, expected none`)
+            const whole: Record<string, number> = {}
+            for (const [reason, count] of Object.entries(outcome.unpatchable)) {
+              const moved = count - (outcomeBefore.unpatchable[reason] ?? 0)
+              if (moved !== 0) whole[reason] = moved
             }
-            const counted = wholeFrames.reduce((sum, reason) => sum + (outcome.unpatchable[reason] ?? 0) - (outcomeBefore.unpatchable[reason] ?? 0), 0)
-            if (counted !== STEPS) throw new Error(`${name}: ${counted} frames were built whole as ${wholeFrames.join(' or ')}, expected ${STEPS}`)
+            if (crossings === 'patched') {
+              if (patched < STEPS) throw new Error(`${name}: ${patched} frames of the span were patched, expected at least ${STEPS}`)
+              if (Object.keys(whole).length > 0) throw new Error(`${name}: frames were built whole: ${JSON.stringify(whole)}`)
+            } else if (patched !== crossings.patched || JSON.stringify(sortedEntries(whole)) !== JSON.stringify(sortedEntries(crossings.whole))) {
+              throw new Error(
+                `${name}: ${patched} frames of the span were patched and ${JSON.stringify(whole)} built whole, expected ${crossings.patched} and ${JSON.stringify(crossings.whole)}`,
+              )
+            }
           }
           // Outside the span: the runs that the crossings started finish.
           if (transitions) for (let i = 0; i < IDIOM_TRANSITION_FRAMES; i++) session.frame()
@@ -514,7 +525,10 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-transition-colors-var', 'transition-colors-var', true),
   // The rows of a `div` scroller run a colour transition: a crossing is a patched frame, and so is each tick of the run it starts.
   idiomHover('hover-scroller-transition', 'scroller-transition', true, 'patched'),
-  idiomHover('hover-state-variants', 'state-variants', false, ['Hover']),
+  // The rows hold design-system buttons (`:focus-visible`, `:active`, `:disabled` blocks), and a row is a patch root while its button is enabled. Whole: the first
+  // crossing (the section lifts the disabled row out, so no root holds the rows it restyles, as for `hover-positioned-child`) and the four that enter or leave the
+  // row of the disabled button (steps 7, 8, 11 and 12: that button's opacity lifts out of its row).
+  idiomHover('hover-state-variants', 'state-variants', false, { patched: STEPS - 5, whole: { Hover: 5 } }),
   plainPage('scroll-feed', 'feed', ['divider', 'wrapper'], 0),
   plainPage('scroll-chat', 'chat', [], 200),
   {
