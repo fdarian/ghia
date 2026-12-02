@@ -3,6 +3,7 @@ import { ENVIRONMENT_NAME, type GhiaPluginApi } from "./plugin.js"
 import { clearVitestMarker, entryEnvironments, findPluginApi, requireEntry } from "./plugin-api.js"
 import type { RunOptions } from "./options.js"
 import { createFullReload, createSerialQueue } from "./reload.js"
+import { clearImportedStyles } from "@ghia/native/imported-styles"
 import { unmountAllRoots } from "@ghia/native/roots"
 import { SERVER_PORT_SLOT, type WorkerInit } from "./protocol.js"
 
@@ -45,9 +46,22 @@ export async function dev(options: RunOptions = {}): Promise<DevHandle> {
     api.uiChannel.onFullReload = createFullReload({
       enqueue: createSerialQueue(),
       runner: () => environment.runner,
-      stop: unmountAllRoots,
+      stop: () => {
+        unmountAllRoots()
+        // The entry imports again the CSS it still needs; a sheet it dropped must not stay.
+        clearImportedStyles()
+      },
       start: () => environment.runner.import(entry).then(() => undefined),
     })
+    api.uiChannel.onPrune = (payload) => {
+      // Vite's own browser client re-fetches a module it pruned with a new `?t=` URL when it comes back; the runner
+      // would hand back the evaluated one, and a sheet imported again after its import was dropped would never apply.
+      const evaluated = environment.runner.evaluatedModules
+      for (const path of payload.paths) {
+        const module = evaluated.getModuleByUrl(path)
+        if (module !== undefined) evaluated.invalidateModule(module)
+      }
+    }
     await environment.runner.import(entry)
   } catch (error) {
     await close()

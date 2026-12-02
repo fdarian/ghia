@@ -24,6 +24,7 @@ import { documentCommands } from "../editing/document-commands.js"
 import { caretFromPoint, setElementLookup } from "../editing/geometry.js"
 import { createSelection, holdsNodeSelection, type Selection } from "../dom/selection.js"
 import { bumpTreeVersion } from "../dom/tree-version.js"
+import { mountImportedStyles, unmountImportedStyles, type StyleDocument } from "../css/imported-styles.js"
 import { createTreeWalker, type NodeFilterLike, type TreeWalker } from "../dom/tree-walker.js"
 import {
   captureHandlerKey,
@@ -762,10 +763,14 @@ export function installElementSource(
   bumpTreeVersion()
   const mounted = entry.source.documentElements()
   // Not installed: nothing could have read a stand-in, which throws.
-  if (mounted !== null) standInDocument?.replace(owner.document, mounted)
+  if (mounted !== null) {
+    standInDocument?.replace(owner.document, mounted)
+    mountImportedStyles(owner.document as unknown as StyleDocument)
+  }
   owner.syncResize()
   return () => {
     if (elementSources.get(renderer) === entry) {
+      unmountImportedStyles(owner.document as unknown as StyleDocument)
       elementSources.delete(renderer)
       bumpTreeVersion()
       owner.syncResize()
@@ -782,6 +787,7 @@ export function forgetElementSource(renderer: object): void {
   bumpTreeVersion()
   const owner = records.get(renderer)
   if (owner === undefined) return
+  unmountImportedStyles(owner.document as unknown as StyleDocument)
   owner.attached = false
   if (owner === globalRecord) owner.closed = false
   owner.syncResize()
@@ -798,6 +804,7 @@ export function forgetWindowSource(renderer: object): void {
   if (entry) entry.windowGone = true
   const owner = records.get(renderer)
   if (owner === undefined) return
+  unmountImportedStyles(owner.document as unknown as StyleDocument)
   owner.closed = true
   owner.syncResize()
 }

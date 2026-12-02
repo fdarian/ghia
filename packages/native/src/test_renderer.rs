@@ -55,6 +55,9 @@ pub struct BuildCounters {
     pub retainable_elements_large: f64,
     /// Elements judged unchanged that were built differently. Always 0 unless `setRetainVerify`.
     pub retain_mismatches: f64,
+    /// Elements the build excluded for other reasons than the tree declares of them, or the other way round
+    /// (`Exclusion::declared`). Always 0 unless the build and that predicate drifted.
+    pub declared_mismatches: f64,
     /// Subtrees built whole as units: running paint-only animations a tick can build again alone.
     pub units_built: f64,
     /// Subtrees that were that but hold more elements than a unit may.
@@ -945,6 +948,7 @@ impl TestGpuixRenderer {
                             view.simulate_platform_pointer_lock(simulated_platform_clone);
                             view.simulate_window_actions(window_actions_clone);
                             view.set_resync_hover_by_frame(true);
+                            view.retain.guard_declared();
                             view.set_frameless(frameless);
                             crate::events::enable_dom_hit_testing(window);
                             crate::layout::container::allow_redraw_passes(window);
@@ -1261,6 +1265,7 @@ impl TestGpuixRenderer {
             retainable_elements: counts.retainable_elements as f64,
             retainable_elements_large: counts.retainable_elements_large as f64,
             retain_mismatches: counts.retain_mismatches as f64,
+            declared_mismatches: counts.declared_mismatches as f64,
             units_built: counts.units_built as f64,
             units_oversized: counts.units_oversized as f64,
             motions_synced: counts.motions_synced as f64,

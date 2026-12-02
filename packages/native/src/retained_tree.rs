@@ -630,7 +630,7 @@ pub struct StyleTable {
     pub(crate) cascaded: crate::css::sheet::CascadeCache,
     /// What the styles of a restyle say of whether it only paints: the same few styles take turns on
     /// the rows of a page.
-    restyles: crate::style_memo::StyleMemo<crate::events::hover_paint::Paints>,
+    restyles: crate::style_memo::StyleMemo<bool>,
 }
 
 fn has_container_rules(element: &RetainedElement) -> bool {
@@ -786,7 +786,7 @@ pub enum Dirty {
     #[default]
     Clean,
     /// [`Dirty::Paint`] whose every restyle is also one a patch frame can follow
-    /// (`events/hover_paint.rs`, `restyle_paints_strictly`), with patching on: the roots that hold
+    /// (`events/hover_paint.rs`, `restyle_paints_of`), with patching on: the roots that hold
     /// the restyled elements are built again and painted over the frame shown, and the elements
     /// are in [`RetainedTree::pending_restyles`] until a frame takes them.
     PaintPatchable,
@@ -822,7 +822,7 @@ pub(crate) struct StyleChange {
     pub(crate) changed: bool,
     /// The style differs in a key that is not only painted (see `StyleDesc::differs_only_in_paint`).
     layout: bool,
-    /// It paints only, and a patch frame can follow it (`hover_paint::restyle_paints_strictly`).
+    /// It paints only, and a patch frame can follow it (`hover_paint::restyle_paints_of`).
     /// Never set for a change that is not classified: the universal layer, or patching off.
     strict: bool,
     regrouped: bool,
@@ -2339,10 +2339,7 @@ impl RetainedTree {
         // A patch repaints the element it names, and the canvas is painted by the other of `<html>` and `<body>`.
         let strict = old_for_patch.filter(|_| !crate::viewport::takes_part(self, id)).is_some_and(|old| {
             let new = self.elements.get(&id).and_then(|element| element.style.clone());
-            new.is_some_and(|new| {
-                let paints = self.styles.restyles.of_two(&old, &new, crate::events::hover_paint::restyle_paints_of);
-                paints.settled(self, id)
-            })
+            new.is_some_and(|new| self.styles.restyles.of_two(&old, &new, crate::events::hover_paint::restyle_paints_of))
         });
         StyleChange {
             changed: true,

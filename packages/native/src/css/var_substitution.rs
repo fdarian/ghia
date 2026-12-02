@@ -359,12 +359,21 @@ pub(crate) fn keeping(held: &[VarDeclaration], keys: &[KeyId]) -> Option<Arc<[Va
 /// Whether `style` has a `var()` that the custom properties of its element substitute, in a
 /// transform text or a held declaration, or in a focus style, which is laid over it when it is built.
 pub(crate) fn reads_vars(style: &StyleDesc) -> bool {
+    style.var_declarations.is_some() || reads_vars_beyond_declarations(style)
+}
+
+fn reads_vars_beyond_declarations(style: &StyleDesc) -> bool {
     macro_rules! any_variant {
         ($($field:ident),+) => { false $(|| style.$field.as_deref().is_some_and(reads_vars))+ };
     }
-    style.var_declarations.is_some()
-        || crate::css::transform::reads_vars(style)
-        || crate::focus::focus_variant_fields!(any_variant)
+    crate::css::transform::reads_vars(style) || crate::focus::focus_variant_fields!(any_variant)
+}
+
+/// Whether what [`resolve`] substitutes in `style` is held declarations of `keys` and nothing else (no
+/// transform text, no focus variant), so a reader of a property that is none of `keys` sees the
+/// same value in `style` as in what `resolve` makes of it, with no copy made.
+pub(crate) fn resolves_only(style: &StyleDesc, keys: &[&str]) -> bool {
+    held_outside(style, keys).is_empty() && !reads_vars_beyond_declarations(style)
 }
 
 /// Whether `style` holds a declaration of a property whose name starts with `family` (`transition`,
@@ -385,6 +394,11 @@ impl VarDeclaration {
 /// written order.
 pub(crate) fn held_outside<'a>(style: &'a StyleDesc, keys: &[&str]) -> Vec<&'a VarDeclaration> {
     style.var_declarations.as_deref().unwrap_or_default().iter().filter(|held| !keys.contains(&held.key())).collect()
+}
+
+/// The held declarations of `style` itself (not of its states) of the property `key`, in written order.
+pub(crate) fn held_for<'a>(style: &'a StyleDesc, key: &str) -> Vec<&'a VarDeclaration> {
+    style.var_declarations.as_deref().unwrap_or_default().iter().filter(|held| held.key() == key).collect()
 }
 
 /// Whether every declaration `style` holds (its own, not its states') is a value of its property once `custom`
