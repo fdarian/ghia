@@ -1581,7 +1581,9 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
   again. The element is the one `retained_root` hands gpui, built from the tree as it is, under the place the root has among its siblings now. The window lays it out onto
   the node the root has and declines the translate when the build asks for another (`Height`), builds it as a whole frame does (not replayed from the culled recording), and
   splices its operations in the place of the empty run (`Splice` when the place cannot be found). A child that is no relocatable root, or a page without a builder, is
-  `NotRelocatable.entered` as before.
+  `NotRelocatable.entered` as before. Only the roots that are children of the scroller are kept: gpui captures the surroundings a root is built in (the element ids above it, the
+  offset, the clip, the hitbox parent) once for the scroller, where its children begin (zed `window/scroll_patch/div.rs`, `DivMark::surroundings`), so a root inside another box
+  (the messages of a chat are children of one column) is not built where it is, and is `applyDeclines.Row`: the frame is built whole, as it was.
 
 - **Roots with differing z-indexes decline.** Roots that differ in `z-index` and are lifted into a stacking context outside the scroller are painted where that
   context paints them, ordered by it, so what a run left in the frame is not the recording's operations placed one after the other. The classifier calls such a frame

@@ -359,6 +359,10 @@ describeNative("the content of a div scroller moved by a wheel", { timeout: TIME
     expect(Object.values(on.counters.applyDeclines).filter((count) => count > 0), "no build declined").toEqual([])
   })
 
+  // gpui captures the surroundings a root is built in (element ids, offset, clip, hitbox parent) once for the scroller, where its children
+  // begin: a root in a box that is not the scroller (a chat's column of messages, too big to be a root) would be built without that box.
+  it.todo("builds a root in a box that holds all the rows where it is, once gpui captures the surroundings at the child that culling leaves out")
+
   it("is a whole frame while the accessibility tree is built, and the same picture", () => {
     const frame = (translate: boolean) => {
       const opened = open(translate, "absolute")
