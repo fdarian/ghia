@@ -2,6 +2,7 @@
  * Members of an element its root's unmount released (code kept it): it has no window, and answers as an element
  * that is not in a document. The React test of the same name pins the same answers.
  */
+import { createSignal } from "solid-js"
 import { describe, expect, it } from "vitest"
 import { createTestRoot, hasNativeTestRenderer } from "../testing.js"
 
@@ -55,5 +56,27 @@ describe.skipIf(!hasNativeTestRenderer)("an element in no window", () => {
 
     expect(() => (kept.img as unknown as { setImage(bytes: Uint8Array): void }).setImage(new Uint8Array([1]))).not.toThrow()
     expect(() => (kept.img as unknown as { setImagePixels(width: number, height: number, pixels: Uint8Array): void }).setImagePixels(1, 1, new Uint8Array(4))).not.toThrow()
+  })
+
+  it("ignores an image written to after it was removed while its root lives", () => {
+    let img: HTMLImageElement | undefined
+    const [shown, setShown] = createSignal(true)
+    const app = createTestRoot({ width: 200, height: 100 })
+    app.render(() => (
+      <div style={{ width: 80, height: 24 }}>
+        {shown() ? <img ref={(value: HTMLImageElement) => (img = value)} /> : null}
+      </div>
+    ))
+    app.flushSync(() => setShown(false))
+    app.renderer.flush()
+    if (img === undefined) throw new Error("The ref was not called")
+    const removed = img as unknown as {
+      setImage(bytes: Uint8Array): void
+      setImagePixels(width: number, height: number, pixels: Uint8Array): void
+    }
+
+    expect(() => removed.setImage(new Uint8Array([1]))).not.toThrow()
+    expect(() => removed.setImagePixels(1, 1, new Uint8Array(4))).not.toThrow()
+    app.unmount()
   })
 })

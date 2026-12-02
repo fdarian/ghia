@@ -439,6 +439,30 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     })
   })
 
+  describe("the selection of a control kept in JS", () => {
+    it("is dropped when the control mounts, so a later release starts from the default caret", async () => {
+      const renderer = new TestRenderer({ width: 400, height: 300 })
+      try {
+        const root = createRoot(renderer)
+        root.render(() => <div style={{ width: 40, height: 20 }} />)
+        renderer.flush()
+        const input = documentOf(renderer).createElement("input")
+        input.setAttribute("value", "hello world")
+        input.setSelectionRange(1, 2)
+        documentOf(renderer).body.appendChild(input)
+        renderer.flush()
+        input.setSelectionRange(5, 8)
+        input.remove()
+        renderer.flush()
+        await Promise.resolve()
+        expect([input.selectionStart, input.selectionEnd]).toEqual([0, 0])
+        root.unmount()
+      } finally {
+        renderer.dispose()
+      }
+    })
+  })
+
   describe("a node in no window", () => {
     it("has no animations and no pointer capture", () => {
       const div = document.createElement("div")

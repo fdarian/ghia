@@ -104,8 +104,8 @@ import {
 
 let currentUpdatePriority = NoEventPriority
 
-/** The members every instance has sit on its prototype; the ones of its type are attached when its ref is handed out. */
-function attachHostMethods(instance: Instance): PublicInstance {
+/** The members every instance has sit on its prototype; the ones of its type are attached when its ref is handed out or code makes the node (`document.createElement`), not when JSX does. */
+export function attachHostMethods(instance: Instance): PublicInstance {
   const state = stateFor(instance)
   if (!state.typeMembersAttached) {
     attachTypeMembers(instance)
@@ -149,10 +149,10 @@ function attachTypeMembers(instance: Instance): void {
   } else if (instance.elementType === "img") {
     const img = instance as ImgInstance
     img.setImage = (bytes) => {
-      liveContainerOf(img)?.nativeRenderer.setImage?.(img.nativeId, bytes as Buffer)
+      mountedContainerOf(img)?.nativeRenderer.setImage?.(img.nativeId, bytes as Buffer)
     }
     img.setImagePixels = (width, height, pixels, options) => {
-      liveContainerOf(img)?.nativeRenderer.setImagePixels?.(
+      mountedContainerOf(img)?.nativeRenderer.setImagePixels?.(
         img.nativeId,
         width,
         height,
@@ -376,7 +376,11 @@ export function materialize(node: HostNode): ReturnType<typeof stateFor> {
     renderer.setText(node.nativeId, node.text)
   }
   state.mounted = true
-  if ("elementType" in node && (node.elementType === "input" || node.elementType === "textarea")) applyWrittenInputState(node)
+  if ("elementType" in node && (node.elementType === "input" || node.elementType === "textarea")) {
+    // Native holds the selection from here: the one kept in JS while it was released would come back after the next release.
+    unmountedSelections.delete(node)
+    applyWrittenInputState(node)
+  }
 
   // Its children are the ones React gave it as initial children, and any that code placed in it
   // while it had no native element.

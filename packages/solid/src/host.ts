@@ -535,6 +535,10 @@ export class HostElement extends HTMLElement {
     return this.root !== null && this.mounted
   }
 
+  dropDetachedSelection(): void {
+    this.detachedSelection = undefined
+  }
+
   /** The selection a control keeps until it is mounted; see `UnmountedTextSelection`. */
   private unmountedSelection(member: string): UnmountedTextSelection {
     if (this.elementType !== "input" && this.elementType !== "textarea") {
@@ -601,7 +605,7 @@ export class HostElement extends HTMLElement {
   }
 
   setImage(bytes: Buffer | Uint8Array): void {
-    this.root?.nativeRenderer.setImage?.(this.nativeId, bytes as Buffer)
+    this.mountedRenderer()?.setImage?.(this.nativeId, bytes as Buffer)
   }
 
   setImagePixels(
@@ -610,7 +614,7 @@ export class HostElement extends HTMLElement {
     pixels: Buffer | Uint8Array,
     options?: ImagePixelsOptions
   ): void {
-    this.root?.nativeRenderer.setImagePixels?.(
+    this.mountedRenderer()?.setImagePixels?.(
       this.nativeId,
       width,
       height,
@@ -1081,7 +1085,11 @@ function mount(root: HostRoot, node: HostNode): void {
   if (!node.nativeId) node.nativeId = root.allocateId()
   if (node.mounted) return
   node.mounted = true
-  if (node.kind === "element") root.elements.set(node.nativeId, node)
+  if (node.kind === "element") {
+    // Native holds the selection from here: the one kept in JS while it was released would come back after the next release.
+    node.dropDetachedSelection()
+    root.elements.set(node.nativeId, node)
+  }
   root.mutations.createElement(node.nativeId, node.kind === "text" ? "#text" : node.elementType)
   if (node.kind === "text") {
     root.mutations.setText(node.nativeId, node.text)

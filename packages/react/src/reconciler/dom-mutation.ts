@@ -18,7 +18,7 @@ import {
 } from "@ghia/native/host"
 import type { Document, DomNodeFactory, StyleDesc, Text } from "@ghia/native/host"
 import type { Container, ElementType, Instance, TextInstance } from "../types/host.js"
-import { adopt, assertPlacement, markUnmounted, materialize, sendLiveStyle } from "./host-config.js"
+import { adopt, assertPlacement, attachHostMethods, markUnmounted, materialize, sendLiveStyle } from "./host-config.js"
 import { bindSubtree, idIn, unbindSubtree } from "./container-binding.js"
 import {
   boundContainer,
@@ -62,7 +62,10 @@ export function createDomFactory(container: Container): DomNodeFactory {
 }
 
 export function createDomElement(container: Container | null, type: string): Instance {
-  return createHostElement(idIn(container), type as ElementType, {}, container)
+  const instance = createHostElement(idIn(container), type as ElementType, {}, container)
+  // Code reaches this node with no ref to hand its members out.
+  attachHostMethods(instance)
+  return instance
 }
 
 export function createDomFragment(container: Container | null): HostFragment {

@@ -56,4 +56,25 @@ describe.skipIf(!hasNativeTestRenderer)("an element in no window", () => {
     expect(() => (kept.img as unknown as { setImage(bytes: Uint8Array): void }).setImage(new Uint8Array([1]))).not.toThrow()
     expect(() => (kept.img as unknown as { setImagePixels(width: number, height: number, pixels: Uint8Array): void }).setImagePixels(1, 1, new Uint8Array(4))).not.toThrow()
   })
+
+  it("ignores an image written to after it was removed while its root lives", () => {
+    let img: HTMLImageElement | undefined
+    const app = createTestRoot({ width: 200, height: 100 })
+    app.render(
+      <div style={{ width: 80, height: 24 }}>
+        <img ref={(value: HTMLImageElement | null) => value && (img = value)} />
+      </div>
+    )
+    app.render(<div style={{ width: 80, height: 24 }} />)
+    app.renderer.flush()
+    if (img === undefined) throw new Error("The ref was not called")
+    const removed = img as unknown as {
+      setImage(bytes: Uint8Array): void
+      setImagePixels(width: number, height: number, pixels: Uint8Array): void
+    }
+
+    expect(() => removed.setImage(new Uint8Array([1]))).not.toThrow()
+    expect(() => removed.setImagePixels(1, 1, new Uint8Array(4))).not.toThrow()
+    app.unmount()
+  })
 })

@@ -611,6 +611,63 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     })
   })
 
+  describe("a node made by document.createElement", () => {
+    it("has the members of its type before any root, answering from JS", () => {
+      const input = document.createElement("input")
+      input.value = "hello"
+      expect([input.selectionStart, input.selectionEnd]).toEqual([5, 5])
+      input.select()
+      expect([input.selectionStart, input.selectionEnd]).toEqual([0, 5])
+      input.setSelectionRange(1, 3)
+      expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3])
+      const img = document.createElement("img") as unknown as { setImage(bytes: Uint8Array): void }
+      expect(() => img.setImage(new Uint8Array([1]))).not.toThrow()
+      expect(() => (document.createElement("form") as HTMLFormElement).requestSubmit()).toThrow()
+    })
+
+    it("has them in a live root without a ref handing the node out", () => {
+      const renderer = new TestRenderer({ width: 400, height: 300 })
+      try {
+        const root = createRoot(renderer)
+        flushSync(() => root.render(<div style={{ width: 40, height: 20 }} />))
+        renderer.flush()
+        const input = documentOf(renderer).createElement("input")
+        input.value = "abc"
+        documentOf(renderer).body.appendChild(input)
+        renderer.flush()
+        input.select()
+        expect([input.selectionStart, input.selectionEnd]).toEqual([0, 3])
+        root.unmount()
+      } finally {
+        renderer.dispose()
+      }
+    })
+  })
+
+  describe("the selection of a control kept in JS", () => {
+    it("is dropped when the control mounts, so a later release starts from the default caret", async () => {
+      const renderer = new TestRenderer({ width: 400, height: 300 })
+      try {
+        const root = createRoot(renderer)
+        flushSync(() => root.render(<div style={{ width: 40, height: 20 }} />))
+        renderer.flush()
+        const input = documentOf(renderer).createElement("input")
+        input.setAttribute("value", "hello world")
+        input.setSelectionRange(1, 2)
+        documentOf(renderer).body.appendChild(input)
+        renderer.flush()
+        input.setSelectionRange(5, 8)
+        input.remove()
+        // Nodes code took out are released in a microtask.
+        await Promise.resolve()
+        expect([input.selectionStart, input.selectionEnd]).toEqual([0, 0])
+        root.unmount()
+      } finally {
+        renderer.dispose()
+      }
+    })
+  })
+
   describe("a node in no window", () => {
     it("has no animations and no pointer capture", () => {
       const div = document.createElement("div")
