@@ -10693,6 +10693,8 @@ Each imported file is one `<style>` in the `<head>` of every window's document, 
 - **`?inline`, `?raw` and `?url`** behave as they do in Vite: the text, the text of the file, and the URL, with nothing added to the windows. A `?url` CSS file is written to `dist/assets`.
 - **Import the CSS statically.** A sheet only reached through `import("./x.css")` is not applied by a build, and the build fails naming the file rather than dropping it ([deviations](./fork/deviations.md#stylesheets)). The same error stops a build with `build.cssCodeSplit: false`, and a plugin that writes a `.css` file into the output directory itself (the build names the file and says to import a CSS file, so that the plugin appends to it).
 
+In `ghia dev`, a plugin that transforms CSS must come before `ghia()` in `plugins` (or be `enforce: "pre"`) for its output to reach the sheet; a build reads the final CSS asset, so its order does not matter.
+
 StyleX works unchanged in a build when the app imports a CSS file: StyleX appends its rules to that file's CSS asset, as it does on the web, and the build turns the asset into code. Under `ghia dev`, StyleX's runtime fetches its CSS over HTTP from a dev origin that `ghia dev` does not have yet, so a dev app needs a bridge that hands the collected CSS over as a module (`stylexCss()` in `examples/vite.config.mts`, rendered in a `<style>` by `examples/solid/mailbox-stack/stack.tsx`).
 
 ### `CSSStyleSheet`
