@@ -12,6 +12,7 @@ const RESOLVED_PREFIX = "\0"
 /** The requests whose result is not a stylesheet to apply: Vite turns them into a string, a URL or a Worker, or serves them as plain CSS text. */
 const NOT_A_SHEET = /[?&](?:inline|raw|url|worker|sharedworker|direct)\b|[?&]commonjs-proxy/
 const SHEBANG = /^#![^\n]*\n/
+const INLINE_SOURCE_MAP = /\/\/# sourceMappingURL=data:application\/json[^\n]*(?=\s*$)/
 const PLAIN_CSS_CODE = "export {}"
 
 function isImportedStyle(id: string): boolean {
@@ -161,7 +162,11 @@ if (import.meta.hot) {
           chunk.code = shebang + prefix + chunk.code.slice(shebang.length)
           // The prefix is a line of its own: the source map gets an unmapped line after the shebang, or at the top.
           const map = chunk.map
-          if (map !== undefined && map !== null) map.mappings = insertUnmappedLine(map.mappings, shebang !== "")
+          if (map !== undefined && map !== null) {
+            map.mappings = insertUnmappedLine(map.mappings, shebang !== "")
+            // `sourcemap: "inline"` keeps the map as a comment in the code, which Rolldown wrote before this hook.
+            if (INLINE_SOURCE_MAP.test(chunk.code)) chunk.code = chunk.code.replace(INLINE_SOURCE_MAP, `//# sourceMappingURL=${map.toUrl()}`)
+          }
           if (chunk.sourcemapFileName !== null) {
             const mapAsset = bundle[chunk.sourcemapFileName]
             if (mapAsset !== undefined && mapAsset.type === "asset") {

@@ -336,28 +336,33 @@ export default defineConfig({
     },
     TIMEOUT_MS * 2
   )
-  test(
-    "keeps the lines of the source map on the code they came from",
-    async () => {
-      writeFileSync(
-        join(appDir, "vite.config.ts"),
-        `import { defineConfig } from "vite"
+  for (const sourcemap of ["true", '"inline"']) {
+    test(
+      `keeps the lines of the source map on the code they came from with sourcemap: ${sourcemap}`,
+      async () => {
+        writeFileSync(
+          join(appDir, "vite.config.ts"),
+          `import { defineConfig } from "vite"
 import { ghia } from "ghia"
 
 export default defineConfig({
   plugins: [ghia({ entry: "main.ts" })],
-  environments: { ghia: { build: { sourcemap: true } } },
+  environments: { ghia: { build: { sourcemap: ${sourcemap} } } },
 })
 `
-      )
-      await runToExit(["bun", CLI, "build", "--no-compile"], appDir)
+        )
+        await runToExit(["bun", CLI, "build", "--no-compile"], appDir)
 
-      const code = readFileSync(join(appDir, "dist", "main.js"), "utf8").split("\n")
-      const map = JSON.parse(readFileSync(join(appDir, "dist", "main.js.map"), "utf8")) as { mappings: string }
-      const generatedLine = code.findIndex((line) => line.includes('console.log("CSS_ENTRY_RUN")'))
-      const original = readFileSync(join(appDir, "main.ts"), "utf8").split("\n")
-      expect(sourceLines(map.mappings)[generatedLine]).toBe(original.findIndex((line) => line.includes('console.log("CSS_ENTRY_RUN")')) + 1)
-    },
-    TIMEOUT_MS * 2
-  )
+        const code = readFileSync(join(appDir, "dist", "main.js"), "utf8")
+        const inlineMap = /\/\/# sourceMappingURL=data:application\/json;(?:charset=utf-8;)?base64,(\S+)\s*$/.exec(code)?.[1]
+        if (sourcemap === '"inline"' && inlineMap === undefined) throw new Error(`the chunk has no inline source map:\n${code}`)
+        const mapText = sourcemap === "true" ? readFileSync(join(appDir, "dist", "main.js.map"), "utf8") : Buffer.from(inlineMap ?? "", "base64").toString("utf8")
+        const map = JSON.parse(mapText) as { mappings: string }
+        const generatedLine = code.split("\n").findIndex((line) => line.includes('console.log("CSS_ENTRY_RUN")'))
+        const original = readFileSync(join(appDir, "main.ts"), "utf8").split("\n")
+        expect(sourceLines(map.mappings)[generatedLine]).toBe(original.findIndex((line) => line.includes('console.log("CSS_ENTRY_RUN")')) + 1)
+      },
+      TIMEOUT_MS * 2
+    )
+  }
 })
