@@ -278,6 +278,15 @@ describe.skipIf(!hasNativeTestRenderer)("DOM building from code in Solid", () =>
     await settle()
   })
 
+  it("throws HierarchyRequestError for a node inserted into a text node", () => {
+    const text = document.createTextNode("text")
+    const child = document.createElement("span")
+    expect(() => text.appendChild(child)).toThrow(expect.objectContaining({ name: "HierarchyRequestError" }))
+    expect(() => text.insertBefore(child, null)).toThrow(expect.objectContaining({ name: "HierarchyRequestError" }))
+    expect(child.parentNode).toBeNull()
+    expect(text.childNodes).toHaveLength(0)
+  })
+
   it("refuses to move a node into another window's tree", () => {
     const box = mountFramework()
     const quiet = new Proxy({}, { get: () => () => {} }) as MutationRenderer

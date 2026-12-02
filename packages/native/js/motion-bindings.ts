@@ -26,7 +26,7 @@ export interface MotionBindingHost {
 export function hasMotionValue(style: object | null | undefined): boolean {
   if (style == null) return false
   for (const key in style) {
-    if (isMotionValue(Reflect.get(style, key))) return true
+    if (Object.hasOwn(style, key) && isMotionValue(Reflect.get(style, key))) return true
   }
   return false
 }
@@ -40,6 +40,7 @@ export function splitMotionStyle(
   const motionValues: Record<string, MotionValue> = {}
   const plain: Record<string, unknown> = {}
   for (const key in style) {
+    if (!Object.hasOwn(style, key)) continue
     const value: unknown = Reflect.get(style, key)
     if (isMotionValue(value)) motionValues[key] = value
     else plain[key] = value

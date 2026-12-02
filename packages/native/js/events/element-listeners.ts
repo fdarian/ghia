@@ -83,7 +83,7 @@ function same(entry: Entry, listener: ElementEventListener): boolean {
 export class ElementListeners {
   readonly #slots = new Map<string, Slot>()
   #sink: ListenerSink | undefined
-  #elementId = 0
+  #elementId: number | undefined
 
   /** The element now exists natively: registers every type that has an entry. */
   attach(sink: ListenerSink, elementId: number): void {
@@ -96,6 +96,7 @@ export class ElementListeners {
   /** The element is gone natively, and its handlers with it. */
   detach(): void {
     this.#sink = undefined
+    this.#elementId = undefined
   }
 
   /**
@@ -207,12 +208,14 @@ export class ElementListeners {
   #sync(key: string): void {
     const sink = this.#sink
     if (!sink) return
+    const elementId = this.#elementId
+    if (elementId === undefined) throw new Error("an attached ElementListeners has no element id")
     const slot = this.#slots.get(key)
     if (slot === undefined) {
-      unregisterEventListener(sink.eventHandlers, sink.renderer, this.#elementId, key)
+      unregisterEventListener(sink.eventHandlers, sink.renderer, elementId, key)
       return
     }
-    registerEventListener(sink.eventHandlers, sink.renderer, this.#elementId, key, this.#handlerOf(key, slot))
+    registerEventListener(sink.eventHandlers, sink.renderer, elementId, key, this.#handlerOf(key, slot))
   }
 
   #handlerOf(key: string, slot: Slot): HostEventHandler {

@@ -607,12 +607,12 @@ function isConnected(node: HostNode): boolean {
 }
 
 /** The children of every text node, which has none: nothing can be inserted into a text node (`insertHostNode` takes elements, and the DOM API throws), so a push into this throws. */
-const NO_CHILDREN = Object.freeze([]) as unknown as HostNode[]
+const NO_CHILDREN: readonly HostNode[] = Object.freeze([])
 
 export class HostText extends Text {
   readonly kind = "text" as const
   readonly [HOST_NODE] = true
-  readonly childList: HostNode[] = NO_CHILDREN
+  readonly childList: readonly HostNode[] = NO_CHILDREN
   parent: HostContainer | null = null
   root: HostRoot | null = null
   nativeId = 0

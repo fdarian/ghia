@@ -25,4 +25,12 @@ describe("splitMotionStyle", () => {
     expect(Object.keys(split.style ?? {})).toEqual(["width", "color"])
     expect(split.motionValues).toEqual({ x })
   })
+
+  it("counts only own keys, as Object.keys did", () => {
+    const style = Object.create({ x: motionValue(0) }, { width: { value: 1, enumerable: true } })
+    expect(hasMotionValue(style)).toBe(false)
+    const split = splitMotionStyle(style)
+    expect(split.style).toBe(style)
+    expect(split.motionValues).toBeUndefined()
+  })
 })
