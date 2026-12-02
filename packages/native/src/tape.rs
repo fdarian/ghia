@@ -722,16 +722,23 @@ impl<T> Layered<T> {
     /// Puts the writes that were made into the lists of each of `rows` (or into one nested in them)
     /// together, in the order of `rows`, where the first of them was; what was written around them keeps
     /// its order. For a registry that a frame which brought rows in put the writes of at its end.
-    pub(crate) fn order_by_rows(&mut self, rows: &[Roots], kind: Kind, from: impl Fn(&dyn Any, Point<Pixels>, DocBase<'_>) -> T) {
+    ///
+    /// A registry whose rows are together and in order already is left as it is, its index of where each list wrote with it: the
+    /// frame that scrolls a `div` brings a row in at the end of the siblings and the registry has what the rows before it wrote
+    /// right before, so what is left to find out is the row of each list that wrote, not to move every write of the page.
+    pub(crate) fn order_by_rows(&mut self, rows: &RowIndex, kind: Kind, from: impl Fn(&dyn Any, Point<Pixels>, DocBase<'_>) -> T) {
         self.all_mut(kind, &from);
+        let mut row_of: FxHashMap<u64, Option<usize>> = Default::default();
+        if self.rows_are_in_order(rows, &mut row_of) {
+            return;
+        }
         self.placed = None;
         self.placed_pending = None;
         let (read, owners) = (std::mem::take(&mut self.read), std::mem::take(&mut self.owners));
-        let mut row_of: FxHashMap<u64, Option<usize>> = Default::default();
         let (mut block, mut rest) = (Vec::new(), Vec::new());
         let mut at = None;
         for (value, owner) in read.into_iter().zip(owners) {
-            match *row_of.entry(owner).or_insert_with(|| rows.iter().position(|roots| roots.hold(owner))) {
+            match *row_of.entry(owner).or_insert_with(|| rows.row_of(owner)) {
                 Some(row) => {
                     at.get_or_insert(rest.len());
                     block.push((row, value, owner));
@@ -756,10 +763,36 @@ impl<T> Layered<T> {
         }
     }
 
-    /// Moves every write that was made into one of the lists in `held` (a root's [`Roots::lists`]: the lists it stands for and
-    /// the ones nested in them) `by` further, with `moves`, and every replay that puts one of them back. Like [`Self::replace`] it
-    /// asks the index, not every write: a translate runs this once per root, so a scan of the window would make it quadratic.
-    /// A shift moves values and not positions, so the index stays as it is.
+    /// Whether what the rows wrote is one block with the rows in order, which is the registry [`Self::order_by_rows`] makes. Fills
+    /// `row_of` with the row of each list that wrote.
+    fn rows_are_in_order(&self, rows: &RowIndex, row_of: &mut FxHashMap<u64, Option<usize>>) -> bool {
+        let (mut last, mut apart) = (None::<usize>, false);
+        let mut previous: Option<(u64, Option<usize>)> = None;
+        for owner in &self.owners {
+            let row = match previous {
+                Some((was, row)) if was == *owner => row,
+                _ => {
+                    let row = *row_of.entry(*owner).or_insert_with(|| rows.row_of(*owner));
+                    previous = Some((*owner, row));
+                    row
+                }
+            };
+            match row {
+                Some(row) => {
+                    if apart || last.is_some_and(|last| row < last) {
+                        return false;
+                    }
+                    last = Some(row);
+                }
+                None => apart |= last.is_some(),
+            }
+        }
+        true
+    }
+
+    /// Moves every write that was made into one of the lists `held` (the lists of a root, [`Roots::lists`]) `by` further, and
+    /// every replay that puts one of them back. Like [`Self::replace`] it asks the index for the writes of those lists and does
+    /// not look at the others, so a translate that moves some rows of a page pays for what they wrote and not for the page.
     pub(crate) fn shift(&mut self, held: &FxHashSet<u64>, by: Point<Pixels>, mut moves: impl FnMut(&mut T, Point<Pixels>)) {
         for run in runs_held_by(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner(), held) {
             for slot in &mut self.pending[run] {
@@ -867,6 +900,39 @@ impl Roots {
 
     pub(crate) fn extend(&mut self, other: Roots) {
         self.0.extend(other.0);
+    }
+}
+
+/// Which row each list belongs to, for the registries to put what rows wrote in the order of the rows
+/// ([`Layered::order_by_rows`]): a list is in the row whose root it is or was nested in, as [`Roots::hold`] says of one row.
+pub(crate) struct RowIndex(FxHashMap<u64, usize>);
+
+impl RowIndex {
+    pub(crate) fn new(rows: &[Roots]) -> Self {
+        let mut roots = FxHashMap::default();
+        for (row, held) in rows.iter().enumerate() {
+            for list in &held.0 {
+                roots.entry(*list).or_insert(row);
+            }
+        }
+        Self(roots)
+    }
+
+    /// The first row that holds `list`, found by the lists it was nested in, not by asking every row.
+    fn row_of(&self, list: u64) -> Option<usize> {
+        PARENTS.with(|parents| {
+            let parents = parents.borrow();
+            let (mut list, mut row) = (list, None::<usize>);
+            loop {
+                if let Some(found) = self.0.get(&list) {
+                    row = Some(row.map_or(*found, |row| row.min(*found)));
+                }
+                match parents.get(&list) {
+                    Some((parent, _)) => list = *parent,
+                    None => return row,
+                }
+            }
+        })
     }
 }
 
@@ -1197,7 +1263,7 @@ pub(crate) struct Membership {
 }
 
 /// Which rows of virtual lists the frame shown has, and what a frame that moved them in place did to
-/// that: gpui puts the rows that stay where the scroll takes them (`RetainedPhase::Scrolled`), builds
+/// that: gpui puts the rows that stay where the scroll takes them ([`TapeStore::shift_all`]), builds
 /// the ones that come in, and the ones that stay but cannot be put where the scroll takes them, through
 /// the builder of the list, and takes out the ones that leave without saying which. A row that is in the
 /// frame shown, in a list that moved, and neither stayed nor was built, left ([`TapeStore::settle_rows`]).
@@ -1388,29 +1454,35 @@ impl TapeStore {
         tape.borrow().replay(window, phase, delta, doc);
     }
 
-    /// A frame moved the rows of a list in place: the root `root` is `shift` further than the frame
-    /// shown had it, and everything it wrote into the registries that the frame shown made is moved
-    /// the same. Not written again, which would put it into the registries twice.
-    pub(crate) fn shift(&self, window: WindowId, root: u64, shift: Point<Pixels>) {
-        self.rows.borrow_mut().kept.insert(root);
+    /// A frame moved the rows of a list in place: each of `roots` is `shift` further than the frame shown had it, and everything
+    /// it wrote into the registries that the frame shown made is moved the same. Not written again, which would put it into the
+    /// registries twice. All the roots of a translate come in one call, so each registry is asked once and finds the writes of the
+    /// roots by list, not by looking at every write for each root.
+    pub(crate) fn shift_all(&self, window: WindowId, roots: &[u64], shift: Point<Pixels>) {
+        let mut moves = Vec::with_capacity(roots.len());
         {
+            let mut rows = self.rows.borrow_mut();
             let mut moved = self.moved.borrow_mut();
-            let at = moved.entry(root).or_default();
-            *at = *at + shift;
+            let tapes = self.tapes.borrow();
+            for root in roots {
+                rows.kept.insert(*root);
+                let at = moved.entry(*root).or_default();
+                *at = *at + shift;
+                let tape = tapes.get(root).expect("a root that a frame moves has the tape of the build it was recorded from").borrow();
+                let mut boxes = Vec::new();
+                tape.each(Kind::Bounds, &mut |data, _| boxes.push(crate::automation::id_of_bounds_write(data)));
+                moves.push((boxes, tape.roots().lists()));
+            }
         }
-        let tape = self
-            .tapes
-            .borrow()
-            .get(&root)
-            .expect("a root that a frame moves has the tape of the build it was recorded from")
-            .clone();
-        let tape = tape.borrow();
-        let roots = tape.roots();
-        let mut boxes = Vec::new();
-        tape.each(Kind::Bounds, &mut |data, _| boxes.push(crate::automation::id_of_bounds_write(data)));
-        let held = roots.lists();
-        crate::automation::shift(window, &boxes, &held, shift);
+        crate::automation::shift(window, &moves, shift);
+        let held: Vec<_> = moves.iter().map(|(_, held)| held).collect();
         crate::text::shift(window, &held, shift);
+    }
+
+    /// [`Self::shift_all`] for one root.
+    #[cfg(test)]
+    pub(crate) fn shift(&self, window: WindowId, root: u64, shift: Point<Pixels>) {
+        self.shift_all(window, &[root], shift);
     }
 
     /// A frame is built whole: the rows it builds are the rows of the frame shown.
@@ -1597,7 +1669,7 @@ impl TapeStore {
             };
             tape.doc = after.clone();
             self.docs.borrow_mut().insert(*survivor, after);
-            crate::text::replace(window, &tape.roots(), &tape.lives(self.moved(*survivor)));
+            crate::text::renumber(window, &tape.roots(), &tape.lives(self.moved(*survivor)));
         }
         if !membership.entered.is_empty() {
             let tapes = self.tapes.borrow();
@@ -2852,6 +2924,248 @@ mod tests {
 
     fn owner_of(tape: &SharedTape) -> u64 {
         tape.borrow().paint.serial
+    }
+
+    /// What a registry holds and where: the values read with their lists, and for each write that was not read its list and
+    /// either its value or how far its replay is put.
+    fn laid(registry: &Layered<i32>) -> (Vec<(i32, u64)>, Vec<(u64, Result<i32, Point<Pixels>>)>) {
+        let read = registry.read.iter().copied().zip(registry.owners.iter().copied()).collect();
+        let pending = registry
+            .pending
+            .iter()
+            .map(|slot| match slot {
+                Slot::One(value, list) => (*list, Ok(*value)),
+                Slot::Live(live) => (live.entries.serial, Err(live.delta)),
+            })
+            .collect();
+        (read, pending)
+    }
+
+    /// What a shift did before the registry had an index: look at every write and ask whether the root holds its list.
+    fn shift_by_scanning(registry: &mut Layered<i32>, roots: &Roots, by: Point<Pixels>) {
+        for slot in &mut registry.pending {
+            match slot {
+                Slot::One(value, list) if roots.hold(*list) => *value += f32::from(by.y) as i32,
+                Slot::Live(live) if roots.hold(live.entries.serial) => live.delta = live.delta + by,
+                _ => {}
+            }
+        }
+        for (value, list) in registry.read.iter_mut().zip(&registry.owners) {
+            if roots.hold(*list) {
+                *value += f32::from(by.y) as i32;
+            }
+        }
+    }
+
+    #[test]
+    fn a_shift_finds_the_writes_of_each_root_by_list_as_a_scan_of_every_write_does() {
+        let (outer, inner, second, nested_in_second, replayed, writes_nothing, other) = (
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+            SharedTape::default(),
+        );
+        row_with_nested_list(&outer, &inner);
+        row_with_nested_list(&second, &nested_in_second);
+        record(&replayed, &[7]);
+        record(&other, &[8]);
+        record(&writes_nothing, &[]);
+        let (outer_list, inner_list, second_list, nested_list, other_list) =
+            (owner_of(&outer), owner_of(&inner), owner_of(&second), owner_of(&nested_in_second), owner_of(&other));
+
+        let registry = || {
+            let mut registry: Layered<i32> = Layered::default();
+            push_owned(&mut registry, 0, &[10]);
+            push_owned(&mut registry, outer_list, &[20]);
+            push_owned(&mut registry, inner_list, &[21]);
+            push_owned(&mut registry, second_list, &[30]);
+            push_owned(&mut registry, other_list, &[40]);
+            push_owned(&mut registry, nested_list, &[31]);
+            push_owned(&mut registry, outer_list, &[22]);
+            registry
+        };
+        let with_replays = || {
+            let mut registry = registry();
+            numbers(&mut registry);
+            // Not read: writes and replays after the ones that were.
+            registry.push_live(lives_of(&replayed).remove(0));
+            registry.push_live(lives_of(&other).remove(0));
+            push_owned(&mut registry, second_list, &[32]);
+            push_owned(&mut registry, nested_list, &[33]);
+            registry
+        };
+
+        let down = |dy: f32| gpui::point(gpui::px(0.0), gpui::px(dy));
+        for (name, make) in [("unread", &registry as &dyn Fn() -> Layered<i32>), ("with replays", &with_replays)] {
+            let (mut found, mut scanned) = (make(), make());
+            for (at, root) in [&outer, &second, &writes_nothing, &replayed, &nested_in_second, &other, &outer].into_iter().enumerate() {
+                let by = down(-(at as f32) - 1.0);
+                found.shift(&root.borrow().roots().lists(), by, |value, by| *value += f32::from(by.y) as i32);
+                shift_by_scanning(&mut scanned, &root.borrow().roots(), by);
+                assert_eq!(laid(&found), laid(&scanned), "{name}: after root {at}");
+            }
+        }
+
+        // A write after the index was made is of any list, so the next shift makes it again.
+        let mut found = registry();
+        found.shift(&outer.borrow().roots().lists(), down(-1.0), |value, by| *value += f32::from(by.y) as i32);
+        assert!(found.placed.is_some());
+        push_owned(&mut found, outer_list, &[23]);
+        found.shift(&outer.borrow().roots().lists(), down(-1.0), |value, by| *value += f32::from(by.y) as i32);
+        assert_eq!(numbers(&mut found), [10, 18, 19, 30, 40, 31, 20, 22]);
+    }
+
+    #[test]
+    fn a_translate_that_moves_several_roots_at_once_leaves_the_registries_as_moving_them_one_by_one_does() {
+        let (batched, one_by_one) = (WindowId::from(925), WindowId::from(926));
+        let by = gpui::point(gpui::px(-7.0), gpui::px(0.0));
+        let build = |window: WindowId| {
+            crate::automation::forget_window(window);
+            let tapes = TapeStore::default();
+            tapes.begin_rows();
+            for row in 1..=6 {
+                built_row(&tapes, window, 100, row);
+            }
+            tapes.fold_rows(window);
+            // A new frame puts the rows that stay back, so that what they wrote is a replay the registries hold and not a write.
+            crate::automation::forget_window(window);
+            for row in [1, 2, 4, 6] {
+                tapes.replay(window, row, Phase::Paint, Point::default(), &DocPath::default());
+            }
+            tapes
+        };
+        let (tapes_batched, tapes_one_by_one) = (build(batched), build(one_by_one));
+
+        // 1 and 2 and 4 are put back by a replay, 3 and 5 are not in the frame (their tapes are shifted all the same), and 6, put back too,
+        // is not in the translate.
+        tapes_batched.shift_all(batched, &[1, 2, 3, 4, 5], by);
+        for root in [1, 2, 3, 4, 5] {
+            tapes_one_by_one.shift(one_by_one, root, by);
+        }
+        for row in 1..=6 {
+            assert_eq!(x_of(batched, row), x_of(one_by_one, row), "the box of row {row}");
+            assert_eq!(tapes_batched.moved(row), tapes_one_by_one.moved(row), "how far row {row} moved");
+        }
+        assert_eq!(crate::text::describe_registries(batched), crate::text::describe_registries(one_by_one));
+        assert_eq!(tapes_batched.moved(6), Point::default(), "a root that is not in the translate is where it was");
+        assert_eq!(tapes_batched.moved(1), by);
+        assert_eq!(x_of(batched, 1), Some(1.0 - 7.0), "the box of a root that was replayed moved");
+        assert_eq!(x_of(batched, 6), Some(6.0), "the box of a root that is not in the translate did not");
+    }
+
+    /// What a frame that brought rows in leaves a registry as, said as plainly as can be: the writes of the rows (a row is the list
+    /// of its root and the lists nested in it) together, in the order of the rows, where the first of them was; the rest in its order.
+    fn ordered_by_the_book(written: &[(u64, i32)], row_of: impl Fn(u64) -> Option<usize>) -> Vec<i32> {
+        let rest_before = written.iter().take_while(|(list, _)| row_of(*list).is_none()).count();
+        let mut block: Vec<(usize, i32)> = written.iter().filter_map(|(list, value)| row_of(*list).map(|row| (row, *value))).collect();
+        block.sort_by_key(|(row, _)| *row);
+        let rest: Vec<i32> = written.iter().filter(|(list, _)| row_of(*list).is_none()).map(|(_, value)| *value).collect();
+        let mut ordered = rest[..rest_before].to_vec();
+        ordered.extend(block.into_iter().map(|(_, value)| value));
+        ordered.extend(&rest[rest_before..]);
+        ordered
+    }
+
+    /// Four lists for rows `0..4` (roots of tapes that were recorded) and a list nested in the third.
+    fn four_rows() -> (Vec<Roots>, [u64; 4], u64) {
+        let lists = [next_serial(), next_serial(), next_serial(), next_serial()];
+        let nested = next_serial();
+        nest(nested, lists[2], Point::default());
+        (lists.iter().map(|list| Roots(vec![*list])).collect(), lists, nested)
+    }
+
+    fn registry_of(written: &[(u64, i32)]) -> Layered<i32> {
+        let mut registry: Layered<i32> = Layered::default();
+        for (list, value) in written {
+            push_owned(&mut registry, *list, &[*value]);
+        }
+        registry
+    }
+
+    #[test]
+    fn the_writes_of_rows_that_came_in_go_where_the_tree_has_them() {
+        let (rows, [a, b, c, d], nested) = four_rows();
+        let foreign = next_serial();
+        let index = RowIndex::new(&rows);
+        let order = |registry: &mut Layered<i32>| {
+            registry.order_by_rows(&index, Kind::Paragraph, read_number);
+            numbers(registry)
+        };
+        // A row at the end of its siblings, written at the end of the registry, with nothing after it.
+        let mut at_the_end = registry_of(&[(foreign, 1), (a, 10), (b, 20), (c, 30), (nested, 31), (d, 40)]);
+        assert_eq!(order(&mut at_the_end), [1, 10, 20, 30, 31, 40]);
+        // The same with the page's other writes after what the rows wrote.
+        let mut with_text_after = registry_of(&[(a, 10), (b, 20), (c, 30), (nested, 31), (foreign, 99), (d, 40)]);
+        assert_eq!(order(&mut with_text_after), [10, 20, 30, 31, 40, 99]);
+        // A row that came in before the others: it is row 0, and it was written last.
+        let (rows, [new, a, b, _], _) = four_rows();
+        let index = RowIndex::new(&rows);
+        let mut at_the_start = registry_of(&[(a, 10), (b, 20), (foreign, 99), (new, 5)]);
+        at_the_start.order_by_rows(&index, Kind::Paragraph, read_number);
+        assert_eq!(numbers(&mut at_the_start), [5, 10, 20, 99], "the writes of a list that is not in a row are not moved except by what comes before them");
+        // Rows that came in, in the middle and at the end, written in the order they were built.
+        let mut several = registry_of(&[(a, 10), (c, 30), (nested, 31), (foreign, 99), (d, 40), (b, 20)]);
+        several.order_by_rows(&RowIndex::new(&[Roots(vec![a]), Roots(vec![b]), Roots(vec![c]), Roots(vec![d])]), Kind::Paragraph, read_number);
+        assert_eq!(numbers(&mut several), [10, 20, 30, 31, 40, 99]);
+        // Rows apart are made one block where the first was.
+        let mut apart = registry_of(&[(a, 10), (foreign, 99), (b, 20)]);
+        apart.order_by_rows(&RowIndex::new(&[Roots(vec![a]), Roots(vec![b])]), Kind::Paragraph, read_number);
+        assert_eq!(numbers(&mut apart), [10, 20, 99]);
+        // No row wrote: nothing moves.
+        let mut none = registry_of(&[(foreign, 1), (foreign, 2)]);
+        none.order_by_rows(&RowIndex::new(&[Roots(vec![a])]), Kind::Paragraph, read_number);
+        assert_eq!(numbers(&mut none), [1, 2]);
+    }
+
+    #[test]
+    fn a_registry_whose_rows_are_in_order_keeps_where_each_list_wrote() {
+        let (rows, [a, b, c, _], _) = four_rows();
+        let foreign = next_serial();
+        let mut registry = registry_of(&[(foreign, 1), (a, 10), (b, 20), (c, 30)]);
+        registry.order_by_rows(&RowIndex::new(&rows), Kind::Paragraph, read_number);
+        // The index is made when a patch asks for the writes of a root.
+        let held: FxHashSet<u64> = [b].into_iter().collect();
+        assert_eq!(runs_held_by(&mut registry.placed, registry.owners.len(), |at| registry.owners[at], &held), [2..3]);
+        registry.order_by_rows(&RowIndex::new(&rows), Kind::Paragraph, read_number);
+        assert!(registry.placed.is_some(), "writes that are in order are not moved, and the index of where each list wrote is as it was");
+        // A write that comes after the page's own is not in order: the rows are moved, and the index is made again when asked.
+        push_owned(&mut registry, foreign, &[2]);
+        push_owned(&mut registry, a, &[11]);
+        registry.order_by_rows(&RowIndex::new(&rows), Kind::Paragraph, read_number);
+        assert!(registry.placed.is_none());
+        assert_eq!(numbers(&mut registry), [1, 10, 11, 20, 30, 2]);
+    }
+
+    #[test]
+    fn writes_put_in_order_are_what_the_plain_way_of_putting_rows_in_order_makes_of_them() {
+        let (rows, lists, nested) = four_rows();
+        let foreign = next_serial();
+        let index = RowIndex::new(&rows);
+        let row_of = |list: u64| match list {
+            list if list == foreign => None,
+            list if list == nested => Some(2),
+            list => lists.iter().position(|row| *row == list),
+        };
+        let kinds = [foreign, lists[0], lists[1], lists[2], lists[3], nested];
+        let mut random = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..400 {
+            let written: Vec<(u64, i32)> = (0..(next(&mut random) % 14))
+                .map(|at| (kinds[(next(&mut random) % kinds.len() as u64) as usize], at as i32))
+                .collect();
+            let mut registry = registry_of(&written);
+            registry.order_by_rows(&index, Kind::Paragraph, read_number);
+            assert_eq!(numbers(&mut registry), ordered_by_the_book(&written, row_of), "writes {written:?}");
+        }
+    }
+
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state >> 8
     }
 
     /// A row of a list: the tape of its build, with the box it painted (`x` from the row, which is what says it was built again

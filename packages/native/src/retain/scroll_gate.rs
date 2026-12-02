@@ -344,6 +344,14 @@ impl GpuixView {
             }
             crate::observers::sweep_after_translate(window.window_handle(), window.viewport_size(), &reports, &sweep_tree, &callback, cx);
         })));
+        let moved_tapes = self.tapes.clone();
+        window.set_scroll_patch_moved(Some(Rc::new(move |window: &mut gpui::Window, _: &mut gpui::App, shift: gpui::Point<gpui::Pixels>, roots: &[gpui::GlobalElementId]| {
+            let roots: Vec<u64> = roots
+                .iter()
+                .map(|root| crate::renderer::retained_root_of(root).expect("a root that a scroll patch moves is a retained root of the page"))
+                .collect();
+            moved_tapes.shift_all(window.window_handle().window_id(), &roots, shift);
+        })));
         let gate_tapes = self.tapes.clone();
         let gate = ScrollGate {
             shown: self.retain.shown.clone(),
