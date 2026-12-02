@@ -3,9 +3,10 @@ import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync }
 import { join } from "node:path"
 import { clearImportedStyles, importedStyleSnapshot } from "@ghia/native/imported-styles"
 import { createRunnableDevEnvironment, createServer, type Plugin } from "vite"
+import { dev } from "../../dist/index.js"
 import { installDevFetch } from "../dev-origin/fetch.js"
 import { createHtmlStart, type HtmlStartOptions } from "../dev-origin/html.js"
-import { APP_ID_MODULE, DOM_GLOBALS_MODULE, ENVIRONMENT_NAME } from "../plugin.js"
+import { ENVIRONMENT_NAME, PRELUDE_MODULE } from "../plugin.js"
 
 const PACKAGE_ROOT = join(import.meta.dirname, "..", "..")
 const CLI = join(PACKAGE_ROOT, "dist", "cli.js")
@@ -63,6 +64,37 @@ describe("the tags a plugin injects with transformIndexHtml, in ghia dev", () =>
       expect(output.split("<meta>").length - 1).toBe(1)
     },
     TIMEOUT_MS * 2
+  )
+})
+
+describe("the modules of @ghia/native in a page with injected tags", () => {
+  let appDir: string
+
+  beforeEach(() => {
+    mkdirSync(SCRATCH_ROOT, { recursive: true })
+    appDir = mkdtempSync(join(SCRATCH_ROOT, "dev-html-identity-"))
+    cpSync(join(PACKAGE_ROOT, "fixtures", "html-identity"), appDir, { recursive: true })
+  })
+
+  afterEach(() => {
+    rmSync(appDir, { recursive: true, force: true })
+  })
+
+  test(
+    "load once, from the package, so the DOM runtime the prelude set up is the entry's",
+    async () => {
+      const log = spyOn(console, "log")
+      const handle = await dev({ root: appDir })
+      try {
+        const lines = log.mock.calls.map((call) => String(call[0]))
+        expect(lines).toContain("IDENTITY_INLINED 0")
+        expect(lines).toContain("IDENTITY_OWNER true")
+      } finally {
+        log.mockRestore()
+        await handle.close()
+      }
+    },
+    TIMEOUT_MS
   )
 })
 
@@ -482,8 +514,8 @@ describe("the injected tags against a real Vite server", () => {
     const runnable = environment as ReturnType<typeof createRunnableDevEnvironment>
     await htmlStart.start({
       server,
-      // The app id and DOM globals modules belong to the ghia plugin, which this server does not have.
-      runner: () => ({ import: (id) => (id === APP_ID_MODULE || id === DOM_GLOBALS_MODULE ? Promise.resolve() : runnable.runner.import(id)) }),
+      // The prelude module belongs to the ghia plugin, which this server does not have.
+      runner: () => ({ import: (id) => (id === PRELUDE_MODULE ? Promise.resolve() : runnable.runner.import(id)) }),
       importEntry: async () => void Reflect.get(globalThis, "__html_order").push("entry"),
     })
   }

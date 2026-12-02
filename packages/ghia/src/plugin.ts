@@ -19,6 +19,7 @@ const SERVER_PORT_MODULE = "virtual:ghia/server"
 const SERVER_MAIN_MODULE = "virtual:ghia/server-main"
 export const APP_ID_MODULE = "virtual:ghia/app-id"
 export const DOM_GLOBALS_MODULE = "@ghia/native/dom-globals"
+export const PRELUDE_MODULE = "virtual:ghia/prelude"
 const RESOLVED_PREFIX = "\0"
 
 export interface GhiaOptions {
@@ -243,6 +244,9 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
         if (id === APP_ID_MODULE && this.environment.name === ENVIRONMENT_NAME) {
           return RESOLVED_PREFIX + id
         }
+        if (id === PRELUDE_MODULE && this.environment.name === ENVIRONMENT_NAME) {
+          return RESOLVED_PREFIX + id
+        }
         if (id === SERVER_PORT_MODULE && this.environment.name === ENVIRONMENT_NAME) {
           return RESOLVED_PREFIX + id
         }
@@ -255,6 +259,9 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
     load(id) {
       if (id === RESOLVED_PREFIX + APP_ID_MODULE) {
         return appIdModule(appId)
+      }
+      if (id === RESOLVED_PREFIX + PRELUDE_MODULE) {
+        return `${APP_ID_IMPORT}\n${DOM_GLOBALS_IMPORT}\n`
       }
       if (id === RESOLVED_PREFIX + SERVER_PORT_MODULE) {
         if (serverEntry === undefined) {
