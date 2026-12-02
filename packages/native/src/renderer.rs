@@ -10099,7 +10099,6 @@ impl GpuixView {
         let recording = self.retain.suspend();
         let splice = crate::layout::contents::splice_parent(&tree, id);
         let colors = crate::color::reads::open();
-        let declared_before = crate::color::reads::declared();
         let element = {
             let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), env.start);
             if let Some(parent) = splice {
@@ -10107,8 +10106,7 @@ impl GpuixView {
             }
             build_element_in(id, &mut ctx, window, cx, None)
         };
-        let declares_colors = crate::color::reads::declared() != declared_before;
-        let reads_colors = colors.close();
+        let reads_text_colour = colors.close_text();
         self.retain.resume(recording);
         let dynamic = self.retain.take_unrecorded_dynamic();
         crate::tape::truncate_build_effects(effects);
@@ -10123,7 +10121,7 @@ impl GpuixView {
             element: crate::tape::Taped::new(element, tape.clone()).into_any_element(),
             tape,
             dynamic,
-            text_colour_gone: reads_colors && !declares_colors,
+            reads_text_colour,
         })
     }
 
@@ -10629,8 +10627,8 @@ pub(crate) struct ScratchUnit {
     /// What running was found on the elements the build made (`Retain::take_unrecorded_dynamic`), for the patch that
     /// draws it to hand to `Retain::land_patch`.
     pub dynamic: Vec<(u64, u8)>,
-    /// The build declared no text colour and read the one around it: the unit sets none, where a text colour in it ended.
-    pub text_colour_gone: bool,
+    /// The build took the colour of the text style around the unit (`color::reads::Frame::close_text`).
+    pub reads_text_colour: bool,
 }
 
 /// Whether an element can be left alone while nobody sees it, see `retain::Sources::dormant`.
@@ -12480,9 +12478,11 @@ fn build_element_unpumped(
         );
         // The table paints the borders of its parts, which a patch of a part does not repaint: a run of one's colour is the
         // table's to draw, as a unit, and no part's.
-        let borders_are_the_tables = crate::layout::collapsed_build::borders_are_the_tables(ctx, element, base_style);
+        let borders_are_the_tables = crate::layout::collapsed_build::borders_are_the_tables(ctx, element, state_id, base_style);
         if paints_only && borders_are_the_tables {
             ctx.retain.borders_run();
+        } else if paints_only && crate::layout::collapsed_build::text_colour_runs_on_part(ctx, element) {
+            ctx.retain.watch_borders_follow_colour_run();
         }
         ctx.retain.paints_only(paints_only && !borders_are_the_tables);
         tree.relevance.note_layout_run(id, !paints_only);

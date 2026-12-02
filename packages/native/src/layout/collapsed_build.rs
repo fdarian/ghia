@@ -153,7 +153,14 @@ pub(crate) fn record_part(ctx: &mut BuildCtx, element: &RetainedElement, folded:
         .inherited
         .colors
         .watch_reads(|| crate::css::border::sides(folded.unwrap_or(&EMPTY_STYLE), &ctx.inherited.colors, &ctx.inherited.lengths));
-    ctx.tree.resolved.borrow_mut().record_borders(element.id, sides, reads != crate::color::ColorReads::None);
+    let follows = reads != crate::color::ColorReads::None;
+    let was = ctx.tree.resolved.borrow().follows_color(element.id);
+    ctx.tree.resolved.borrow_mut().record_borders(element.id, sides, follows);
+    // The part above asked its parts by their records, which were built before this commit: a run of its colour that it took for
+    // a patch of its own paints the border of this part, which only the table does.
+    if follows && was == Some(false) {
+        ctx.retain.borders_follow_colour_run();
+    }
 }
 
 /// Whether the borders of the part `id`, or of a part below it, are the text colour (`currentColor` or a colour made of it)
@@ -197,12 +204,24 @@ fn borders_follow_color_now(
 /// Whether what runs on the part `element` changes the borders the table paints: a border colour, or the text colour that
 /// the borders of the part follow. Such a run only paints, but not in the part: the table is the unit of it. `style` is the
 /// style being built now.
-pub(crate) fn borders_are_the_tables(ctx: &BuildCtx, element: &RetainedElement, style: Option<&StyleDesc>) -> bool {
-    ctx.inherited.table.collapse
-        && crate::layout::table::part(element).is_some()
+pub(crate) fn borders_are_the_tables(ctx: &BuildCtx, element: &RetainedElement, state_id: u64, style: Option<&StyleDesc>) -> bool {
+    is_part(ctx, element)
         && crate::motion::animates_border_colour(ctx.css_transitions, ctx.css_animations, ctx.motion_states, element.id, || {
-            borders_follow_color_now(ctx.tree, element.id, style, &ctx.inherited.colors, &ctx.inherited.lengths)
+            // The borders are resolved from the style with the focus variants laid over it, as `record_part` does.
+            let folded = style.map(|style| ctx.focus_styles.folded(state_id, style, ctx.focus_handles.contains_key(&state_id)));
+            borders_follow_color_now(ctx.tree, element.id, folded.as_deref(), &ctx.inherited.colors, &ctx.inherited.lengths)
         })
+}
+
+/// Whether the text colour of the part `element` runs and no border follows it as of the records of the parts below it. A part
+/// below that is built after this one, and has borders that follow the colour now, makes the table the unit of the run
+/// (`record_part`).
+pub(crate) fn text_colour_runs_on_part(ctx: &BuildCtx, element: &RetainedElement) -> bool {
+    is_part(ctx, element) && crate::motion::animates_text_colour(ctx.css_transitions, ctx.css_animations, ctx.motion_states, element.id)
+}
+
+fn is_part(ctx: &BuildCtx, element: &RetainedElement) -> bool {
+    ctx.inherited.table.collapse && crate::layout::table::part(element).is_some()
 }
 
 #[cfg(test)]

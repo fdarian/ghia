@@ -10,6 +10,7 @@
 import fs from "fs"
 import React from "react"
 import { describe, expect, it } from "vitest"
+import { defineKeyframes } from "../index"
 import { createTestRoot, hasNativeTestRenderer } from "../testing"
 import { SHOTS_DIR } from "./test-utils.js"
 
@@ -18,6 +19,8 @@ const describeNative = hasNativeTestRenderer ? describe : describe.skip
 // patches are not those of a run without it, and every case checks `mismatches`.
 const verifying = process.env.GPUIX_RETAIN_VERIFY !== undefined
 const unverified = it.skipIf(verifying)
+
+defineKeyframes("row-colour", { from: { color: "#ff0000" }, to: { color: "#00aa00" } })
 
 const ROWS = 50
 const COLUMNS = 5
@@ -39,6 +42,12 @@ const SHEET = `
   tr.blue { color: #0000ff }
   tr.cfade { transition: color 160ms linear }
   tr.cfade:hover { color: #00aa00 }
+  tr.blue2 { color: #0000ff }
+  tr.blue2:hover { color: inherit }
+  a.lnk { color: #2563eb }
+  tr.cfw { transition: color 160ms linear }
+  tr.cfw:hover { color: #00aa00 }
+  tr.cfw:focus-within { border-bottom: 1px solid }
   table.tint:hover, thead.tint:hover, tbody.tint:hover { color: #0000ff }
 `
 
@@ -74,6 +83,10 @@ type Scene = {
   cells?: Record<string, Record<string, string | number>>
   /** The text of a cell that makes the row it is in taller: the row index to the number of words. */
   grow?: Record<number, number>
+  /** The rows whose first cell holds an input. */
+  inputs?: number[]
+  /** The rows whose second cell holds a link that sets its own text colour. */
+  links?: number[]
   /** `thead` and `tfoot` around the `tbody`. */
   groups?: boolean
   /** `colSpan` and `rowSpan` of the cell of a row and column, `row:column`. */
@@ -110,7 +123,12 @@ function cell(row: number, column: number, scene: Scene) {
       style={scene.cellStyle || scene.cells?.[key] ? { ...scene.cellStyle, ...scene.cells?.[key] } : undefined}
       {...spans}
     >
-      {`r${row} c${column} text${" word".repeat(words)}`}
+      {scene.inputs?.includes(row) && column === 0 ? <input style={{ width: 40 }} /> : null}
+      {scene.links?.includes(row) && column === 1 ? (
+        <a href="#" className="lnk">{`r${row} c${column} text${" word".repeat(words)}`}</a>
+      ) : (
+        `r${row} c${column} text${" word".repeat(words)}`
+      )}
     </td>
   )
 }
@@ -259,6 +277,14 @@ function warm(renderer, scene: Scene) {
   }
   move(renderer, [WIDTH - 4, 430])
   for (let index = 0; index < ticks; index++) elapse(renderer)
+}
+
+/** A commit and the one frame that draws it: what runs in the window is as the frame that built the commit left it. */
+function commit(root, scene: Scene) {
+  root.render(<Page scene={scene} />)
+  root.renderer.flush()
+  root.renderer.dispatchNativeEvents()
+  root.renderer.drawFrame()
 }
 
 function rerender(root, scene: Scene) {
@@ -845,6 +871,118 @@ describeNative("a border colour that wins over the shorthand it follows", { time
 
   it("the tick that ends the fade of a row's colour is not painted in the colour a patch root with a colour of its own was recorded under", () => {
     expectEqualToWhole({ rows: range(12), borders: "cells", classes: { 3: "cfade", 4: "cfade" } }, fadeSteps)
+  })
+})
+
+describeNative("a text colour that ends in a row recorded under a fixed text colour", { timeout: TIMEOUT }, () => {
+  /** A row fades its text colour in and back out, the last fade ending after the pointer left. */
+  const fadeSteps = (root, record) => {
+    const renderer = root.renderer
+    record("hover 3", () => move(renderer, center(3)))
+    for (let index = 0; index < 6; index++) record(`tick ${index}`, () => elapse(renderer))
+    record("hover 4", () => move(renderer, center(4)))
+    for (let index = 0; index < 12; index++) record(`tick b${index}`, () => elapse(renderer))
+    record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    for (let index = 0; index < 12; index++) record(`tick c${index}`, () => elapse(renderer))
+  }
+  const fading: Scene = { rows: range(12), borders: "cells", classes: { 3: "cfade", 4: "cfade" } }
+  const RED = { color: "#ff0000" }
+
+  it("a cell of the row sets a colour of its own: the other cells have the colour around them when the fade ends", () => {
+    const on = expectEqualToWhole({ ...fading, cells: { "3:1": RED, "4:2": RED } }, fadeSteps)
+    if (!verifying) expect(JSON.stringify(Object.values(on.counts).map((count) => count.reasons))).toContain("TextColourEnded")
+  })
+
+  it("a cell of the row holds a link with a colour of its own", () => {
+    expectEqualToWhole({ ...fading, links: [3, 4] }, fadeSteps)
+  })
+
+  it("the borders of the cells follow the colour, which the table paints", () => {
+    expectEqualToWhole({ ...fading, borders: "current", cells: { "3:1": RED } }, fadeSteps)
+  })
+
+  /** The rows get the animation with a commit, and it runs out. */
+  const animationSteps = (animated: Scene) => (root, record) => {
+    const renderer = root.renderer
+    record("hover 5", () => move(renderer, center(5)))
+    record("animate", () => rerender(root, animated), animated)
+    for (let index = 0; index < 14; index++) record(`tick ${index}`, () => elapse(renderer))
+    record("hover 3", () => move(renderer, center(3)))
+    record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    for (let index = 0; index < 4; index++) record(`tick b${index}`, () => elapse(renderer))
+  }
+
+  for (const [name, animation] of [
+    ["", "row-colour 160ms linear"],
+    [" with fill", "row-colour 160ms linear forwards"],
+  ]) {
+    it(`a keyframes animation of the colour of a row ends${name}`, () => {
+      const plain: Scene = { rows: range(12), borders: "cells" }
+      const style = { animation }
+      expectEqualToWhole(plain, animationSteps({ ...plain, rowStyles: { 3: style, 4: style }, cells: { "3:1": RED } }))
+    })
+  }
+
+  it("a hover that removes the colour of a row, and a commit that does", () => {
+    const blue: Scene = { rows: range(12), borders: "cells", classes: { 3: "blue2", 4: "blue2", 6: "blue2" }, cells: { "4:1": RED } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      for (const row of [3, 4, 5, 3]) record(`hover ${row}`, () => move(renderer, center(row)))
+      record("plain", () => rerender(root, { ...blue, classes: {} }), { ...blue, classes: {} })
+      record("blue again", () => rerender(root, blue), blue)
+      record("hover 6", () => move(renderer, center(6)))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    }
+    const on = expectEqualToWhole(blue, steps)
+    expect(on.shots.find((shot) => shot.name === "hover 3").picture).not.toBe(on.shots.find((shot) => shot.name === "hover 5").picture)
+    if (!verifying) expect(JSON.stringify(Object.values(on.counts).map((count) => count.reasons))).toContain("TextColourEnded")
+  })
+})
+
+describeNative("a cell whose borders come to follow the colour that runs on its row", { timeout: TIMEOUT }, () => {
+  const fading: Scene = { rows: range(12), borders: "cells", classes: { 3: "cfade", 4: "cfade" } }
+  const current: Scene = { ...fading, cells: { "3:1": { borderColor: "currentColor" }, "3:3": { borderColor: "currentColor" } } }
+
+  it("in the commit that is in the run, the ticks after it show what a build without retention shows", () => {
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      record("tick 0", () => elapse(renderer))
+      record("current", () => commit(root, current), current)
+      for (let index = 0; index < 8; index++) record(`tick ${index + 1}`, () => elapse(renderer))
+      record("plain", () => commit(root, fading), fading)
+      for (let index = 0; index < 8; index++) record(`tick b${index}`, () => elapse(renderer))
+    }
+    const on = expectEqualToWhole(fading, steps)
+    expect(on.shots.find((shot) => shot.name === "tick 3").picture).not.toBe(on.shots.find((shot) => shot.name === "tick 8").picture)
+  })
+
+  it("under a group whose colour runs", () => {
+    const grouped: Scene = { rows: range(12), borders: "cells", groups: true, groupClasses: { tbody: "cfade" } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      record("tick 0", () => elapse(renderer))
+      record("current", () => rerender(root, { ...grouped, cells: { "3:1": { borderColor: "currentColor" } } }), { ...grouped, cells: { "3:1": { borderColor: "currentColor" } } })
+      for (let index = 0; index < 8; index++) record(`tick ${index + 1}`, () => elapse(renderer))
+    }
+    expectEqualToWhole(grouped, steps)
+  })
+})
+
+describeNative("a focus variant on a part of a collapsed table that makes its borders follow the text colour", { timeout: TIMEOUT }, () => {
+  it("a row with a text colour that runs and a focus-within border with no colour of its own", () => {
+    const fading: Scene = { rows: range(12), borders: "rows", classes: { 3: "cfw", 4: "cfw" } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      for (let index = 0; index < 4; index++) record(`tick ${index}`, () => elapse(renderer))
+      record("focus", () => refs[3].querySelector("input").focus())
+      for (let index = 0; index < 8; index++) record(`tick b${index}`, () => elapse(renderer))
+      record("blur", () => refs[3].querySelector("input").blur())
+      for (let index = 0; index < 8; index++) record(`tick c${index}`, () => elapse(renderer))
+    }
+    expectEqualToWhole({ ...fading, inputs: [3] }, steps)
   })
 })
 

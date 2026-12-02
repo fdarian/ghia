@@ -361,10 +361,11 @@ impl GpuixView {
                 return None;
             };
             // gpui paints a unit again under the text colour its recording was made under: a fixed one when nothing in the root read
-            // the colour around it (`Retain::ignores_text_color`), which a root that declared a colour of its own did not. A tick that
-            // ends the run of that colour (a transition of a row's `color`) makes the text the colour of the text around, and
-            // would paint it in the fixed one. The frame built whole records the root again.
-            if unit.text_colour_gone && self.retain.declares_under_fixed_text_colour(id) {
+            // the colour around it (`Retain::ignores_text_color`). A tick that makes text in it take that colour (the end of a
+            // transition of a row's `color`, or of an animation of it: the text then has the colour around it) would paint it in the
+            // fixed one. The frame built whole records the root again. A value that is only resolved from the colour around the root
+            // (the start of a transition of `all` from the colour it has) is no such text.
+            if unit.reads_text_colour && self.retain.records_under_fixed_text_colour(id) {
                 self.patch.decline(declining.key("TextColourEnded".to_owned()));
                 return None;
             }

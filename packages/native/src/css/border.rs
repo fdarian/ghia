@@ -142,7 +142,7 @@ pub(crate) fn is_valid_shorthand(value: &str, colors: &crate::color::ColorContex
 
 /// Whether CSS keeps a `border-color`: one to four colours that resolve.
 pub(crate) fn is_valid_colors(value: &str, colors: &crate::color::ColorContext) -> bool {
-    parse_color_sides(value).is_some_and(|sides| sides.iter().all(|color| colors.resolve(color).is_some()))
+    parse_color_sides(value).is_some_and(|sides| sides.iter().all(|color| colors.is_valid(color)))
 }
 
 pub(crate) const MEDIUM: LinearLength = LinearLength::px(3.0);

@@ -543,8 +543,13 @@ pub(crate) fn animates_border_colour(
     if transitions.animates(id, border) || animations.animates(id, border) || states.get(&id).is_some_and(|state| state.animates(border)) {
         return true;
     }
+    animates_text_colour(transitions, animations, states, id) && follows_color()
+}
+
+/// Whether something runs on `id` that changes its text colour.
+pub(crate) fn animates_text_colour(transitions: &CssTransitions, animations: &CssAnimations, states: &HashMap<u64, MotionState>, id: u64) -> bool {
     let text = AnimProp::is_text_colour;
-    (transitions.animates(id, text) || animations.animates(id, text) || states.get(&id).is_some_and(|state| state.animates(text))) && follows_color()
+    transitions.animates(id, text) || animations.animates(id, text) || states.get(&id).is_some_and(|state| state.animates(text))
 }
 
 /// The nearest ancestor whose `motion` hands variant names down (`controls`), which is where

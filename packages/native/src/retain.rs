@@ -462,8 +462,6 @@ struct Record {
     /// transform with a `var()`, a `style()` query on the parent. A subtree that read none is the
     /// same build under other custom properties.
     reads_custom: bool,
-    /// A text colour was declared in the subtree (`color::reads::declared`).
-    declares_colors: bool,
     /// The element is costly to build, see [`costly`]: all that makes a root of a few elements worth it.
     costly: bool,
     subtree: crate::layout::cull::Subtree,
@@ -744,6 +742,9 @@ struct Node {
     /// What runs on the element changes the colour of a border that its table paints (`Retain::borders_run`): it only paints,
     /// but not in a root of its own.
     borders_run: bool,
+    /// The text colour runs on the element, a part of a table with collapsed borders, and no border below it followed it as
+    /// of the records of the parts (`Retain::watch_borders_follow_colour_run`).
+    watches_borders: bool,
     /// The element is a table with collapsed borders, which paints the borders of its parts.
     collapsed_table: bool,
     /// Whether gpui was handed the element to record when it was left, and the overscan it was
@@ -769,8 +770,6 @@ struct Node {
     /// `custom_properties::reads::count` when the element was entered, while it is built.
     custom_reads_at: u64,
     reads_custom: bool,
-    colors_declared_at: u64,
-    declares_colors: bool,
 }
 
 impl Node {
@@ -3371,10 +3370,10 @@ impl Retain {
         self.makes_box_roots = on && std::env::var_os("GPUIX_BOX_ROOTS_OFF").is_none();
     }
 
-    /// Whether the recording of the root `id` is made under a fixed text colour (`ignoring_text_color`) with a text colour declared
-    /// in it, which a patch of the root may find gone.
-    pub(crate) fn declares_under_fixed_text_colour(&self, id: u64) -> bool {
-        self.records.get(&id).is_some_and(|record| record.declares_colors && !record.reads_colors && !record.lifts)
+    /// Whether the recording of the root `id` is made under a fixed text colour (`ignoring_text_color`): nothing in it read the
+    /// colour around it when it was built.
+    pub(crate) fn records_under_fixed_text_colour(&self, id: u64) -> bool {
+        self.records.get(&id).is_some_and(|record| !record.reads_colors && !record.lifts)
     }
 
     /// Whether the last frame built whole has the element `id` as a root that a patch repaints.
@@ -3436,6 +3435,27 @@ impl Retain {
     pub(crate) fn borders_run(&mut self) {
         if let Some(node) = self.top() {
             node.borders_run = true;
+        }
+    }
+
+    /// The element being built is a part of a table with collapsed borders whose text colour runs, and whose borders and those of
+    /// the parts below it do not follow it as the records say: a part built after it may, see `borders_follow_colour_run`.
+    pub(crate) fn watch_borders_follow_colour_run(&mut self) {
+        if let Some(node) = self.top() {
+            node.watches_borders = true;
+        }
+    }
+
+    /// The part being built has borders that follow the text colour and had none: every part open above it whose text colour runs
+    /// (`watch_borders_follow_colour_run`) is one that a table paints the borders of, as `borders_run` says.
+    pub(crate) fn borders_follow_colour_run(&mut self) {
+        for at in 0..self.stack.len() {
+            let node = &mut self.nodes[self.stack[at] as usize];
+            if node.watches_borders {
+                node.borders_run = true;
+                node.paints_only = false;
+                node.watches_borders = false;
+            }
         }
     }
 
@@ -3720,6 +3740,7 @@ impl Retain {
             skipped: None,
             paints_only: false,
             borders_run: false,
+            watches_borders: false,
             collapsed_table: false,
             wrapped: None,
             forced_host: false,
@@ -3730,8 +3751,6 @@ impl Retain {
             reads_colors: false,
             custom_reads_at: 0,
             reads_custom: false,
-            colors_declared_at: 0,
-            declares_colors: false,
             records: self.planning
                 && self.gate.samples(entry.id)
                 && self.lifted == 0
@@ -3756,7 +3775,6 @@ impl Retain {
                 node.costly = record.costly;
                 node.reads_colors = record.reads_colors;
                 node.reads_custom = record.reads_custom;
-                node.declares_colors = record.declares_colors;
                 node.subtree = record.subtree;
                 node.end = at + 1;
                 node.skipped = Some(Skipped { size: record.size, digest: record.digest });
@@ -3766,9 +3784,6 @@ impl Retain {
                 }
                 if record.reads_custom {
                     crate::css::custom_properties::reads::note();
-                }
-                if record.declares_colors {
-                    crate::color::reads::declare();
                 }
                 let overscan = match record.wrapped {
                     // A scroller laid out empty is no scroller (`Scroller::of`), so the pass that
@@ -3805,7 +3820,6 @@ impl Retain {
         }
         node.colors_frame = Some(crate::color::reads::open());
         node.custom_reads_at = crate::css::custom_properties::reads::count();
-        node.colors_declared_at = crate::color::reads::declared();
         if node.box_root {
             self.box_open = Some(at);
         }
@@ -3921,7 +3935,6 @@ impl Retain {
         node.effects_end = crate::tape::build_effects_len();
         node.reads_colors = node.colors_frame.take().is_some_and(crate::color::reads::Frame::close);
         node.reads_custom = crate::css::custom_properties::reads::count() != node.custom_reads_at;
-        node.declares_colors = crate::color::reads::declared() != node.colors_declared_at;
         self.exited_absent = node.absent;
         self.settle(at);
         let recording = self.to_record(at);
@@ -4661,7 +4674,6 @@ impl Retain {
                     box_root: node.box_root && eligible && !lifts && own.size <= UNIT_MAX_ELEMENTS && node.vol.dynamic == 0 && !own.dynamic,
                     reads_colors: node.reads_colors,
                     reads_custom: node.reads_custom,
-                    declares_colors: node.declares_colors,
                     costly: node.costly,
                     subtree: node.subtree,
                     effects,
@@ -8451,6 +8463,44 @@ mod tests {
         assert_eq!(page.ids(), vec![2]);
         page.table(None, |_| {});
         assert_eq!(page.ids(), Vec::<u64>::new(), "nothing runs in the table any more");
+    }
+
+    impl Units {
+        /// The table of `table`, with the text colour of the row 3 running, which no border followed as of the records of its
+        /// parts: the build of the cell 4 finds its borders follow the colour now when `flips`.
+        fn table_with_a_text_colour_run(&mut self, flips: bool) {
+            self.frame(&[], false, |page| {
+                page.element(1, None, |page| {
+                    page.element(2, None, |page| {
+                        page.retain.collapsed_table();
+                        page.inherited.table.collapse = true;
+                        page.element(3, Some(true), |page| {
+                            page.retain.watch_borders_follow_colour_run();
+                            page.element(4, None, |page| {
+                                if flips {
+                                    page.retain.borders_follow_colour_run();
+                                }
+                            });
+                        });
+                        page.inherited.table.collapse = false;
+                    });
+                    page.leaf(5);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_part_whose_borders_come_to_follow_the_colour_that_runs_on_the_row_above_it_makes_the_table_the_unit() {
+        let mut page = Units::new();
+        page.table_with_a_text_colour_run(true);
+        page.table_with_a_text_colour_run(true);
+        assert_eq!(page.ids(), vec![2], "the table, not the row whose colour runs");
+
+        let mut page = Units::new();
+        page.table_with_a_text_colour_run(false);
+        page.table_with_a_text_colour_run(false);
+        assert_eq!(page.ids(), vec![3], "no border follows it: the row is the unit");
     }
 
     #[test]
