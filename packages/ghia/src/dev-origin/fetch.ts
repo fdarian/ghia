@@ -155,7 +155,7 @@ function serve(server: DevFetchServer, hop: Hop, signal: AbortSignal): Promise<R
       fail(signal.aborted ? signal.reason : (outgoing.failure ?? new TypeError("The connection was closed before a response")))
     })
     outgoing.once("headers", () => answer(() => toResponse(hop.method, outgoing)))
-    // Connect hands `out` the error of the chain or, after the last middleware, nothing: what finalhandler turns into a 500 or a 404 on a real server.
+    // Connect hands `out` the error of the chain or, after the last middleware, nothing or null (`next(null)`): any falsy value is no error, what finalhandler turns into a 404 on a real server.
     const out = (error?: unknown) => {
       // Asynchronous as finalhandler's is (Vite's connect calls `out` through setImmediate): `next()` followed by `res.setHeader(...)` in the same tick must not throw, and a head written in that tick is seen by the checks below.
       queueMicrotask(() => {
@@ -163,11 +163,11 @@ function serve(server: DevFetchServer, hop: Hop, signal: AbortSignal): Promise<R
         if (outgoing.headersSent) {
           if (outgoing.writableEnded) return
           outgoing.abort(
-            error === undefined ? new TypeError(`${target} was not answered`) : new TypeError(`${target} failed after its response started`, { cause: error })
+            error ? new TypeError(`${target} failed after its response started`, { cause: error }) : new TypeError(`${target} was not answered`)
           )
           return
         }
-        if (error === undefined) answer(() => new Response("Not Found", { status: 404, statusText: "Not Found" }))
+        if (!error) answer(() => new Response("Not Found", { status: 404, statusText: "Not Found" }))
         else answer(() => new Response(error instanceof Error ? error.message : String(error), { status: 500, statusText: "Internal Server Error" }))
         // The answer is not the middleware's response: the exchange is over without being dropped, and a long-lived signal keeps no listener.
         signal.removeEventListener("abort", abort)

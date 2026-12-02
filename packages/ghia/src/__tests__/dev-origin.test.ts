@@ -602,6 +602,22 @@ describe("the dev fetch with a chain that fails", () => {
     globalThis.fetch = originalFetch
   })
 
+  function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("fetch hung")), ms)
+      promise.then(
+        (value) => {
+          clearTimeout(timer)
+          resolve(value)
+        },
+        (error: unknown) => {
+          clearTimeout(timer)
+          reject(error)
+        }
+      )
+    })
+  }
+
   test("answers 500 with the message of the error the chain passes on", async () => {
     Object.defineProperty(globalThis, "location", { value: new URL("http://localhost/"), configurable: true })
     const uninstall = installDevFetch({ middlewares: { handle: (_request, _response, out) => out(new Error("boom")) } })
@@ -647,7 +663,6 @@ describe("the dev fetch with a chain that fails", () => {
 
   test("answers asynchronously when the chain calls out synchronously", async () => {
     Object.defineProperty(globalThis, "location", { value: new URL("http://localhost/"), configurable: true })
-    const timeout = (ms: number) => new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("fetch hung")), ms))
 
     const destroyed = installDevFetch({
       middlewares: {
@@ -657,7 +672,7 @@ describe("the dev fetch with a chain that fails", () => {
         },
       },
     })
-    const destroyedFailure = await Promise.race([fetch("/destroyed"), timeout(1000)]).then(
+    const destroyedFailure = await withTimeout(fetch("/destroyed"), 1000).then(
       () => undefined,
       (error: unknown) => error
     )
@@ -672,7 +687,7 @@ describe("the dev fetch with a chain that fails", () => {
         },
       },
     })
-    expect((await Promise.race([fetch("/missing"), timeout(1000)])).status).toBe(404)
+    expect((await withTimeout(fetch("/missing"), 1000)).status).toBe(404)
     notFound()
 
     const failed = installDevFetch({
@@ -684,13 +699,27 @@ describe("the dev fetch with a chain that fails", () => {
       },
     })
     // The head is answered by writeHead; the error after it aborts the body instead of leaving it open.
-    const response = await Promise.race([fetch("/failed"), timeout(1000)])
-    const failure = await Promise.race([response.text(), timeout(1000)]).then(
+    const response = await withTimeout(fetch("/failed"), 1000)
+    const failure = await withTimeout(response.text(), 1000).then(
       () => undefined,
       (error: unknown) => error
     )
     expect(failure).toBeInstanceOf(TypeError)
     failed()
+  })
+
+  test("answers 404 when the chain calls out with null, as connect does for next(null)", async () => {
+    Object.defineProperty(globalThis, "location", { value: new URL("http://localhost/"), configurable: true })
+
+    const nullNext = installDevFetch({
+      middlewares: {
+        handle: (_request, _response, out) => {
+          out(null)
+        },
+      },
+    })
+    expect((await withTimeout(fetch("/null"), 1000)).status).toBe(404)
+    nullNext()
   })
 
   test("uses the original fetch for everything when there is no location", async () => {
