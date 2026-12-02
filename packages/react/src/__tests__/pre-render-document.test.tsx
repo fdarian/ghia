@@ -3,7 +3,7 @@
  * works, and `<html>`, `<head>` and `<body>` are React host nodes nobody mounted yet. The first root of the
  * window mounts those very objects, with their children, attributes, style, listeners and observers.
  */
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { ReactNode } from "react"
 import { document, documentOf, getComputedStyle, registerNodeFactory } from "@ghia/native/host"
 import { clearImportedStyles, updateStyle } from "@ghia/native/imported-styles"
@@ -372,5 +372,24 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     }
     expect(document.documentElement.parentNode).toBe(document)
     mount()
+  })
+
+  it("registers the adapter's factory by importing only the register module, so a document read before the entry has React elements", async () => {
+    registerNodeFactory(REACT_ADAPTER, {
+      ...reactNodeFactory,
+      createElement() {
+        throw new Error("the factory the register module replaces")
+      },
+    })
+    try {
+      vi.resetModules()
+      await import("../register.js")
+      const nodes = await import("../reconciler/host-nodes.js")
+      expect(nodes.isHostInstance(document.createElement("div"))).toBe(true)
+      expect(nodes.isHostInstance(document.documentElement)).toBe(true)
+      expect(nodes.isHostInstance(document.body)).toBe(true)
+    } finally {
+      registerNodeFactory(REACT_ADAPTER, reactNodeFactory)
+    }
   })
 })

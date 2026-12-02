@@ -3,7 +3,7 @@
  * works, and `<html>`, `<head>` and `<body>` are Solid nodes nobody mounted yet. The first root of the
  * window mounts those very objects, with their children, attributes, style, listeners and observers.
  */
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { JSX } from "solid-js"
 import { document, documentOf, getComputedStyle, registerNodeFactory } from "@ghia/native/host"
 import { clearImportedStyles, updateStyle } from "@ghia/native/imported-styles"
@@ -333,5 +333,24 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     // The adapter evaluated again: what the old factory made and nobody bound is not the next root's.
     expect(document.documentElement.parentNode).toBe(document)
     mount()
+  })
+
+  it("registers the adapter's factory by importing only the register module, so a document read before the entry has Solid elements", async () => {
+    registerNodeFactory(SOLID_ADAPTER, {
+      ...solidNodeFactory,
+      createElement() {
+        throw new Error("the factory the register module replaces")
+      },
+    })
+    try {
+      vi.resetModules()
+      await import("../register.js")
+      const host = await import("../host.js")
+      expect(document.createElement("div")).toBeInstanceOf(host.HostElement)
+      expect(host.isHostElement(document.documentElement)).toBe(true)
+      expect(host.isHostElement(document.body)).toBe(true)
+    } finally {
+      registerNodeFactory(SOLID_ADAPTER, solidNodeFactory)
+    }
   })
 })

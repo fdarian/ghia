@@ -4,6 +4,14 @@ import { RUN_START_MODULE, solid } from "../vite.ts"
 
 // Under vitest every dependency is inlined, and Vite's own server code cannot be evaluated that way.
 vi.mock("vite-plugin-solid", () => ({ default: () => ({ name: "vite-plugin-solid" }) }))
+// Vite's own `createFilter` takes globs; the patterns of these tests are a `dir/**` glob or a file.
+vi.mock("vite", () => ({
+  createFilter: (include: string[] | undefined, exclude: string[] | undefined) => {
+    const matches = (patterns: string[], id: string) =>
+      patterns.some((pattern) => (pattern.endsWith("/**") ? id.startsWith(pattern.slice(0, -2)) : id === pattern))
+    return (id: string) => (include === undefined || matches(include, id)) && !(exclude !== undefined && matches(exclude, id))
+  },
+}))
 vi.mock("ghia", () => ({
   ENVIRONMENT_NAME: "ghia",
   SERVER_ENVIRONMENT_NAME: "server",
@@ -12,12 +20,20 @@ vi.mock("ghia", () => ({
 
 const ENTRY = "/app/main.tsx"
 
-function configure(command: "serve" | "build", mode: string): { runStart: Plugin; resolved: ResolvedConfig } {
-  const plugins = solid()
+let preludeImports: string[]
+
+function configure(
+  command: "serve" | "build",
+  mode: string,
+  options: Parameters<typeof solid>[0] = {},
+  entry = ENTRY
+): { runStart: Plugin; resolved: ResolvedConfig } {
+  preludeImports = []
+  const plugins = solid(options)
   const resolved = {
     command,
     mode,
-    plugins: [{ name: "ghia", api: { entry: ENTRY } }],
+    plugins: [{ name: "ghia", api: { entry, preludeImports } }],
   } as unknown as ResolvedConfig
   const refresh = plugins.find((plugin) => plugin.name === "ghia:solid-refresh")!
   ;(refresh.configResolved as (config: ResolvedConfig) => void)(resolved)
@@ -59,5 +75,33 @@ describe("the run-start module of solid()", () => {
     expect(resolved).toBe(`\0${RUN_START_MODULE}`)
     expect((runStart.load as Function).call({}, resolved)).toBe("delete globalThis.Solid$$\n")
     expect(((configure("build", "production").runStart.resolveId as { handler: Function }).handler).call({}, RUN_START_MODULE)).toBeUndefined()
+  })
+})
+
+describe("the prelude imports of solid()", () => {
+  test("are the run-start module and then the register module in ghia dev, so solid-js loads after the flag reset", () => {
+    configure("serve", "development")
+
+    expect(preludeImports).toEqual([RUN_START_MODULE, "@ghia/solid/register"])
+  })
+
+  test("are the register module alone in a build and under vitest", () => {
+    configure("build", "production")
+    expect(preludeImports).toEqual(["@ghia/solid/register"])
+    configure("serve", "test")
+    expect(preludeImports).toEqual(["@ghia/solid/register"])
+  })
+})
+
+describe("the prelude imports of solid() next to react()", () => {
+  test("are added only when the entry is a file solid() compiles", () => {
+    const options = { include: ["/app/solid/**"] }
+
+    configure("build", "production", options, "/app/solid/main.tsx")
+    expect(preludeImports).toEqual(["@ghia/solid/register"])
+    configure("build", "production", options, "/app/chat.main.tsx")
+    expect(preludeImports).toEqual([])
+    configure("build", "production", { exclude: ["/app/chat.main.tsx"] }, "/app/chat.main.tsx")
+    expect(preludeImports).toEqual([])
   })
 })
