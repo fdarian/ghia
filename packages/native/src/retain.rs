@@ -868,6 +868,15 @@ pub(crate) fn costly(tree: &crate::retained_tree::RetainedTree, element: &crate:
         })
 }
 
+/// What `Retain::can_be_patch_root` makes of an element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatchRootJudgement {
+    No,
+    Yes,
+    /// A root only while nothing runs or sleeps in the window.
+    WhileQuiet,
+}
+
 /// What `Retain::scan_patch_root` finds in a subtree.
 #[derive(Clone, Copy, Default)]
 struct PatchRootScan {
@@ -1365,6 +1374,9 @@ pub(crate) struct Retain {
     /// elements the subtree holds (up to one more than a patch root may), by the revision of the subtree
     /// (`can_be_patch_root`).
     patch_root_scans: FxHashMap<u64, (u64, PatchRootScan)>,
+    /// The elements the last judgement made a patch root only because nothing runs in the window (`Self::can_be_patch_root`): no hover
+    /// that paints and no row of a list holds them, so a run in one ends it as a root.
+    quiet_only_roots: FxHashSet<u64>,
     /// What the style of an element says of whether its hover only paints, which every scan of a subtree asks again
     /// of every element in it.
     hover_scans: crate::style_memo::StyleMemo<bool>,
@@ -1625,6 +1637,7 @@ impl Retain {
             makes_anchors: true,
             makes_box_roots: true,
             patch_root_scans: FxHashMap::default(),
+            quiet_only_roots: FxHashSet::default(),
             hover_scans: Default::default(),
             row: false,
             row_parent_shape: 0,
@@ -1930,6 +1943,7 @@ impl Retain {
         self.woken.retain(|id| tree.elements.contains_key(id));
         self.skipping.retain(|id| tree.elements.contains_key(id));
         self.patch_root_scans.retain(|id, _| tree.elements.contains_key(id));
+        self.quiet_only_roots.retain(|id| tree.elements.contains_key(id));
         self.entry_starts.retain(|id, _| tree.elements.contains_key(id));
     }
 
@@ -2666,26 +2680,57 @@ impl Retain {
         if !self.open || !self.planning || !self.makes_patch_roots {
             return false;
         }
+        let judged = self.judge_patch_root(tree, id, colors, lengths, hides_above, controls);
+        if judged == PatchRootJudgement::WhileQuiet {
+            self.quiet_only_roots.insert(id);
+        } else {
+            self.quiet_only_roots.remove(&id);
+        }
+        judged != PatchRootJudgement::No
+    }
+
+    /// Whether the patch root `id` is one only while nothing runs in the window, and `found` (what a patch of it built) holds a
+    /// run that was not running: the frame built whole after the patch is not quiet, so it records no root there. A root that a
+    /// hover or a row makes is recorded whatever runs in it.
+    pub(crate) fn starts_a_run_in_a_quiet_root(&self, id: u64, found: &[(u64, u8)]) -> bool {
+        self.quiet_only_roots.contains(&id) && found.iter().any(|&(element, bits)| bits != 0 && !self.dynamic.contains_key(&element))
+    }
+
+    fn judge_patch_root(
+        &mut self,
+        tree: &crate::retained_tree::RetainedTree,
+        id: u64,
+        colors: &crate::color::ColorContext,
+        lengths: &crate::css::length::LengthContext,
+        hides_above: bool,
+        controls: &crate::retained_tree::ControlStyles,
+    ) -> PatchRootJudgement {
         let scan = self.scan_patch_root(tree, id, colors, lengths, controls);
         if scan.unfit || scan.size > PATCH_ROOT_MAX_ELEMENTS {
-            return false;
+            return PatchRootJudgement::No;
         }
         let Some(element) = tree.elements.get(&id) else {
-            return false;
+            return PatchRootJudgement::No;
         };
         if crate::layout::stacking::is_virtual_row(tree, element) {
-            return true;
+            return PatchRootJudgement::Yes;
         }
         // The recording refuses a root that holds an excluded element when it is left, after the roots in it were kept from
         // being made: the rows of a scroller would be roots of their own if it did not take the element above them.
         if scan.excludes {
-            return false;
+            return PatchRootJudgement::No;
         }
         let lifts_out = scan.lifts_out || (scan.pseudo_context && (hides_above || self.stacking_run_near(tree, id)));
         if lifts_out || (scan.can_run_a_lift && self.runs_a_lift_in(tree, id)) {
-            return false;
+            return PatchRootJudgement::No;
         }
-        scan.hovers || (self.quiet && !scan.root_below && (self.worth(scan.size, false) || costly(tree, element)))
+        if scan.hovers {
+            PatchRootJudgement::Yes
+        } else if self.quiet && !scan.root_below && (self.worth(scan.size, false) || costly(tree, element)) {
+            PatchRootJudgement::WhileQuiet
+        } else {
+            PatchRootJudgement::No
+        }
     }
 
     /// Whether the element `id` is made the context of what is lifted in it, though its style forms none: a `position` with
@@ -7825,6 +7870,19 @@ mod tests {
         retain.dynamic.insert(4, Dynamic::Transition as u8);
         assert!(retain.runs_outside_rows(&tree, |id| id == 5), "the state is under the shape, the bit on the svg");
         assert!(!retain.runs_outside_rows(&tree, |id| id == 3), "a time that moves elsewhere is no run of the svg");
+    }
+
+    #[test]
+    fn a_run_a_patch_starts_in_a_root_that_is_one_only_while_quiet_is_found() {
+        const TRANSITION: u8 = Dynamic::Transition as u8;
+        let mut retain = Retain::new();
+        retain.dynamic.insert(5, TRANSITION);
+        assert!(!retain.starts_a_run_in_a_quiet_root(3, &[(4, TRANSITION)]), "a root a hover or a row makes keeps its recording under a run");
+        retain.quiet_only_roots.insert(3);
+        assert!(retain.starts_a_run_in_a_quiet_root(3, &[(4, TRANSITION)]));
+        assert!(retain.starts_a_run_in_a_quiet_root(3, &[(4, Dynamic::Animation as u8)]));
+        assert!(!retain.starts_a_run_in_a_quiet_root(3, &[(4, 0)]), "nothing runs in it");
+        assert!(!retain.starts_a_run_in_a_quiet_root(3, &[(5, TRANSITION)]), "a run that went on is no start");
     }
 
     #[test]

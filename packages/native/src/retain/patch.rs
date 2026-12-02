@@ -371,6 +371,13 @@ impl GpuixView {
                     return None;
                 }
             }
+            // A root that is one only because nothing runs in the window (`Retain::can_be_patch_root`) is no root once a run starts in
+            // it: the frame built whole after the patch is not quiet, records nothing there, and has nothing for the verifier to
+            // compare the patch with. A hover root keeps its recording whatever runs in it, so a hover that starts a run is a patch.
+            if patch_root && self.retain.starts_a_run_in_a_quiet_root(id, &unit.dynamic) {
+                self.patch.decline(declining.key("RunInQuietRoot".to_owned()));
+                return None;
+            }
             // A tick that ends the run of an `<svg>` is a frame built whole. The row that holds it is no patch root (a shape's run is not one
             // a patch root may hold), so nothing records it while the run goes on, and the frame after the end records it: a root recorded
             // around the `<svg>` leaves it, a unit, no recording of its own, and the patch of the last tick has none for the verifier to
