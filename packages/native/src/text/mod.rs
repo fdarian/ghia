@@ -45,10 +45,18 @@ pub(crate) fn replace(window: gpui::WindowId, old: &crate::tape::Roots, new: &[c
     inline_hit::replace(window, old, new);
 }
 
+/// A root stays beside what came or left and has another index among its siblings: what it wrote is under the path it has now.
+/// Only a text write holds a path (`write_placed`), so the other registries have what they had; taking the writes of a root out of
+/// each of them to put the same ones back costs more than the walk of the rest of the settle.
+pub(crate) fn renumber(window: gpui::WindowId, old: &crate::tape::Roots, new: &[crate::tape::Live]) {
+    paint::renumber(window, old, new);
+}
+
 /// A frame brought rows in: what they wrote goes where the rows of each of `rows`, in the order of their list, have theirs.
 pub(crate) fn order_by_rows(window: gpui::WindowId, rows: &[crate::tape::Roots]) {
-    paint::order_by_rows(window, rows);
-    inline_hit::order_by_rows(window, rows);
+    let rows = crate::tape::RowIndex::new(rows);
+    paint::order_by_rows(window, &rows);
+    inline_hit::order_by_rows(window, &rows);
 }
 
 #[cfg(feature = "test-support")]
