@@ -17,6 +17,7 @@ import {
   serializeCustomProp,
   applyWrittenInputState,
   attributesOfProps,
+  assignSelectionMember,
   bumpTreeVersion,
   forwardsCustomProp,
   hasLiveRanges,
@@ -189,9 +190,18 @@ function attachTextControlMethods(control: TextControlInstance): void {
   control.setSelectionRange = (start, end, direction) =>
     mounted() ? setTextControlSelectionRange(textHost, start, end, direction) : unmountedSelectionOf(control).setRange(start, end, direction)
   Object.defineProperties(control, {
-    selectionStart: { get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).start },
-    selectionEnd: { get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).end },
-    selectionDirection: { get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).direction },
+    selectionStart: {
+      get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).start,
+      set: (value: unknown) => assignSelectionMember(control, "selectionStart", value),
+    },
+    selectionEnd: {
+      get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).end,
+      set: (value: unknown) => assignSelectionMember(control, "selectionEnd", value),
+    },
+    selectionDirection: {
+      get: () => (mounted() ? readTextControlSelection(textHost) : unmountedSelectionOf(control).read()).direction,
+      set: (value: unknown) => assignSelectionMember(control, "selectionDirection", value),
+    },
   })
 }
 
@@ -378,7 +388,7 @@ export function materialize(node: HostNode): ReturnType<typeof stateFor> {
   state.mounted = true
   if ("elementType" in node && (node.elementType === "input" || node.elementType === "textarea")) {
     // Native holds the selection from here: the one kept in JS while it was released would come back after the next release.
-    unmountedSelections.delete(node)
+    if (state.typeMembersAttached) unmountedSelections.delete(node)
     applyWrittenInputState(node)
   }
 

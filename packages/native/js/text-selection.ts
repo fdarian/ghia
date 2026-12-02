@@ -93,6 +93,31 @@ export function readTextControlSelection(host: TextControlHost): {
   }
 }
 
+/**
+ * What assigning `selectionStart`, `selectionEnd` or `selectionDirection` does in the DOM: one
+ * `setSelectionRange` that keeps the other two. `control` is the element itself, so a mounted
+ * control and one in no window each take the path their own `setSelectionRange` has.
+ */
+export function assignSelectionMember(
+  control: Pick<TextControlSelection, "selectionStart" | "selectionEnd" | "selectionDirection" | "setSelectionRange">,
+  member: "selectionStart" | "selectionEnd" | "selectionDirection",
+  value: unknown
+): void {
+  const start = control.selectionStart
+  const end = control.selectionEnd
+  const direction = control.selectionDirection
+  if (start === null || end === null || direction === null) {
+    throw namedError("InvalidStateError", `${member} does not apply to this control`)
+  }
+  if (member === "selectionDirection") {
+    control.setSelectionRange(start, end, value === "forward" || value === "backward" ? value : "none")
+    return
+  }
+  const offset = Number(value) >>> 0
+  if (member === "selectionStart") control.setSelectionRange(offset, Math.max(offset, end), direction)
+  else control.setSelectionRange(Math.min(start, offset), offset, direction)
+}
+
 /** What the selection of a control that is not mounted needs to know of it. */
 export interface UnmountedTextControl {
   inputType(): unknown

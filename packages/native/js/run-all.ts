@@ -49,7 +49,7 @@ export function runThenAlways<Result>(body: () => Result, after: () => void, mes
 }
 
 function flattened(failure: unknown): unknown[] {
-  return failure instanceof AggregateError ? failure.errors : [failure]
+  return failure instanceof AggregateError ? failure.errors.flatMap(flattened) : [failure]
 }
 
 /**

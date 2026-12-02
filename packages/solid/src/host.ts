@@ -59,6 +59,7 @@ import {
   bindPreRenderDocumentElements,
   takePreRenderDocumentElements,
   unregisterEventHandlers,
+  assignSelectionMember,
   readTextControlSelection,
   UnmountedTextSelection,
   requestFormSubmit,
@@ -293,6 +294,9 @@ function hostDocumentElements(elements: { html: object; head: object; body: obje
 /** `Symbol.for`, so a node built by a second copy of this module is still one. */
 const HOST_NODE = Symbol.for("@ghia/solid/host-node")
 
+/** `Symbol.for` for the same reason as `HOST_NODE`: `mount` may be handed a node a second copy of this module made. */
+const DROP_DETACHED_SELECTION = Symbol.for("@ghia/solid/drop-detached-selection")
+
 export class HostElement extends HTMLElement {
   readonly kind = "element" as const
   readonly [HOST_NODE] = true
@@ -437,6 +441,10 @@ export class HostElement extends HTMLElement {
       : this.unmountedSelection("selectionStart").read().start
   }
 
+  set selectionStart(value: number | null) {
+    assignSelectionMember(this, "selectionStart", value)
+  }
+
   /** `<input>` and `<textarea>` only. */
   get selectionEnd(): number | null {
     return this.mountedControl()
@@ -444,11 +452,19 @@ export class HostElement extends HTMLElement {
       : this.unmountedSelection("selectionEnd").read().end
   }
 
+  set selectionEnd(value: number | null) {
+    assignSelectionMember(this, "selectionEnd", value)
+  }
+
   /** `<input>` and `<textarea>` only. */
   get selectionDirection(): SelectionDirection | null {
     return this.mountedControl()
       ? readTextControlSelection(this.textControl("selectionDirection")).direction
       : this.unmountedSelection("selectionDirection").read().direction
+  }
+
+  set selectionDirection(value: SelectionDirection | null) {
+    assignSelectionMember(this, "selectionDirection", value)
   }
 
   /** `<webview>` only. See `WebviewMethods`. */
@@ -535,7 +551,7 @@ export class HostElement extends HTMLElement {
     return this.root !== null && this.mounted
   }
 
-  dropDetachedSelection(): void {
+  [DROP_DETACHED_SELECTION](): void {
     this.detachedSelection = undefined
   }
 
@@ -1087,7 +1103,7 @@ function mount(root: HostRoot, node: HostNode): void {
   node.mounted = true
   if (node.kind === "element") {
     // Native holds the selection from here: the one kept in JS while it was released would come back after the next release.
-    node.dropDetachedSelection()
+    node[DROP_DETACHED_SELECTION]()
     root.elements.set(node.nativeId, node)
   }
   root.mutations.createElement(node.nativeId, node.kind === "text" ? "#text" : node.elementType)

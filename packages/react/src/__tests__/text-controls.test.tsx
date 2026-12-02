@@ -131,6 +131,27 @@ describeNative("text control selection", () => {
     expect([input.selectionStart, input.selectionEnd]).toEqual([0, 2])
   })
 
+  it("takes selectionStart, selectionEnd and selectionDirection as setSelectionRange does, keeping the other two", () => {
+    let input
+    testRoot.render(<Field initial="hello" onRef={(el) => (input = el)} />)
+
+    input.setSelectionRange(1, 3, "backward")
+    input.selectionStart = 2
+    expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([2, 3, "backward"])
+    input.selectionStart = 4
+    expect([input.selectionStart, input.selectionEnd]).toEqual([4, 4])
+    input.setSelectionRange(3, 4, "backward")
+    input.selectionEnd = 5
+    expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([3, 5, "backward"])
+    input.selectionEnd = 1
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1])
+    input.setSelectionRange(1, 3)
+    input.selectionDirection = "forward"
+    expect(input.selectionDirection).toBe("forward")
+    input.selectionDirection = "sideways"
+    expect(input.selectionDirection).toBe("none")
+  })
+
   it("counts offsets in UTF-16 code units", () => {
     let input
     testRoot.render(<Field initial={"a\u{1F600}b"} onRef={(el) => (input = el)} />)

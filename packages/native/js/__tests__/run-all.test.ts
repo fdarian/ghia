@@ -146,6 +146,22 @@ describe("throwThenAlways", () => {
     expect((caught as AggregateError).errors).toEqual([original, inner, a, b])
   })
 
+  it("flattens AggregateErrors nested more than one level", () => {
+    const original = new Error("original")
+    const a = new Error("a")
+    const b = new Error("b")
+    const c = new Error("c")
+    let caught: unknown
+    try {
+      throwThenAlways(new AggregateError([original, new AggregateError([a, new AggregateError([b], "deep")], "mid")], "original"), () => {
+        throw new AggregateError([new AggregateError([c], "mid")], "releasing failed")
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect((caught as AggregateError).errors).toEqual([original, a, b, c])
+  })
+
   it("names a thrown value that is not an Error by its text", () => {
     let caught: unknown
     try {

@@ -33,6 +33,32 @@ describe.skipIf(!hasNativeTestRenderer)("an element in no window", () => {
     expect([kept.input.selectionStart, kept.input.selectionEnd, kept.input.selectionDirection]).toEqual([1, 3, "backward"])
   })
 
+  it("takes writes to selectionStart, selectionEnd and selectionDirection", () => {
+    const kept = keepPastUnmount()
+
+    kept.input.setSelectionRange(1, 3, "backward")
+    kept.input.selectionStart = 2
+    expect([kept.input.selectionStart, kept.input.selectionEnd, kept.input.selectionDirection]).toEqual([2, 3, "backward"])
+    kept.input.selectionEnd = 4
+    expect([kept.input.selectionStart, kept.input.selectionEnd]).toEqual([2, 4])
+    kept.input.selectionStart = 5
+    expect([kept.input.selectionStart, kept.input.selectionEnd]).toEqual([5, 5])
+    kept.input.selectionDirection = "forward"
+    expect(kept.input.selectionDirection).toBe("forward")
+  })
+
+  it("takes writes to the selection of an input document.createElement made", () => {
+    const input = document.createElement("input")
+    input.value = "hello"
+    input.selectionStart = 1
+    input.selectionEnd = 3
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3])
+    input.selectionDirection = "backward"
+    expect(input.selectionDirection).toBe("backward")
+    input.type = "number"
+    expect(() => (input.selectionStart = 0)).toThrow(expect.objectContaining({ name: "InvalidStateError" }))
+  })
+
   it("has no animations and no pointer capture", () => {
     const kept = keepPastUnmount()
 
