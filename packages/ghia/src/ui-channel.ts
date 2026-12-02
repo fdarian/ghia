@@ -1,7 +1,5 @@
-import { createServerHotChannel, type HotChannel, type HotPayload } from "vite"
+import { createServerHotChannel, type HotChannel, type PrunePayload } from "vite"
 import type { FullReloadPayload } from "./reload.js"
-
-export type PrunePayload = Extract<HotPayload, { type: "prune" }>
 
 export interface UiHotChannel extends HotChannel {
   /** Receives the `full-reload` payloads instead of the runner. Without it the runner's own handling applies. */
