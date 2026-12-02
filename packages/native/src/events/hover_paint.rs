@@ -445,8 +445,13 @@ fn differs_by_paint_only(off: &StyleDesc, on: &StyleDesc, held: bool) -> bool {
     probe.outline_color = on.outline_color.clone();
     probe.outline = on.outline.clone();
     probe.text_decoration_color = on.text_decoration_color.clone();
+    copy_borders(&mut probe, on);
+    probe == *on
+}
+
+fn copy_borders(probe: &mut StyleDesc, from: &StyleDesc) {
     macro_rules! copy_borders {
-        ($($field:ident),+) => { $(probe.$field = on.$field.clone();)+ };
+        ($($field:ident),+) => { $(probe.$field = from.$field.clone();)+ };
     }
     copy_borders!(
         border, border_block, border_inline, border_top, border_right, border_bottom, border_left, border_color,
@@ -454,7 +459,34 @@ fn differs_by_paint_only(off: &StyleDesc, on: &StyleDesc, held: bool) -> bool {
         border_top_width, border_right_width, border_bottom_width, border_left_width, border_style,
         border_top_style, border_right_style, border_bottom_style, border_left_style
     );
-    probe == *on
+}
+
+/// Whether `on` has other borders than `off`, in any spelling and for any part of one: a colour, a width, a style, or a
+/// declaration a `var()` holds as text.
+fn borders_differ(off: &StyleDesc, on: &StyleDesc) -> bool {
+    fn held(style: &StyleDesc) -> Vec<&crate::css::var_substitution::VarDeclaration> {
+        style.var_declarations.as_deref().unwrap_or_default().iter().filter(|held| held.key().starts_with("border")).collect()
+    }
+    let mut probe = off.clone();
+    copy_borders(&mut probe, on);
+    probe != *off || held(off) != held(on)
+}
+
+/// Whether the hover (`states`) of the element `id` gives it other borders, and the element is a part of a table with
+/// collapsed borders. The table paints those, over its cells, so a patch that builds the part again does not repaint them:
+/// the hover is a frame built whole, which builds the table with the colours its parts are painted with.
+pub(crate) fn hover_restyles_collapsed_borders(tree: &RetainedTree, id: u64, style: &StyleDesc, states: PointerStates) -> bool {
+    tree.resolved.borrow().borders_of(id).is_some()
+        && borders_differ(&resolve_pointer_states(style, PointerStates::default()), &resolve_pointer_states(style, states))
+}
+
+/// [`hover_restyles_collapsed_borders`] for a commit that restyles the element `id` from `old` to `new`, in the states
+/// either declares.
+pub(crate) fn restyle_changes_collapsed_borders(tree: &RetainedTree, id: u64, old: &StyleDesc, new: &StyleDesc) -> bool {
+    tree.resolved.borrow().borders_of(id).is_some()
+        && declared_states(old, new)
+            .into_iter()
+            .any(|states| borders_differ(&resolve_pointer_states(old, states), &resolve_pointer_states(new, states)))
 }
 
 /// A value below 1 makes the element a layer of its own, so crossing 1 changes what is painted

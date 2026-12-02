@@ -10,7 +10,7 @@
 //! a sign.
 
 use super::Exclusion;
-use crate::retained_tree::{RetainedElement, RetainedTree};
+use crate::retained_tree::RetainedElement;
 use crate::style::StyleDesc;
 
 /// A set of [`Exclusion`]s.
@@ -33,7 +33,7 @@ impl Reasons {
     #[cfg(feature = "test-support")]
     pub(crate) fn covered(self) -> Self {
         let mut uncovered = Self::default();
-        for reason in [Exclusion::CustomElement, Exclusion::Svg, Exclusion::CollapsedTable] {
+        for reason in [Exclusion::CustomElement, Exclusion::Svg] {
             uncovered.insert(reason);
         }
         Self(self.0 & !uncovered.0)
@@ -69,20 +69,17 @@ impl Exclusion {
     /// Not here, because no declared fact gives it: an `<svg>` or a custom element (whether either is excluded is what its
     /// instance says after it is rendered, `CustomElement::retain_state`, an `<svg>` not yet rasterised), the part of a
     /// virtual list that reports `onVisibleRange` (a queued scroll), and what is inside an `anchored` element, a
-    /// `highlight` or a collapsed table (the build excludes those on entry, from what the element inherits). The parts of a
-    /// collapsed table are excluded from a root that holds the table but not the table itself, so it is the element that
-    /// declares `border-collapse: collapse` and has a child; a table inside one that does is excluded as a part, and the
-    /// root it is in is refused for that, as it was.
+    /// `highlight` (the build excludes it on entry, from what the element inherits).
     ///
     /// Where the build decides from a style that motion or a focus variant folded (`position`, `lays_out_unstably`: a
     /// natural width a motion asks for), this reads the style the element declares. A scroller is only excluded where the
     /// build has a scroll handle for it, which is a host element that is not `display: contents`.
-    pub(crate) fn declared(tree: &RetainedTree, element: &RetainedElement) -> Option<Self> {
-        Self::declared_in(tree, element, element.style.as_deref()).first()
+    pub(crate) fn declared(element: &RetainedElement) -> Option<Self> {
+        Self::declared_in(element, element.style.as_deref()).first()
     }
 
     /// [`Exclusion::declared`] for all of them, and for the style the element is built in.
-    pub(crate) fn declared_in(tree: &RetainedTree, element: &RetainedElement, style: Option<&StyleDesc>) -> Reasons {
+    pub(crate) fn declared_in(element: &RetainedElement, style: Option<&StyleDesc>) -> Reasons {
         let mut reasons = Reasons::default();
         let props = element.custom_props();
         if props.contains_key("highlight") {
@@ -119,10 +116,6 @@ impl Exclusion {
                 reasons.insert(Self::PaintReporter);
             }
         }
-        let collapses = style.border_collapse == Some(crate::css::table::BorderCollapse::Collapse);
-        if collapses && !crate::layout::generated::layout_children(tree, element).is_empty() {
-            reasons.insert(Self::CollapsedTable);
-        }
         reasons
     }
 }
@@ -135,9 +128,9 @@ impl super::Retain {
     /// the declared facts of every element built.
     ///
     /// Compared on the style the element was built in, so a motion or a focus variant that folds a style does not count. The
-    /// reasons that need what a build makes (a custom element, an `<svg>`, a collapsed table's parts) are not compared, and a
+    /// reasons that need what a build makes (a custom element, an `<svg>`) are not compared, and a
     /// virtual list's `onVisibleRange` reporter is not declared.
-    pub(crate) fn check_declared(&mut self, tree: &RetainedTree, element: &RetainedElement, style: Option<&StyleDesc>) {
+    pub(crate) fn check_declared(&mut self, element: &RetainedElement, style: Option<&StyleDesc>) {
         if !self.declared_guard {
             return;
         }
@@ -148,7 +141,7 @@ impl super::Retain {
         if element.element_type == "virtual-list" {
             built.remove(Exclusion::PaintReporter);
         }
-        let declared = Exclusion::declared_in(tree, element, style).covered();
+        let declared = Exclusion::declared_in(element, style).covered();
         if built != declared {
             crate::perf_counters::declared_mismatch();
             eprintln!("[retain] element {} was excluded for {built:?} and is declared to be for {declared:?}", element.id);

@@ -3,7 +3,7 @@
  * The rows and row groups of a table with `border-collapse: separate` are retained roots and hover patch roots: a `tr:hover` background
  * is a patched frame and a whole frame replays the rows that did not change. A row's box is written by the table pass from its
  * siblings, so a row is never a box root or an anchor: a cell that grows moves the rows after it, and what a frame shows (pictures,
- * boxes) is what a build without retention, or without patching, shows. A table with collapsed borders is excluded (`CollapsedTable`).
+ * boxes) is what a build without retention, or without patching, shows. A table with collapsed borders is in `table-collapsed-retain.test.tsx`.
  */
 
 import fs from "fs"
@@ -44,7 +44,6 @@ type Scene = {
   groups?: boolean
   transition?: boolean
   scroller?: boolean
-  collapse?: boolean
 }
 
 const refs: Record<number, HTMLElement> = {}
@@ -69,10 +68,9 @@ function Row(props: { row: number; scene: Scene }) {
 }
 
 function Table({ scene }: { scene: Scene }) {
-  const style = scene.collapse ? { borderCollapse: "collapse" } : undefined
   const body = scene.rows.map((row) => <Row key={row} row={row} scene={scene} />)
   return (
-    <table style={style} testId="table">
+    <table testId="table">
       {scene.groups ? (
         <>
           <thead>
@@ -468,14 +466,5 @@ describeNative("table rows are retained roots", { timeout: TIMEOUT }, () => {
     })
     for (const name of ["wheel 0", "wheel 1", "wheel 2"]) expect(on.counts[name].translated, `${name} ${on.counts[name].reasons}`).toBe(1)
     for (const name of ["hover", "hover next"]) expect(on.counts[name].patched, `${name} ${on.counts[name].reasons}`).toBe(1)
-  })
-
-  unverified("a table with collapsed borders is built whole", () => {
-    const collapsed: Scene = { ...scene, collapse: true }
-    const on = play(collapsed, ON, (root, record) => {
-      const renderer = root.renderer
-      for (let row = 3; row < 6; row++) record(`hover ${row}`, () => move(renderer, center(row)))
-    })
-    for (const [name, count] of Object.entries(on.counts)) expect(count.patched, name).toBe(0)
   })
 })

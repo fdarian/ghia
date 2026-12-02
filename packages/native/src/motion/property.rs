@@ -1062,6 +1062,11 @@ impl AnimProp {
             )
     }
 
+    /// The colour of a side of the border.
+    pub(super) fn is_border_colour(self) -> bool {
+        matches!(self, Self::BorderTopColor | Self::BorderRightColor | Self::BorderBottomColor | Self::BorderLeftColor)
+    }
+
     /// Motion's transform keys, which no CSS property carries the name of.
     pub(super) fn is_motion_only(self) -> bool {
         matches!(

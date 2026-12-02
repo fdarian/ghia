@@ -1392,7 +1392,7 @@ impl TestGpuixRenderer {
 
     /// Counts as if the exclusions named here were lifted, to see which are worth lifting first:
     /// `paint-reporter`, `highlight`, `custom-element`, `svg`, `virtual-list`,
-    /// `collapsed-table`, `display-contents`, `anchored`, `sticky`, `fixed`, `scroller`,
+    /// `display-contents`, `anchored`, `sticky`, `fixed`, `scroller`,
     /// `layout-animation`, `unstable-layout`. Nothing is reused.
     #[napi]
     pub fn set_retain_lift(&self, names: Vec<String>) -> Result<()> {

@@ -163,6 +163,8 @@ pub(crate) struct ResolvedStyles {
     /// The borders a part of a table with collapsed borders was painted with, which the table reads
     /// to share the edges between its parts. See [`Self::record_borders`].
     borders: FxHashMap<u64, [crate::css::border::SideBorder; 4]>,
+    /// What the tables with collapsed borders resolved when they were last built.
+    pub(crate) collapsed: crate::layout::table::Collapsed,
     /// How many entries are `absolute` or `fixed`: a clip above them may not reach them.
     escaping: usize,
 }
@@ -176,6 +178,7 @@ impl ResolvedStyles {
 
     pub(crate) fn forget(&mut self, id: u64) {
         self.borders.remove(&id);
+        self.collapsed.forget(id);
         if let Some(before) = self.by_element.remove(&id) {
             self.escaping -= usize::from(before.escapes());
         }
@@ -191,6 +194,13 @@ impl ResolvedStyles {
 
     pub(crate) fn borders_of(&self, id: u64) -> Option<[crate::css::border::SideBorder; 4]> {
         self.borders.get(&id).copied()
+    }
+
+    /// Gives the table `key` the colours its parts were painted with, once they are built.
+    pub(crate) fn repaint_collapsed(&mut self, key: crate::layout::table_grid::BoxKey) {
+        if let Some(borders) = self.collapsed.recolored(key, &|id| self.borders_of(id)) {
+            self.collapsed.set_borders(key, borders);
+        }
     }
 
     fn get(&self, id: u64) -> Option<Resolved> {

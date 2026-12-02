@@ -1108,6 +1108,11 @@ impl MotionState {
             })
     }
 
+    /// Whether the description animates the colour of a border, which moves or rests.
+    pub(crate) fn animates_border_colour(&self) -> bool {
+        self.tracks.keys().any(|key| matches!(key, PropKey::Style(prop) if prop.is_border_colour()))
+    }
+
     /// Whether the `opacity` track is moving at `now`: an animation of the opacity is current.
     pub(crate) fn animates_opacity(&self, now: Instant) -> bool {
         self.valid

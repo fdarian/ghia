@@ -2057,6 +2057,17 @@ impl CssTransitions {
         }
     }
 
+    /// Whether a transition of the colour of a border is running on `id`.
+    pub(crate) fn animates_border_colour(&self, id: u64) -> bool {
+        self.states.get(&id).is_some_and(|state| {
+            state
+                .running
+                .keys()
+                .chain(state.disowned.iter().map(|(key, _)| key))
+                .any(|key| matches!(key, PropKey::Style(prop) if prop.is_border_colour()))
+        })
+    }
+
     /// Whether every transition running on `id` is on a property that only changes what it paints.
     pub(crate) fn paints_only(&self, id: u64) -> bool {
         self.states.get(&id).is_none_or(|state| {

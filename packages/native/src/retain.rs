@@ -196,8 +196,6 @@ pub(crate) enum Exclusion {
     /// The list and the boxes around it are built by every frame, so no recording holds a list. Its
     /// rows are roots of their own, built in sessions of theirs (`Retain::begin_row`).
     VirtualList,
-    /// Inside a table with collapsed borders, which the table paints over its cells.
-    CollapsedTable,
     DisplayContents,
     Anchored,
     Sticky,
@@ -215,13 +213,12 @@ pub(crate) enum Exclusion {
 }
 
 impl Exclusion {
-    const ALL: [Exclusion; 13] = [
+    const ALL: [Exclusion; 12] = [
         Self::PaintReporter,
         Self::Highlight,
         Self::CustomElement,
         Self::Svg,
         Self::VirtualList,
-        Self::CollapsedTable,
         Self::DisplayContents,
         Self::Anchored,
         Self::Sticky,
@@ -249,7 +246,6 @@ impl Exclusion {
             Self::CustomElement => "custom-element",
             Self::Svg => "svg",
             Self::VirtualList => "virtual-list",
-            Self::CollapsedTable => "collapsed-table",
             Self::DisplayContents => "display-contents",
             Self::Anchored => "anchored",
             Self::Sticky => "sticky",
@@ -476,8 +472,7 @@ struct Record {
     /// The selection the element was built under. The frame that finds a new selection builds
     /// only the elements it visits, so one it did not (under `display: none`) is still of the old.
     selection: u64,
-    /// Nothing in the subtree is excluded but for the parts of a collapsed table, which the table
-    /// the element is paints itself: `eligible`, or that.
+    /// Nothing in the subtree is excluded: `eligible`.
     unit_eligible: bool,
     /// What runs where a unit of the element would be rebuilt, see [`Motion`].
     motion: Motion,
@@ -526,8 +521,7 @@ impl Refusal {
     }
 }
 
-/// The motion a unit would repaint: what runs on the element, or for a table with collapsed
-/// borders on the element and its parts, which it paints the borders of.
+/// The motion a unit would repaint: what runs on the element.
 #[derive(Clone, Copy, Default)]
 struct Motion {
     /// `Vol::dynamic` of the elements, or-ed.
@@ -745,8 +739,6 @@ struct Node {
     effects_end: usize,
     skipped: Option<Skipped>,
     paints_only: bool,
-    /// The element is a table with collapsed borders, which paints the borders of its parts.
-    collapsed_table: bool,
     /// Whether gpui was handed the element to record when it was left, and the overscan it was
     /// recorded with (`Recording::overscan`).
     wrapped: Option<Option<gpui::Pixels>>,
@@ -1447,6 +1439,9 @@ pub(crate) struct Retain {
     /// [`RetainedElement::is_built_by_ancestor`]) would stay here for good, and its ancestors
     /// with it, since the spine is the upward closure of this set and what changed.
     unbuilt: FxHashSet<u64>,
+    /// The tables with collapsed borders that built a part with other borders than the ones they resolved with: the pass
+    /// that follows resolves them again, so it builds them (`Retain::borders_unsettled`).
+    unsettled: FxHashSet<u64>,
     summary: Summary,
     /// The element `exit` left was built absent, until `take_exited_absent`.
     exited_absent: bool,
@@ -1484,9 +1479,8 @@ pub(crate) struct Entry<'a> {
     /// below it is made from it, and nothing above the element has it.
     pub container: Option<u64>,
     /// Whether the element has a layout result of its own for a retained element to be laid out as: a table row or row
-    /// group has one (the table pass writes it, and each paints its own background), except in a table with collapsed
-    /// borders (`Exclusion::CollapsedTable`); a table column or column group paints nothing and has none that anything
-    /// replays.
+    /// group has one (the table pass writes it, and each paints its own background), a table column or column group
+    /// paints nothing and has none that anything replays.
     pub boxed: bool,
     /// The key of a subtree that was deferred, which the frame that deferred it computed.
     pub prekeyed: Option<EnterKey>,
@@ -1668,6 +1662,7 @@ impl Retain {
             seen: Seen::default(),
             deltas: Deltas::default(),
             unbuilt: FxHashSet::default(),
+            unsettled: FxHashSet::default(),
             summary: Summary::default(),
             exited_absent: false,
             mismatches: Vec::new(),
@@ -1934,6 +1929,7 @@ impl Retain {
         self.dynamic.retain(|id, _| tree.elements.contains_key(id));
         self.patch_started.retain(|id| tree.elements.contains_key(id));
         self.unbuilt.retain(|id| tree.elements.contains_key(id));
+        self.unsettled.retain(|id| tree.elements.contains_key(id));
         let moves = &mut self.moves;
         self.dormant.retain(|id, _| {
             let exists = tree.elements.contains_key(id);
@@ -2198,6 +2194,7 @@ impl Retain {
         changed.extend(&sources.commanded);
         changed.extend(&sources.relevance);
         changed.extend(dynamic);
+        changed.extend(std::mem::take(&mut self.unsettled));
 
         seen.known = true;
         seen.hovered = sources.hovered.to_vec();
@@ -2603,11 +2600,9 @@ impl Retain {
         // Children come after their parent, as in `finish_session`.
         let mut lifts = vec![false; size];
         let mut escapes = vec![false; size];
-        let parts_of_unit = self.nodes[first].collapsed_table;
         for index in (0..size).rev() {
             let node = &self.nodes[first + index];
-            let excluded = node.exclusion.is_some_and(|reason| index == 0 || !parts_of_unit || reason != Exclusion::CollapsedTable);
-            if excluded || node.skipped.is_some() || node.vol.scroll != 0 {
+            if node.exclusion.is_some() || node.skipped.is_some() || node.vol.scroll != 0 {
                 return None;
             }
             let lifts_below = !node.forms_context && lifts[index];
@@ -2873,7 +2868,7 @@ impl Retain {
         // `content-visibility` skips is not left out for the same reason: whether it is skipped is the relevance of the
         // moment, not a revision.
         let hidden = crate::layout::box_generation::declares_display_none(element);
-        let mut excludes = !hidden && Exclusion::declared(tree, element).is_some();
+        let mut excludes = !hidden && Exclusion::declared(element).is_some();
         let mut z_escapes_below = false;
         let mut z_escapes_as_item_below = false;
         let holds_items = crate::layout::stacking::is_flex_or_grid_container(tree, element);
@@ -3652,8 +3647,6 @@ impl Retain {
             self.unless_lifted(Exclusion::Anchored)
         } else if entry.inherited.highlight.is_some() {
             self.unless_lifted(Exclusion::Highlight)
-        } else if entry.inherited.table.collapse {
-            self.unless_lifted(Exclusion::CollapsedTable)
         } else {
             None
         };
@@ -3687,7 +3680,6 @@ impl Retain {
             effects_end: 0,
             skipped: None,
             paints_only: false,
-            collapsed_table: false,
             wrapped: None,
             forced_host: false,
             watches_relevance: false,
@@ -4095,10 +4087,7 @@ impl Retain {
         Some(&mut self.nodes[at as usize])
     }
 
-    /// The first reason wins: it is the one the element is counted under. The parts of a collapsed
-    /// table are excluded on entry for every element below the table, which says nothing of
-    /// the others: a reason found in the build replaces it, so that a unit that is the table can
-    /// tell the parts the table paints from what is excluded for another reason.
+    /// The first reason wins: it is the one the element is counted under.
     pub(crate) fn exclude(&mut self, reason: Exclusion) {
         #[cfg(feature = "test-support")]
         if let Some(node) = self.top() {
@@ -4106,9 +4095,43 @@ impl Retain {
         }
         let Some(reason) = self.unless_lifted(reason) else { return };
         if let Some(node) = self.top() {
-            match node.exclusion {
-                Some(first) if first != Exclusion::CollapsedTable => {}
-                _ => node.exclusion = Some(reason),
+            node.exclusion.get_or_insert(reason);
+        }
+    }
+
+    /// The table `table` built a part with other borders than the ones it resolved with (`settle_collapsed_borders`), and a
+    /// pass is asked for: that pass resolves its edges again, so the table is built in it.
+    pub(crate) fn borders_unsettled(&mut self, table: u64) {
+        self.unsettled.insert(table);
+    }
+
+    /// The parts `ids` of a table are laid out with other widths than the pass that follows gives them, and the frame in
+    /// which that was found has replayed some: no record of a part says what it is built from now (a verified frame builds the
+    /// frame again, and compares what it built with the records), so the records go and the pass that follows builds them.
+    pub(crate) fn borders_stale(&mut self, ids: &[u64]) {
+        for id in ids {
+            self.records.remove(id);
+        }
+    }
+
+    /// The table being built gave the parts `ids` other border widths than the ones they were laid out with. A part the
+    /// frame replays keeps those of the build that made it, so these are changed like any element the frame found different:
+    /// they and the roots above them (up to the table) are built.
+    pub(crate) fn borders_moved(&mut self, tree: &crate::retained_tree::RetainedTree, ids: &[u64]) {
+        if !self.open || !self.planning || self.unit.is_some() || self.patch_root_unit.is_some() {
+            return;
+        }
+        for &id in ids {
+            let mut at = Some(id);
+            while let Some(id) = at {
+                if !self.deltas.spine.insert(id) {
+                    break;
+                }
+                let element = tree.elements.get(&id);
+                if element.is_some_and(|element| !element.is_built_by_ancestor(tree)) {
+                    self.unbuilt.insert(id);
+                }
+                at = element.and_then(|element| element.parent);
             }
         }
     }
@@ -4179,15 +4202,6 @@ impl Retain {
     pub(crate) fn show_content(&mut self, id: u64) {
         if !self.skipping.is_empty() {
             self.skipping.remove(&id);
-        }
-    }
-
-    /// The element being built is a table with collapsed borders, or holds an anonymous table with
-    /// them (no element is that table: the element around its parts is). A unit that is that element
-    /// builds the parts again with it, since it is the table that paints their borders.
-    pub(crate) fn collapsed_table(&mut self) {
-        if let Some(node) = self.top() {
-            node.collapsed_table = true;
         }
     }
 
@@ -4360,29 +4374,6 @@ impl Retain {
         }
     }
 
-    /// Whether the build of the node `at` can be a unit if nothing else is against it, and the motion
-    /// that would be repainted. A table with collapsed borders paints the borders of its parts, so
-    /// the parts of the table are excluded from everything but a unit that is the table, and the motion
-    /// that repaints them is the motion of the table and what is in it.
-    fn unit_facts(&self, at: usize, eligible: bool, escaped: bool) -> (bool, Motion) {
-        let node = &self.nodes[at];
-        let own = Motion { dynamic: node.vol.dynamic, paints_only: node.paints_only };
-        if !node.collapsed_table || node.skipped.is_some() {
-            return (eligible, own);
-        }
-        let inside = &self.nodes[at + 1..node.end as usize];
-        let only_parts = node.exclusion.is_none()
-            && !escaped
-            && inside.iter().all(|inner| inner.exclusion.is_none_or(|reason| reason == Exclusion::CollapsedTable));
-        // An element with nothing running on it says nothing about whether it paints only.
-        let start = Motion { paints_only: own.paints_only || own.dynamic == 0, ..own };
-        let motion = inside.iter().fold(start, |motion, inner| Motion {
-            dynamic: motion.dynamic | inner.vol.dynamic,
-            paints_only: motion.paints_only && (inner.vol.dynamic == 0 || inner.paints_only),
-        });
-        (eligible || only_parts, motion)
-    }
-
     /// Why the node `at`, which something runs on, is no unit, in the order `begin_unit` and `end_unit`
     /// refuse: what they judge of the build is judged here of the same facts.
     fn refusal(&self, at: usize, own: Below, escaped: bool, unit_eligible: bool, motion: Motion) -> Option<Refusal> {
@@ -4392,15 +4383,7 @@ impl Retain {
             return Some(Refusal::LayoutAnimation);
         }
         if !unit_eligible {
-            // The parts of a collapsed table are excluded for the table to paint over: what is.
-            let below = if node.collapsed_table {
-                self.nodes[at + 1..node.end as usize]
-                    .iter()
-                    .find_map(|inner| inner.exclusion.filter(|kind| *kind != Exclusion::CollapsedTable))
-            } else {
-                own.excluded
-            };
-            return Some(match (node.exclusion, below) {
+            return Some(match (node.exclusion, own.excluded) {
                 (Some(kind), _) => Refusal::Excluded(kind),
                 (None, Some(kind)) => Refusal::ExcludedBelow(kind),
                 (None, None) => {
@@ -4418,20 +4401,6 @@ impl Retain {
         }
         if self.nodes[at..node.end as usize].iter().any(|inner| inner.vol.scroll != 0) {
             return Some(Refusal::Scrolls);
-        }
-        None
-    }
-
-    /// Why the part of a collapsed table at `at` is no unit: the table is the unit of what runs on
-    /// its parts, so it is the table's reason.
-    fn table_refusal(&self, at: usize) -> Option<Refusal> {
-        let mut up = self.nodes[at].parent;
-        while up != NO_PARENT {
-            let table = &self.nodes[up as usize];
-            if table.collapsed_table {
-                return self.records.get(&table.id).and_then(|record| record.refusal);
-            }
-            up = table.parent;
         }
         None
     }
@@ -4560,10 +4529,9 @@ impl Retain {
                 self.dynamic.remove(&node.id);
             }
             let (epoch, token, holes) = (own.epoch, own.token, own.holes);
-            let (unit_eligible, motion) = self.unit_facts(at, unit_clear, escaped_below);
-            let refusal = if node.exclusion == Some(Exclusion::CollapsedTable) {
-                self.table_refusal(at)
-            } else if motion.dynamic & Dynamic::OWN != 0 {
+            let unit_eligible = unit_clear;
+            let motion = Motion { dynamic: node.vol.dynamic, paints_only: node.paints_only };
+            let refusal = if motion.dynamic & Dynamic::OWN != 0 {
                 self.refusal(at, own, escaped_below, unit_eligible, motion)
             } else {
                 None
@@ -7510,25 +7478,6 @@ mod tests {
     }
 
     impl Units {
-        /// The page with 2 a table with collapsed borders, which 3 (a row) and 4 are the parts of; `row` is
-        /// what runs on the row, `cell` what 4 notes (an exclusion, for instance).
-        fn table(&mut self, row: Option<bool>, cell: impl Fn(&mut Retain)) {
-            self.frame(&[], false, |page| {
-                page.element(1, None, |page| {
-                    page.element(2, None, |page| {
-                        page.retain.collapsed_table();
-                        page.inherited.table.collapse = true;
-                        page.element(3, row, |_| {});
-                        page.element(4, None, |page| cell(&mut page.retain));
-                        page.inherited.table.collapse = false;
-                    });
-                    page.leaf(5);
-                });
-            });
-        }
-    }
-
-    impl Units {
         /// The frame of a page in which 2 is a virtual list (beside 5, or inside it when `nested`), and
         /// the shape its rows are keyed with.
         fn list_frame(&mut self, nested: bool) -> u64 {
@@ -8367,48 +8316,6 @@ mod tests {
         page.retain.finish_row();
     }
 
-    #[test]
-    fn a_table_with_collapsed_borders_is_the_unit_of_the_paint_only_animation_of_its_parts() {
-        let mut page = Units::new();
-        page.table(Some(true), |_| {});
-        assert_eq!(page.ids(), Vec::<u64>::new(), "a unit is made once a build found something running");
-        page.table(Some(true), |_| {});
-        assert_eq!(page.ids(), vec![2], "the table, not the row that runs it");
-        assert_eq!(page.preview(&[], false), Ok(vec![2]));
-        page.table(Some(true), |_| {});
-        assert_eq!(page.ids(), vec![2]);
-
-        // The frame that finds it over is still built as the unit, and the one after as none.
-        page.table(None, |_| {});
-        assert_eq!(page.ids(), vec![2]);
-        page.table(None, |_| {});
-        assert_eq!(page.ids(), Vec::<u64>::new(), "nothing runs in the table any more");
-    }
-
-    #[test]
-    fn a_table_with_collapsed_borders_is_no_unit_when_a_part_moves_what_it_lays_out() {
-        let mut page = Units::new();
-        page.table(Some(false), |_| {});
-        page.table(Some(false), |_| {});
-        assert_eq!(page.ids(), Vec::<u64>::new());
-        assert_eq!(page.preview(&[], false), Err(Unpatchable::Refused(Refusal::LayoutAnimation)));
-    }
-
-    #[test]
-    fn a_table_with_collapsed_borders_is_no_unit_when_a_part_is_excluded_for_another_reason() {
-        for (what, exclude) in [("a scroller", Exclusion::Scroller), ("a code block", Exclusion::CustomElement)] {
-            let mut page = Units::new();
-            page.table(Some(true), |retain| retain.exclude(exclude));
-            page.table(Some(true), |retain| retain.exclude(exclude));
-            assert_eq!(page.ids(), Vec::<u64>::new(), "{what} in a part");
-        }
-        // The parts of the table are no reason for the elements around it to be retained.
-        let mut page = Units::new();
-        page.table(None, |_| {});
-        assert_eq!(page.retain.records.get(&2).map(|record| record.eligible), Some(false));
-        assert_eq!(page.retain.records.get(&1).map(|record| record.eligible), Some(false));
-    }
-
     /// `1 > 2 > (3, 4)` with the styles `styles` gives, as a patch root scan sees it from the root 2.
     fn scan_of(styles: [(u64, crate::style::StyleDesc); 3]) -> PatchRootScan {
         scan_from(2, styles)
@@ -8448,11 +8355,9 @@ mod tests {
             assert!(excludes(&[(3, json)]), "{what} below");
             assert!(excludes(&[(2, json)]), "{what} as the root itself");
         }
-        // The table itself is no part of it: what it holds is, and a table with no part holds nothing.
-        let collapse = r#"{"borderCollapse":"collapse"}"#;
-        assert!(excludes(&[(2, collapse)]), "a collapsed table with parts");
-        assert!(!excludes(&[(3, collapse)]), "a collapsed table with none");
-        assert!(!excludes(&[(2, r#"{"borderCollapse":"separate"}"#)]));
+        for border_collapse in ["collapse", "separate"] {
+            assert!(!excludes(&[(2, &format!(r#"{{"borderCollapse":"{border_collapse}"}}"#))]), "{border_collapse}");
+        }
         for (what, json) in [
             ("a clipped box that is not scrolled", r#"{"overflow":"hidden"}"#),
             ("a relative box", r#"{"position":"relative"}"#),
@@ -8501,7 +8406,7 @@ mod tests {
                         for reason in built {
                             page.retain.exclude(*reason);
                         }
-                        page.retain.check_declared(&page.tree, &page.tree.elements[&3], Some(&style));
+                        page.retain.check_declared(&page.tree.elements[&3], Some(&style));
                     });
                 });
             });

@@ -1,0 +1,572 @@
+// @ts-nocheck
+/**
+ * The rows of a table with `border-collapse: collapse` (Tailwind's preflight sets it on every table) are retained roots and hover
+ * patch roots as those of a separate table are (`table-row-retain.test.tsx`): a `tr:hover` that only changes a background is a
+ * patched frame, and a frame built whole replays the parts that did not change. The table paints the borders of its parts, so a
+ * part is built again when the widths its borders leave it change, and a hover that changes a border is a frame built whole.
+ * What a frame shows (pictures, boxes) is what a build without retention, or without patching, shows.
+ */
+
+import fs from "fs"
+import React from "react"
+import { describe, expect, it } from "vitest"
+import { createTestRoot, hasNativeTestRenderer } from "../testing"
+import { SHOTS_DIR } from "./test-utils.js"
+
+const describeNative = hasNativeTestRenderer ? describe : describe.skip
+// Under the retention verifier a frame that replays roots is built a second time and that build is the frame shown: the counts of
+// patches are not those of a run without it, and every case checks `mismatches`.
+const verifying = process.env.GPUIX_RETAIN_VERIFY !== undefined
+const unverified = it.skipIf(verifying)
+
+const ROWS = 50
+const COLUMNS = 5
+const WIDTH = 520
+const VSYNC = 16
+const TIMEOUT = 120_000
+
+const SHEET = `
+  table { border-collapse: collapse; width: 100% }
+  td, th { padding: 6px 8px; font-size: 14px; line-height: 20px }
+  tr:hover { background-color: #664422 }
+  tr.t { transition: background-color 160ms linear }
+  tr.hot:hover { border-bottom-color: #ff0000 }
+  tr.wide:hover { border-bottom-width: 3px }
+  tr.fade { transition: border-bottom-color 160ms linear }
+  tr.fade:hover { border-bottom-color: #00aa00 }
+  td.rim:hover { border-left-color: #0000ff }
+`
+
+const BORDERS = {
+  rows: "tr { border-bottom: 1px solid #cccccc } thead { border-bottom: 1px solid #cccccc }",
+  cells: "td, th { border: 1px solid #999999 }",
+  groups:
+    "tr { border-bottom: 1px solid #dddddd } thead { border-bottom: 3px solid #333333 } tfoot { border-top: 2px solid #aa3333 } table { border: 2px solid #3333aa }",
+}
+
+type Mode = { retain: boolean; patch: boolean; translate: boolean }
+const ON: Mode = { retain: true, patch: true, translate: true }
+const PATCH_OFF: Mode = { retain: true, patch: false, translate: false }
+const RETAIN_OFF: Mode = { retain: false, patch: false, translate: false }
+
+type Scene = {
+  rows: number[]
+  borders?: keyof typeof BORDERS
+  /** The class of a row. */
+  classes?: Record<number, string>
+  /** An inline style for the cell of a row and column, `row:column`. */
+  cells?: Record<string, Record<string, string | number>>
+  /** The text of a cell that makes the row it is in taller: the row index to the number of words. */
+  grow?: Record<number, number>
+  /** `thead` and `tfoot` around the `tbody`. */
+  groups?: boolean
+  /** `colSpan` and `rowSpan` of the cell of a row and column, `row:column`. */
+  spans?: Record<string, { colSpan?: number; rowSpan?: number }>
+  /** `t`: a transition of the background of every row. */
+  transition?: boolean
+  scroller?: boolean
+}
+
+const refs: Record<number, HTMLElement> = {}
+
+function cell(row: number, column: number, scene: Scene) {
+  const key = `${row}:${column}`
+  const spans = scene.spans?.[key]
+  const words = column === 1 ? (scene.grow?.[row] ?? 0) : 0
+  const rim = column === 0 && scene.classes?.[row] === "rim"
+  return (
+    <td key={column} className={rim ? "rim" : undefined} style={scene.cells?.[key]} {...spans}>
+      {`r${row} c${column} text${" word".repeat(words)}`}
+    </td>
+  )
+}
+
+function Row(props: { row: number; scene: Scene }) {
+  const className = [props.scene.transition ? "t" : "", props.scene.classes?.[props.row] === "rim" ? "" : (props.scene.classes?.[props.row] ?? "")]
+    .filter(Boolean)
+    .join(" ")
+  return (
+    <tr
+      ref={(node) => {
+        if (node) refs[props.row] = node
+      }}
+      className={className || undefined}
+      testId={`row-${props.row}`}
+    >
+      {Array.from({ length: COLUMNS }, (_, column) => cell(props.row, column, props.scene)).filter((_, column) => !hidden(props.scene, props.row, column))}
+    </tr>
+  )
+}
+
+/** A cell that a span of the one before covers is not written. */
+function hidden(scene: Scene, row: number, column: number) {
+  return Object.entries(scene.spans ?? {}).some(([key, span]) => {
+    const [spanRow, spanColumn] = key.split(":").map(Number)
+    const covers = row >= spanRow && row < spanRow + (span.rowSpan ?? 1) && column > spanColumn - 0 && column < spanColumn + (span.colSpan ?? 1)
+    const below = column === spanColumn && row > spanRow && row < spanRow + (span.rowSpan ?? 1)
+    return covers || below
+  })
+}
+
+function Table({ scene }: { scene: Scene }) {
+  const body = scene.rows.map((row) => <Row key={row} row={row} scene={scene} />)
+  return (
+    <table testId="table">
+      {scene.groups ? (
+        <>
+          <thead>
+            <tr
+              ref={(node) => {
+                if (node) refs[-1] = node
+              }}
+            >
+              {Array.from({ length: COLUMNS }, (_, column) => (
+                <th key={column}>{`Column ${column}`}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>{body}</tbody>
+          <tfoot>
+            <tr
+              ref={(node) => {
+                if (node) refs[-2] = node
+              }}
+            >
+              {Array.from({ length: COLUMNS }, (_, column) => (
+                <td key={column}>{`Total ${column}`}</td>
+              ))}
+            </tr>
+          </tfoot>
+        </>
+      ) : (
+        <tbody>{body}</tbody>
+      )}
+    </table>
+  )
+}
+
+function Page({ scene }: { scene: Scene }) {
+  return (
+    <div style={{ width: WIDTH, height: 440, backgroundColor: "#ffffff" }}>
+      <style>{SHEET + BORDERS[scene.borders ?? "rows"]}</style>
+      {scene.scroller ? (
+        <div testId="scroller" style={{ height: 300, overflow: "auto" }}>
+          <Table scene={scene} />
+        </div>
+      ) : (
+        <Table scene={scene} />
+      )}
+    </div>
+  )
+}
+
+const range = (count: number) => Array.from({ length: count }, (_, index) => index)
+
+function open(scene: Scene, mode: Mode) {
+  const root = createTestRoot({ width: WIDTH, height: 440 })
+  const renderer = root.renderer
+  renderer.clockPause()
+  renderer.setRetainEnabled(mode.retain)
+  renderer.setPatchEnabled(mode.patch)
+  renderer.setScrollPatchEnabled(mode.translate)
+  root.render(<Page scene={scene} />)
+  for (let frame = 0; frame < 3; frame++) {
+    renderer.flush()
+    renderer.dispatchNativeEvents()
+    renderer.drawFrame()
+  }
+  renderer.setA11yActive(false)
+  renderer.drawFrame()
+  renderer.drawFrame()
+  warm(renderer, scene)
+  // A row whose run ended is recorded again by the frame after the end, which the next row's hover may be the first to draw.
+  if (scene.transition) warm(renderer, scene)
+  return root
+}
+
+/**
+ * A row is a patch root once a frame has built it as one: the recording a row has from the frames that built the page holds its cells
+ * as roots of their own, which a patch of the row does not make, so the first hover of a row is a frame built whole
+ * (`Registrations`), as it is for any retained row. Hovering each row that shows, and leaving, is what makes them.
+ */
+function warm(renderer, scene: Scene) {
+  const ticks = scene.transition ? 12 : 3
+  const visible = scene.scroller ? 8 : 12
+  const shown = scene.groups ? [-1, ...scene.rows.slice(0, visible), -2] : scene.rows.slice(0, visible)
+  for (const row of shown) {
+    move(renderer, center(row))
+    for (let index = 0; index < ticks; index++) elapse(renderer)
+  }
+  move(renderer, [WIDTH - 4, 430])
+  for (let index = 0; index < ticks; index++) elapse(renderer)
+}
+
+function rerender(root, scene: Scene) {
+  root.render(<Page scene={scene} />)
+  for (let frame = 0; frame < 2; frame++) {
+    root.renderer.flush()
+    root.renderer.dispatchNativeEvents()
+    root.renderer.drawFrame()
+  }
+}
+
+/** The frame that was drawn last as it is: `captureShownFrame` does not draw again, so a patched frame is what is captured. */
+let shots = 0
+function picture(renderer): string {
+  const file = `${SHOTS_DIR}/table-collapsed-retain-${process.pid}-${shots++}.png`
+  fs.rmSync(file, { force: true })
+  renderer.captureShownFrame(file)
+  const bytes = fs.readFileSync(file)
+  fs.rmSync(file, { force: true })
+  return bytes.toString("base64")
+}
+
+/** The boxes of the rows that are in the page, to compare. */
+function boxes(scene: Scene): string {
+  return scene.rows
+    .map((row) => {
+      const box = refs[row].getBoundingClientRect()
+      return `${row}:${box.left},${box.top},${box.width},${box.height}`
+    })
+    .join(" ")
+}
+
+function center(row: number): [number, number] {
+  const box = refs[row].getBoundingClientRect()
+  return [20, box.top + box.height / 2]
+}
+
+function move(renderer, point: readonly [number, number]) {
+  renderer.nativeSimulateMouseMove(point[0], point[1])
+  renderer.dispatchNativeEvents()
+  renderer.drawFrame()
+}
+
+/** Time passes for the window without it being told, as in a live one. */
+function elapse(renderer, ms = VSYNC) {
+  renderer.clockAdvance(ms)
+  renderer.drawFrame()
+}
+
+function tick(renderer, ms = VSYNC, wheel?: number) {
+  renderer.clockAdvance(ms)
+  renderer.advanceTime(ms)
+  if (wheel !== undefined) renderer.nativeSimulateScrollWheel(100, 100, 0, wheel)
+  renderer.dispatchNativeEvents()
+  renderer.drawFrame()
+}
+
+const sum = (reasons: string) => Object.values(JSON.parse(reasons)).reduce((a: number, b: number) => a + b, 0)
+
+function counters(renderer) {
+  const patches = renderer.getPatchCounters()
+  return {
+    patched: patches.patchedFrames,
+    translated: patches.scrollPatch.patched,
+    painted: renderer.getPaintedFrameCount(),
+    refused: sum(patches.declines) + sum(patches.unpatchable),
+  }
+}
+
+/** The reasons that a step added, as `Name:count`. */
+function added(before: string, after: string): string {
+  const was = JSON.parse(before)
+  return Object.entries(JSON.parse(after))
+    .filter((entry) => (entry[1] as number) > (was[entry[0]] ?? 0))
+    .map((entry) => `${entry[0]}:${(entry[1] as number) - (was[entry[0]] ?? 0)}`)
+    .join(" ")
+}
+
+/** What a step drew: how many frames were patched, translated and built whole. */
+function drawn(renderer, step: () => void) {
+  const before = counters(renderer)
+  const patchesBefore = renderer.getPatchCounters()
+  step()
+  const after = counters(renderer)
+  const patchesAfter = renderer.getPatchCounters()
+  const why = `${added(patchesBefore.declines, patchesAfter.declines)} ${added(patchesBefore.unpatchable, patchesAfter.unpatchable)}`
+  return {
+    patched: after.patched - before.patched,
+    translated: after.translated - before.translated,
+    whole: after.painted - before.painted,
+    refused: after.refused - before.refused,
+    reasons: why,
+  }
+}
+
+type Shot = { name: string; picture: string; boxes: string }
+
+/** Runs `steps` on a page open in `mode` and returns what was on screen after each, and what each step drew. */
+function play(scene: Scene, mode: Mode, steps: (root, record: (name: string, run: () => void, next?: Scene) => void) => void) {
+  const root = open(scene, mode)
+  const shotsOf: Shot[] = []
+  const counts: Record<string, ReturnType<typeof drawn>> = {}
+  let current = scene
+  const record = (name: string, run: () => void, next?: Scene) => {
+    counts[name] = drawn(root.renderer, run)
+    if (next) current = next
+    shotsOf.push({ name, picture: picture(root.renderer), boxes: boxes(current) })
+  }
+  try {
+    steps(root, record)
+    return { shots: shotsOf, counts, mismatches: root.renderer.getRetainedCounters().mismatches }
+  } finally {
+    root.unmount()
+  }
+}
+
+function expectSameShots(on: Shot[], other: Shot[], label: string) {
+  expect(on.length).toBe(other.length)
+  for (const [index, shot] of on.entries()) {
+    expect(shot.boxes, `${label}: boxes at ${shot.name}`).toBe(other[index].boxes)
+    expect(shot.picture === other[index].picture, `${label}: picture at ${shot.name}`).toBe(true)
+  }
+}
+
+const MODES = [
+  ["patching off", PATCH_OFF],
+  ["retention off", RETAIN_OFF],
+] as const
+
+/** `steps` on a page that shows what patching off and retention off show, with no mismatch against a build made whole. */
+function expectEqualToWhole(scene: Scene, steps: Parameters<typeof play>[2]) {
+  const on = play(scene, ON, steps)
+  for (const [name, mode] of MODES) expectSameShots(on.shots, play(scene, mode, steps).shots, name)
+  expect(on.mismatches).toBe(0)
+  return on
+}
+
+/** A pointer walk over rows, the leave, and the way back. */
+function hoverWalk(rows: number[]) {
+  return (root, record) => {
+    const renderer = root.renderer
+    for (const row of rows) record(`hover ${row}`, () => move(renderer, center(row)))
+    record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    record("hover again", () => move(renderer, center(rows[0])))
+  }
+}
+
+describeNative("rows of a table with collapsed borders are retained roots", { timeout: TIMEOUT }, () => {
+  const scene: Scene = { rows: range(ROWS) }
+
+  for (const borders of Object.keys(BORDERS) as (keyof typeof BORDERS)[]) {
+    it(`a background hover shows what patching off and retention off show: borders on ${borders}`, () => {
+      const on = expectEqualToWhole({ ...scene, borders, groups: borders === "groups" }, hoverWalk([3, 4, 9, 4, 10]))
+      expect(on.shots[0].picture).not.toBe(on.shots.find((shot) => shot.name === "leave").picture)
+    })
+  }
+
+  unverified("the crossings of rows are patched frames", () => {
+    const on = play(scene, ON, (root, record) => {
+      const renderer = root.renderer
+      for (let row = 3; row < 12; row++) record(`hover ${row}`, () => move(renderer, center(row)))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    })
+    for (const [name, count] of Object.entries(on.counts)) {
+      expect(count.patched, `${name} ${count.reasons}`).toBe(1)
+      expect(count.whole, `${name} built whole`).toBe(0)
+    }
+  })
+
+  it("a hover that changes the colour of a border is a frame built whole, and the table paints it", () => {
+    const hot: Scene = { ...scene, classes: { 3: "hot", 4: "hot", 6: "hot" } }
+    const on = expectEqualToWhole(hot, hoverWalk([2, 3, 4, 3, 6]))
+    expect(on.shots.find((shot) => shot.name === "hover 2").picture).not.toBe(on.shots.find((shot) => shot.name === "hover 3").picture)
+  })
+
+  unverified("a hover that changes a border is not patched", () => {
+    const hot: Scene = { ...scene, classes: { 3: "hot", 4: "wide" } }
+    const on = play(hot, ON, (root, record) => {
+      const renderer = root.renderer
+      for (let cycle = 0; cycle < 2; cycle++) {
+        for (const row of [3, 4, 5]) record(`cycle ${cycle} hover ${row}`, () => move(renderer, center(row)))
+      }
+    })
+    for (const row of [3, 4]) expect(on.counts[`cycle 1 hover ${row}`].patched, `hover ${row}`).toBe(0)
+    // The row after them restyles a background only, and the one that left restyled a border.
+    expect(on.counts["cycle 1 hover 5"].patched).toBe(0)
+  })
+
+  it("a hover that changes the width of a border moves the lines the table paints and the cells around it", () => {
+    const wide: Scene = { ...scene, classes: { 3: "wide", 7: "wide" } }
+    const on = expectEqualToWhole(wide, hoverWalk([2, 3, 4, 7, 8]))
+    expect(on.shots.find((shot) => shot.name === "hover 3").boxes).not.toBe(on.shots.find((shot) => shot.name === "hover 2").boxes)
+  })
+
+  it("a cell that takes a wider border moves its neighbours' borders, and back", () => {
+    const wide: Scene = { ...scene, cells: { "5:2": { borderRight: "5px solid #cc0000" }, "6:0": { borderTop: "4px solid #00aa00" } } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 4", () => move(renderer, center(4)))
+      record("wide", () => rerender(root, wide), wide)
+      record("hover 5", () => move(renderer, center(5)))
+      record("hover 8", () => move(renderer, center(8)))
+      record("narrow", () => rerender(root, scene), scene)
+      record("hover 6", () => move(renderer, center(6)))
+    }
+    const on = expectEqualToWhole({ ...scene, borders: "cells" }, steps)
+    expect(on.shots.find((shot) => shot.name === "wide").boxes).not.toBe(on.shots[0].boxes)
+  })
+
+  it("a cell that grows makes the rows after it move, as a build without retention shows", () => {
+    const grown: Scene = { ...scene, grow: { 5: 30, 6: 12 } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 8", () => move(renderer, center(8)))
+      record("grow", () => rerender(root, grown), grown)
+      record("hover 8 after", () => move(renderer, center(8)))
+      record("hover 10", () => move(renderer, center(10)))
+      record("shrink", () => rerender(root, scene), scene)
+      record("hover 9", () => move(renderer, center(9)))
+    }
+    const on = expectEqualToWhole(scene, steps)
+    expect(on.shots.find((shot) => shot.name === "grow").boxes).not.toBe(on.shots[0].boxes)
+  })
+
+  it("rows inserted and removed", () => {
+    const fewer: Scene = { ...scene, rows: range(ROWS).filter((row) => row % 7 !== 3) }
+    const more: Scene = { ...scene, rows: [100, ...range(ROWS), 101] }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 8", () => move(renderer, center(8)))
+      record("remove", () => rerender(root, fewer), fewer)
+      record("hover 9", () => move(renderer, center(9)))
+      record("insert", () => rerender(root, more), more)
+      record("hover 100", () => move(renderer, center(100)))
+      record("hover 10", () => move(renderer, center(10)))
+    }
+    for (const borders of ["rows", "cells"] as const) expectEqualToWhole({ ...scene, borders }, steps)
+  })
+
+  it("thead, tbody and tfoot rows with borders on the groups", () => {
+    const grouped: Scene = { rows: range(8), groups: true, borders: "groups" }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      record("hover foot", () => move(renderer, center(-2)))
+      record("hover head", () => move(renderer, center(-1)))
+      record("hover 5", () => move(renderer, center(5)))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    }
+    const on = expectEqualToWhole(grouped, steps)
+    expect(on.shots[1].picture).not.toBe(on.shots[4].picture)
+  })
+
+  it("a hidden border wins its edge, and goes when the cell does not hide it", () => {
+    const hiddenBorder: Scene = { ...scene, borders: "cells", cells: { "4:1": { borderStyle: "hidden" }, "6:3": { borderBottom: "hidden" } } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 4", () => move(renderer, center(4)))
+      record("hidden", () => rerender(root, hiddenBorder), hiddenBorder)
+      record("hover 5", () => move(renderer, center(5)))
+      record("hover 6", () => move(renderer, center(6)))
+      record("shown", () => rerender(root, { ...scene, borders: "cells" }), { ...scene, borders: "cells" })
+      record("hover 4 again", () => move(renderer, center(4)))
+    }
+    const on = expectEqualToWhole({ ...scene, borders: "cells" }, steps)
+    expect(on.shots.find((shot) => shot.name === "hidden").picture).not.toBe(on.shots[0].picture)
+  })
+
+  it("colspan and rowspan", () => {
+    const spanning: Scene = { ...scene, borders: "cells", spans: { "3:1": { colSpan: 2 }, "5:0": { rowSpan: 2 }, "8:2": { colSpan: 2, rowSpan: 2 } } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      for (const row of [3, 4, 5, 6, 8, 9, 10]) record(`hover ${row}`, () => move(renderer, center(row)))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    }
+    expectEqualToWhole(spanning, steps)
+  })
+
+  it("a row with a colour transition: the hover and the ticks of its run show what patching off shows", () => {
+    const fading: Scene = { ...scene, transition: true }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      for (let index = 0; index < 6; index++) record(`tick ${index}`, () => elapse(renderer))
+      record("hover 4", () => move(renderer, center(4)))
+      for (let index = 0; index < 12; index++) record(`tick b${index}`, () => elapse(renderer))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+      for (let index = 0; index < 12; index++) record(`tick c${index}`, () => elapse(renderer))
+    }
+    expectEqualToWhole(fading, steps)
+  })
+
+  unverified("the ticks of a row's background run are patched frames", () => {
+    const fading: Scene = { ...scene, transition: true }
+    const on = play(fading, ON, (root, record) => {
+      const renderer = root.renderer
+      for (let cycle = 0; cycle < 3; cycle++) {
+        record(`cycle ${cycle} hover`, () => move(renderer, center(3)))
+        for (let index = 0; index < 14; index++) record(`cycle ${cycle} tick ${index}`, () => elapse(renderer))
+        record(`cycle ${cycle} leave`, () => move(renderer, [WIDTH - 4, 430]))
+        for (let index = 0; index < 14; index++) record(`cycle ${cycle} back ${index}`, () => elapse(renderer))
+      }
+    })
+    for (const [name, count] of Object.entries(on.counts).filter(([name]) => !name.startsWith("cycle 0"))) {
+      expect(count.whole, `${name} ${count.reasons}`).toBe(0)
+      expect(count.refused, `${name} ${count.reasons}`).toBe(0)
+    }
+    for (const run of ["tick", "back"]) {
+      const patched = range(14).filter((index) => on.counts[`cycle 1 ${run} ${index}`].patched === 1).length
+      expect(patched, `ticks of the run ${run}`).toBeGreaterThanOrEqual(9)
+    }
+  })
+
+  it("a transition of a border colour is built whole every tick and shows what a build without retention shows", () => {
+    const fading: Scene = { ...scene, classes: { 3: "fade", 4: "fade" } }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      for (let index = 0; index < 6; index++) record(`tick ${index}`, () => elapse(renderer))
+      record("hover 4", () => move(renderer, center(4)))
+      for (let index = 0; index < 12; index++) record(`tick b${index}`, () => elapse(renderer))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+      for (let index = 0; index < 12; index++) record(`tick c${index}`, () => elapse(renderer))
+    }
+    expectEqualToWhole(fading, steps)
+  })
+
+  unverified("the ticks of a border colour run are not patched", () => {
+    const fading: Scene = { ...scene, classes: { 3: "fade" } }
+    const on = play(fading, ON, (root, record) => {
+      const renderer = root.renderer
+      for (let cycle = 0; cycle < 2; cycle++) {
+        record(`cycle ${cycle} hover`, () => move(renderer, center(3)))
+        for (let index = 0; index < 8; index++) record(`cycle ${cycle} tick ${index}`, () => elapse(renderer))
+        record(`cycle ${cycle} leave`, () => move(renderer, [WIDTH - 4, 430]))
+      }
+    })
+    for (let index = 0; index < 8; index++) expect(on.counts[`cycle 1 tick ${index}`].patched, `tick ${index}`).toBe(0)
+  })
+
+  it("a hover that changes the colour of a border of a cell is a frame built whole", () => {
+    const rim: Scene = { ...scene, borders: "cells", classes: { 3: "rim", 5: "rim" } }
+    expectEqualToWhole(rim, hoverWalk([2, 3, 4, 5]))
+  })
+
+  it("rows in an overflow: auto scroller: wheel steps and the hovers after them show what patching and the translate off show", () => {
+    const scrolled: Scene = { ...scene, scroller: true }
+    const steps = (root, record) => {
+      const renderer = root.renderer
+      record("hover 3", () => move(renderer, center(3)))
+      for (let index = 0; index < 4; index++) record(`wheel ${index}`, () => tick(renderer, VSYNC, 40))
+      record("hover after wheel", () => move(renderer, [20, 150]))
+      record("hover next", () => move(renderer, [20, 190]))
+      record("wheel back", () => tick(renderer, VSYNC, -90))
+      record("hover back", () => move(renderer, [20, 60]))
+      record("leave", () => move(renderer, [WIDTH - 4, 430]))
+    }
+    expectEqualToWhole(scrolled, steps)
+  })
+
+  unverified("a hover in a scroller is patched", () => {
+    const scrolled: Scene = { ...scene, scroller: true }
+    const on = play(scrolled, ON, (root, record) => {
+      const renderer = root.renderer
+      tick(renderer, VSYNC, 2)
+      record("hover", () => move(renderer, [20, 150]))
+      record("hover next", () => move(renderer, [20, 190]))
+    })
+    for (const name of ["hover", "hover next"]) expect(on.counts[name].patched, `${name} ${on.counts[name].reasons}`).toBe(1)
+  })
+})

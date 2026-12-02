@@ -875,13 +875,15 @@ keeps what builds it again.
   next to the units of running animations and apart from them: nothing runs on it, so it is not a source for a time-driven change. An
   element the build excludes from every record (a scroller, below) is a reason to refuse it. A patch root is what gpui keeps a `PatchUnit` and the
   surroundings of for every frame, so the more roots there are, the more a frame built whole costs (measured below).
-- **A table row is a patch root** when its table has separate borders (`tr:hover { background-color }`, a `transition-colors` run on the row): a row
+- **A table row is a patch root** (`tr:hover { background-color }`, a `transition-colors` run on the row), with separate or collapsed borders: a row
   and a row group are boxes of the table's layout that gpui records like any other, and a hover is paint only, so the patch asks the table for no
   layout ([retention.md](retention.md#table-rows)). A row is never a box root, so a commit that changes the layout of a cell (the text wraps to another
   line) is not patched at the row: the rows after it move, and the frame is built whole (`table-row-retain.test.tsx`: pictures and boxes equal to retention off).
   As for any row, the first hover after the row was built is a frame built whole (`Registrations`: the recording the frames that built the page made holds
-  its cells as roots of their own) and the hovers after it are patched. A table with collapsed borders is not: it is the unit of a motion on its parts
-  (`CollapsedTable`).
+  its cells as roots of their own) and the hovers after it are patched. A collapsed table paints the borders of its parts, so what a patch of a part cannot
+  repaint is whole: a hover or a commit that changes any border of a part (`hover_restyles_collapsed_borders`), and the ticks of a run of a border colour on one
+  (its `paints_only` is false, the refusal is `LayoutAnimation`); a background is a patch, as in a separate table (`table-collapsed-retain.test.tsx`,
+  [retention.md](retention.md#tables-with-collapsed-borders)).
 - **What is built inside a patch root is built whole and recorded by no root of its own** (`Retain::patch_root_unit`, as in a unit:
   nothing inside is skipped, and no node inside is recorded), so that a patch, which builds the root as one piece, lays out,
   registers and paints what the recording of the root holds (a nested root is a `retained` element that registers dispatch nodes of
@@ -943,8 +945,7 @@ keeps what builds it again.
     are left are the rows, as for a positioned scroller, which lifts. Covered: `Scroller` (`overflow` `scroll` or `auto` on an axis of a host element that is not
     `display: contents`, the only one that has a scroll handle), `PaintReporter` (`onScroll` on such an element when it has a scroll offset), `Highlight`
     (a `highlight` prop), `VirtualList`, `Anchored`, `LayoutAnimation` (a `layout` prop), `DisplayContents` (a host element only: a custom element with that
-    `display` is built as one), `Sticky`, `Fixed`, `UnstableLayout` (`lays_out_unstably`) and `CollapsedTable` (an element that declares `border-collapse: collapse`
-    and has a child: its parts are excluded, the table is not). Not covered, because only the instance says so after it is built: `Svg` (not yet
+    `display` is built as one), `Sticky`, `Fixed`, `UnstableLayout` (`lays_out_unstably`). Not covered, because only the instance says so after it is built: `Svg` (not yet
     rasterised, or a big document that moves) and `CustomElement` (no `retain_state`); a root that holds one is refused when it is left, as before. An
     exclusion a state block declares (`hover: { position: 'sticky' }`) is not in the declared style the scan reads either, nor is a style that motion or a
     focus variant folds before the build reads `position` or `lays_out_unstably` (a natural width a motion asks for). Nothing in a `display: none` element

@@ -2069,6 +2069,13 @@ impl CssAnimations {
         }
     }
 
+    /// Whether a run on `id` animates the colour of a border.
+    pub(crate) fn animates_border_colour(&self, id: u64) -> bool {
+        self.states.get(&id).is_some_and(|state| {
+            state.every_run().any(|run| run.properties.iter().any(|key| matches!(key, PropKey::Style(prop) if prop.is_border_colour())))
+        })
+    }
+
     /// Whether everything running on `id` only changes what it paints: every property its
     /// keyframes animate is one that moves no box and no line of text. A name whose keyframes are
     /// not defined, or were redefined since the run read them, may start or change what is
