@@ -511,6 +511,21 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
       expect(div.hasPointerCapture(1)).toBe(false)
     })
 
+    it("has no scroll position and scrolling does nothing, and none of it throws", () => {
+      const div = document.createElement("div")
+      div.scrollTop = 40
+      div.scrollLeft = 40
+      expect(() => {
+        div.scrollTo(0, 40)
+        div.scrollBy(0, 40)
+        div.scrollIntoView()
+      }).not.toThrow()
+      expect(div.scrollTop).toBe(0)
+      expect(div.scrollLeft).toBe(0)
+      expect(div.scrollHeight).toBe(0)
+      expect(div.clientHeight).toBe(0)
+    })
+
     it("delivers click() to its listeners and its ancestors', as a browser's detached element does", () => {
       const outer = document.createElement("section")
       const div = document.createElement("div")

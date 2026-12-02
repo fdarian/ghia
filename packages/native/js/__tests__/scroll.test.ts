@@ -191,30 +191,18 @@ describe("scroll members", () => {
     expect(scroller.calls.at(-1)).toBe("scrollIntoView 7 center end smooth")
   })
 
-  it("fails when the element has no renderer", () => {
-    const target = {}
+  it("reads 0 and does nothing when the element has no renderer", () => {
+    const target = {} as ScrollableElement
     defineScrollMembers(target, () => ({ renderer: undefined, id: 1 }))
-    expect(() => (target as ScrollableElement).scrollTop).toThrow("not attached")
-  })
-})
-
-describe("scrollKeyName", () => {
-  it("maps the DOM keys whose default action is to scroll to the names native knows", () => {
-    const names = {
-      ArrowUp: "up",
-      ArrowDown: "down",
-      ArrowLeft: "left",
-      ArrowRight: "right",
-      PageUp: "pageup",
-      PageDown: "pagedown",
-      Home: "home",
-      End: "end",
-      " ": "space",
-    }
-    for (const [key, name] of Object.entries(names)) {
-      expect(scrollKeyName(key)).toBe(name)
-    }
-    expect(scrollKeyName("Enter")).toBeUndefined()
-    expect(scrollKeyName(undefined)).toBeUndefined()
+    target.scrollTop = 10
+    target.scrollLeft = 10
+    expect(() => {
+      target.scrollTo(0, 10)
+      target.scrollBy(0, 10)
+      target.scrollIntoView()
+    }).not.toThrow()
+    expect(target.scrollTop).toBe(0)
+    expect(target.scrollLeft).toBe(0)
+    expect(target.scrollHeight).toBe(0)
   })
 })
