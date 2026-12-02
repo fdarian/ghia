@@ -50,7 +50,7 @@ test("the modules of a registered framework are imported by the entry and the pr
   expect(preludeModule(plugin)).toBe(preludeAfter())
 
   const api = plugin.api as GhiaPluginApi
-  api.preludeCandidates.push(framework("fixture", ["@fixture/register", "@fixture/second"], () => true))
+  api.registerPreludeCandidate(framework("fixture", ["@fixture/register", "@fixture/second"], () => true))
   expect(transformedEntry(plugin)).toBe(entryAfter("@fixture/register", "@fixture/second"))
   expect(preludeModule(plugin)).toBe(preludeAfter("@fixture/register", "@fixture/second"))
 })
@@ -58,7 +58,7 @@ test("the modules of a registered framework are imported by the entry and the pr
 test("a single framework loads its adapter even when its filter does not match the entry", async () => {
   const plugin = await resolvedPlugin()
   const api = plugin.api as GhiaPluginApi
-  api.preludeCandidates.push(framework("only", ["@only/register"], () => false))
+  api.registerPreludeCandidate(framework("only", ["@only/register"], () => false))
   expect(transformedEntry(plugin)).toBe(entryAfter("@only/register"))
   expect(preludeModule(plugin)).toBe(preludeAfter("@only/register"))
 })
@@ -66,10 +66,8 @@ test("a single framework loads its adapter even when its filter does not match t
 test("several frameworks are told apart by the entry, whatever order they registered in", async () => {
   const plugin = await resolvedPlugin()
   const api = plugin.api as GhiaPluginApi
-  api.preludeCandidates.push(
-    framework("first", ["@first/register"], (entry) => entry !== entryFile),
-    framework("second", ["@second/register"], (entry) => entry === entryFile)
-  )
+  api.registerPreludeCandidate(framework("first", ["@first/register"], (entry) => entry !== entryFile))
+  api.registerPreludeCandidate(framework("second", ["@second/register"], (entry) => entry === entryFile))
   expect(transformedEntry(plugin)).toBe(entryAfter("@second/register"))
   expect(preludeModule(plugin)).toBe(preludeAfter("@second/register"))
 })
@@ -77,10 +75,21 @@ test("several frameworks are told apart by the entry, whatever order they regist
 test("an entry that several frameworks compile, or none of them, is an error that names them", async () => {
   const plugin = await resolvedPlugin()
   const api = plugin.api as GhiaPluginApi
-  api.preludeCandidates.push(framework("first", ["@first/register"], () => true), framework("second", ["@second/register"], () => true))
+  api.registerPreludeCandidate(framework("first", ["@first/register"], () => true))
+  api.registerPreludeCandidate(framework("second", ["@second/register"], () => true))
   expect(() => transformedEntry(plugin)).toThrow(/first and second compile the entry .*main\.ts.*loads one adapter/)
   expect(() => preludeModule(plugin)).toThrow(/first and second compile/)
 
-  api.preludeCandidates.splice(0, 2, framework("first", [], () => false), framework("second", [], () => false))
+  api.registerPreludeCandidate(framework("first", [], () => false))
+  api.registerPreludeCandidate(framework("second", [], () => false))
   expect(() => transformedEntry(plugin)).toThrow(/none of them compiles the entry/)
+})
+
+test("a framework registered again under its name replaces the earlier registration, as a second resolve of the same plugin does", async () => {
+  const plugin = await resolvedPlugin()
+  const api = plugin.api as GhiaPluginApi
+  api.registerPreludeCandidate(framework("solid()", ["@old/register"], () => true))
+  api.registerPreludeCandidate(framework("solid()", ["@new/register"], () => true))
+  expect(transformedEntry(plugin)).toBe(entryAfter("@new/register"))
+  expect(preludeModule(plugin)).toBe(preludeAfter("@new/register"))
 })

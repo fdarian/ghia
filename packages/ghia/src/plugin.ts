@@ -60,12 +60,13 @@ export interface GhiaPluginApi {
   /** Absolute path of the `compile.outfile` option; undefined when it is not set. Set once the config is resolved. */
   readonly compileOutfile: string | undefined
   /**
-   * The frameworks a framework plugin registers in `configResolved`, whatever the order of the plugins. The adapter's
+   * How a framework plugin registers itself in `configResolved`, whatever the order of the plugins. The adapter's
    * registration module is one of its `imports`: the adapter is the document's node factory, so it loads before any
    * script (an HTML script in `ghia dev` included) reads the document. `ghia()` chooses when it builds the entry and
-   * `virtual:ghia/prelude`, once the entry is final, see `preludeImportsFor`.
+   * `virtual:ghia/prelude`, once the entry is final, see `preludeImportsFor`. A registration replaces an earlier one of
+   * the same `name`: the same plugin objects resolve again for each environment of a builder and for a server restart.
    */
-  readonly preludeCandidates: PreludeCandidate[]
+  registerPreludeCandidate(candidate: PreludeCandidate): void
   /** The app id the runtime gets: the `appId` option, else the package name; undefined when there is neither. Set once the config is resolved. */
   readonly appId: string | undefined
 }
@@ -132,7 +133,7 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
   let serverEntry: string | undefined
   let compileOutfile: string | undefined
   let appId: string | undefined
-  const preludeCandidates: PreludeCandidate[] = []
+  const preludeCandidates = new Map<string, PreludeCandidate>()
   const uiChannel = createUiHotChannel()
   const serverChannel = options.server === undefined ? undefined : new WorkerHotChannel()
 
@@ -295,7 +296,7 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
         return appIdModule(appId)
       }
       if (id === RESOLVED_PREFIX + PRELUDE_MODULE) {
-        return [APP_ID_IMPORT, DOM_GLOBALS_IMPORT, ...preludeImportsFor(preludeCandidates, entry).map(importOf)].join("\n") + "\n"
+        return [APP_ID_IMPORT, DOM_GLOBALS_IMPORT, ...preludeImportsFor([...preludeCandidates.values()], entry).map(importOf)].join("\n") + "\n"
       }
       if (id === RESOLVED_PREFIX + SERVER_PORT_MODULE) {
         if (serverEntry === undefined) {
@@ -316,7 +317,7 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
       handler(code, id) {
         if (this.environment.name !== ENVIRONMENT_NAME || id.split("?")[0] !== entry) return
         // Same line, so the line numbers of the source map stay right. The app id comes first: a module the entry imports may read `localStorage` while it loads.
-        const imports = [...(appId === undefined ? [] : [APP_ID_IMPORT]), DOM_GLOBALS_IMPORT, ...preludeImportsFor(preludeCandidates, entry).map(importOf)]
+        const imports = [...(appId === undefined ? [] : [APP_ID_IMPORT]), DOM_GLOBALS_IMPORT, ...preludeImportsFor([...preludeCandidates.values()], entry).map(importOf)]
         return { code: `${imports.join(" ")} ${code}`, map: null }
       },
     },
@@ -331,8 +332,8 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
       get compileOutfile() {
         return compileOutfile
       },
-      get preludeCandidates() {
-        return preludeCandidates
+      registerPreludeCandidate(candidate: PreludeCandidate) {
+        preludeCandidates.set(candidate.name, candidate)
       },
       get appId() {
         return appId

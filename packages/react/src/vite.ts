@@ -83,7 +83,7 @@ export function react(options: ReactOptions = {}): Plugin[] {
         const api = findPluginApi(resolved.plugins)
         // The adapter registers before any script reads the document, an HTML script of `ghia dev` included. A config with `solid()` too
         // splits the files by `include` and `exclude`; `ghia()` tells the two apart by the entry once it is final.
-        api.preludeCandidates.push({
+        api.registerPreludeCandidate({
           name: "react()",
           imports: [REGISTER_MODULE],
           compiles: filter,

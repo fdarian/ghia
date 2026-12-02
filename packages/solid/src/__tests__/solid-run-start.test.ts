@@ -34,7 +34,7 @@ function configure(
   const resolved = {
     command,
     mode,
-    plugins: [{ name: "ghia", api: { entry, preludeCandidates: candidates } }],
+    plugins: [{ name: "ghia", api: { entry, registerPreludeCandidate: (candidate: (typeof candidates)[number]) => candidates.push(candidate) } }],
   } as unknown as ResolvedConfig
   const refresh = plugins.find((plugin) => plugin.name === "ghia:solid-refresh")!
   ;(refresh.configResolved as (config: ResolvedConfig) => void)(resolved)

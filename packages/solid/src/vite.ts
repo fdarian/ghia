@@ -36,7 +36,7 @@ export function solid(options: SolidOptions = {}): Plugin[] {
         const api = findPluginApi(resolved.plugins)
         // The adapter registers before any script reads the document, an HTML script of `ghia dev` included, and the register
         // module loads solid-js, so the run-start flag reset comes first.
-        api.preludeCandidates.push({
+        api.registerPreludeCandidate({
           name: "solid()",
           imports: hot ? [RUN_START_MODULE, REGISTER_MODULE] : [REGISTER_MODULE],
           compiles: compilesEntry,
