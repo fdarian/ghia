@@ -5,8 +5,9 @@
  */
 import { afterEach, describe, expect, it } from "vitest"
 import type { ReactNode } from "react"
-import { document, documentOf, getComputedStyle } from "@ghia/native/host"
+import { document, documentOf, getComputedStyle, registerNodeFactory } from "@ghia/native/host"
 import { clearImportedStyles, updateStyle } from "@ghia/native/imported-styles"
+import { REACT_ADAPTER, reactNodeFactory } from "../reconciler/pre-render-document.js"
 import { createRoot } from "../reconciler/reconciler.js"
 import { createTestRoot, hasNativeTestRenderer, TestRenderer, type TestRoot } from "../testing.js"
 
@@ -332,7 +333,7 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     expect(documentOf(second.renderer).body.children.length).toBe(children)
   })
 
-  it("gives the elements up when the root that took them fails to start, and the next root has them", () => {
+  it("gives the elements up when the root that bound them fails to start, and the next root has new ones", () => {
     const html = document.documentElement
     const style = document.createElement("style")
     style.textContent = "body { opacity: 0.5 }"
@@ -349,5 +350,27 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     mount()
     expect(document.documentElement).toBe(fresh)
     expect(getComputedStyle(document.body).opacity).toBe("1")
+  })
+
+  it("keeps what was written before render when the root that took the elements fails before it bound any", () => {
+    // Elements the adapter refuses: the root's type check fails before it changes them.
+    registerNodeFactory(REACT_ADAPTER, {
+      ...reactNodeFactory,
+      createDocumentElements(owner) {
+        const elements = reactNodeFactory.createDocumentElements(owner)
+        return { html: elements.html, head: {} as never, body: elements.body }
+      },
+    })
+    try {
+      const html = document.documentElement
+      const failing = new TestRenderer({ width: 400, height: 300 })
+      expect(() => createRoot(failing)).toThrow("were not made by the React adapter")
+      failing.dispose()
+      expect(document.documentElement).toBe(html)
+    } finally {
+      registerNodeFactory(REACT_ADAPTER, reactNodeFactory)
+    }
+    expect(document.documentElement.parentNode).toBe(document)
+    mount()
   })
 })

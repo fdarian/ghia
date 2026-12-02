@@ -33,7 +33,19 @@ const factories: Map<string, PreRenderNodeFactory> = (() => {
   return created
 })()
 
-type PreRender = { adapter: string; elements: DocumentElements; claimed: boolean }
+/**
+ * `factory` is the one that made the elements: after an adapter is evaluated again (`ghia dev`'s full reload, `bun --hot`)
+ * and registers a new factory under its name, elements nobody claimed are the old copy's and are dropped.
+ */
+type PreRender = {
+  adapter: string
+  factory: PreRenderNodeFactory
+  elements: DocumentElements
+  /** A root took them to mount. They are still unbound until the adapter says it started to bind them. */
+  claimed: boolean
+  /** The adapter started to bind them to its root, so a root that fails afterwards cannot hand them to the next one. */
+  bound: boolean
+}
 
 /**
  * By document: made on the first read while the document has no root, and kept until the adapter's root mounts them.
@@ -55,6 +67,7 @@ const made: WeakMap<object, PreRender> = (() => {
  * loads one adapter; the function returns the unregistration, for a test.
  */
 export function registerNodeFactory(name: string, factory: PreRenderNodeFactory): () => void {
+  // Elements the replaced factory made and no root claimed are dropped by `liveRecord` on the next read of their document.
   factories.set(name, factory)
   return () => {
     if (factories.get(name) === factory) factories.delete(name)
@@ -81,14 +94,25 @@ export function registeredNodeFactory(method: string): DomNodeFactory {
  * when none is registered (or several are) and, unless `mayMake`, when none was made yet.
  */
 export function preRenderDocumentElements(document: Document, mayMake: boolean): DocumentElements | undefined {
-  const known = made.get(document)
+  const known = liveRecord(document)
   if (known !== undefined) return known.elements
   if (!mayMake || factories.size !== 1) return undefined
   const [adapter, factory] = [...factories][0]
   const elements = factory.createDocumentElements(document)
   adoptSubtree(elements.html as Node, document)
-  made.set(document, { adapter, elements, claimed: false })
+  made.set(document, { adapter, factory, elements, claimed: false, bound: false })
   return elements
+}
+
+/** The record of `document`, unless it is unclaimed elements of a factory that is not the registered one any more: those are dropped. */
+function liveRecord(document: Document): PreRender | undefined {
+  const known = made.get(document)
+  if (known === undefined) return undefined
+  if (!known.claimed && factories.get(known.adapter) !== known.factory) {
+    made.delete(document)
+    return undefined
+  }
+  return known
 }
 
 /**
@@ -97,15 +121,27 @@ export function preRenderDocumentElements(document: Document, mayMake: boolean):
  * claiming root's now: if it fails before it is installed, `releaseClaimedPreRenderDocumentElements` drops them.
  */
 export function claimPreRenderDocumentElements(document: Document, adapter: string): DocumentElements | undefined {
-  const known = made.get(document)
+  const known = liveRecord(document)
   if (known === undefined || known.adapter !== adapter) return undefined
   known.claimed = true
   return known.elements
 }
 
-/** The root that claimed the document's elements is gone without being installed: they are bound to it, so the document makes new ones. */
+/** The adapter is about to bind the claimed elements to its root, which changes them: from now on they cannot go to another root. */
+export function bindClaimedPreRenderDocumentElements(document: Document): void {
+  const known = made.get(document)
+  if (known?.claimed) known.bound = true
+}
+
+/**
+ * The root that claimed the document's elements is gone without being installed. If the adapter bound them to
+ * it they are its own and the document makes new ones; else nothing changed them, and the next root takes them.
+ */
 export function releaseClaimedPreRenderDocumentElements(document: Document): void {
-  if (made.get(document)?.claimed) made.delete(document)
+  const known = made.get(document)
+  if (known?.claimed !== true) return
+  if (known.bound) made.delete(document)
+  else known.claimed = false
 }
 
 /** A root of the document's window is mounted: the next time it has none, it makes new ones. */

@@ -69,6 +69,7 @@ export {
   installElementSource,
   syncWindowEventListeners,
   syncWindowSelectionChange,
+  bindPreRenderDocumentElements,
   takePreRenderDocumentElements,
   window,
   windowOf,

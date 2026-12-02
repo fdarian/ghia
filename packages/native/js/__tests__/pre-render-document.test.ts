@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { DOM_BINDING, HTMLElement, Text, type Document, type ElementBinding, type Node, type TextBinding } from "../dom/nodes.js"
 import { defineDomMembers } from "../dom-members.js"
 import { preRenderDocumentElements, registerNodeFactory, type PreRenderNodeFactory } from "../dom/pre-render-document.js"
-import { document, documentOf, installElementSource, takePreRenderDocumentElements, type DocumentElements } from "../events/window-target.js"
+import { bindPreRenderDocumentElements, document, documentOf, installElementSource, takePreRenderDocumentElements, type DocumentElements } from "../events/window-target.js"
 import type { NativeRenderer } from "../host.js"
 import { createRendererState } from "../renderer-state.js"
 import "../dom-globals.js"
@@ -209,18 +209,37 @@ describe("the document before a root", () => {
       expect(document.documentElement).toBe(html)
     })
 
-    it("gives the claimed elements up when the root that took them is detached before it is installed, and hands them to the next root", () => {
+    it("gives the claimed elements up when the root that bound them is detached before it is installed, and hands new ones to the next root", () => {
       register("fake")
       const renderer = {} as NativeRenderer
       const html = document.documentElement
       const binding = createRendererState(renderer).attach()
       expect(takePreRenderDocumentElements(renderer, "fake")?.html).toBe(html)
+      bindPreRenderDocumentElements(renderer)
       expect(binding.detach()).toBe(true)
       const fresh = document.documentElement
       expect(fresh).not.toBe(html)
       expect(fresh.parentNode).toBe(document)
       const second = createRendererState(renderer).attach()
       expect(takePreRenderDocumentElements(renderer, "fake")?.html).toBe(fresh)
+      cleanups.push(mountRoot(renderer, takePreRenderDocumentElements(renderer, "fake") as DocumentElements))
+      second.detach()
+    })
+
+    it("hands the same elements to the next root when the root that took them failed before it bound any", () => {
+      register("fake")
+      const renderer = {} as NativeRenderer
+      const html = document.documentElement
+      const body = document.body
+      const child = document.createElement("div")
+      body.appendChild(child)
+      const binding = createRendererState(renderer).attach()
+      expect(takePreRenderDocumentElements(renderer, "fake")?.html).toBe(html)
+      expect(binding.detach()).toBe(true)
+      expect(document.documentElement).toBe(html)
+      expect(child.parentNode).toBe(body)
+      const second = createRendererState(renderer).attach()
+      expect(takePreRenderDocumentElements(renderer, "fake")?.html).toBe(html)
       cleanups.push(mountRoot(renderer, takePreRenderDocumentElements(renderer, "fake") as DocumentElements))
       second.detach()
     })
@@ -249,6 +268,44 @@ describe("the document before a root", () => {
       expect(() => document.createTextNode("x")).toThrow(/first, second/)
       expect(document.documentElement).not.toBeInstanceOf(Fake)
       expect(document.documentElement.parentNode).toBe(document)
+    })
+  })
+
+  describe("when the adapter is evaluated again", () => {
+    it("drops the elements nobody claimed that the replaced factory made", () => {
+      register("fake")
+      const stale = document.documentElement
+      register("fake")
+      const fresh = document.documentElement
+      expect(fresh).not.toBe(stale)
+      expect(document.documentElement).toBe(fresh)
+      expect(fresh.parentNode).toBe(document)
+    })
+
+    it("hands a root only the elements of the factory registered now", () => {
+      register("fake")
+      const stale = document.documentElement
+      register("fake")
+      const renderer = {} as NativeRenderer
+      expect(takePreRenderDocumentElements(renderer, "fake")).toBeUndefined()
+      expect(document.documentElement).not.toBe(stale)
+    })
+
+    it("keeps the elements a root claimed", () => {
+      register("fake")
+      const html = document.documentElement
+      const renderer = {} as NativeRenderer
+      expect(takePreRenderDocumentElements(renderer, "fake")?.html).toBe(html)
+      register("fake")
+      expect(document.documentElement).toBe(html)
+    })
+
+    it("keeps the elements while the same factory is registered again", () => {
+      const same = factory()
+      cleanups.push(registerNodeFactory("fake", same))
+      const html = document.documentElement
+      cleanups.push(registerNodeFactory("fake", same))
+      expect(document.documentElement).toBe(html)
     })
   })
 

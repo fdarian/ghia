@@ -55,6 +55,7 @@ import {
   styleFromCssText,
   syncMotionBindings,
   syncNativeviewListeners,
+  bindPreRenderDocumentElements,
   takePreRenderDocumentElements,
   unregisterEventHandlers,
   readTextControlSelection,
@@ -236,6 +237,7 @@ export class HostRoot implements MotionBindingHost {
   private mountDocumentElements(): HostDocumentElements {
     const taken = takePreRenderDocumentElements(this.nativeRenderer, SOLID_ADAPTER)
     const elements = taken === undefined ? createDocumentElements(this) : hostDocumentElements(taken)
+    if (taken !== undefined) bindPreRenderDocumentElements(this.nativeRenderer)
     elements.html.parent = this
     mount(this, elements.html)
     this.mutations.setRoot(elements.html.nativeId)

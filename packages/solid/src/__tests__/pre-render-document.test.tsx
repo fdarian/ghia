@@ -5,8 +5,10 @@
  */
 import { afterEach, describe, expect, it } from "vitest"
 import type { JSX } from "solid-js"
-import { document, documentOf, getComputedStyle } from "@ghia/native/host"
+import { document, documentOf, getComputedStyle, registerNodeFactory } from "@ghia/native/host"
 import { clearImportedStyles, updateStyle } from "@ghia/native/imported-styles"
+import { SOLID_ADAPTER } from "../host.js"
+import { solidNodeFactory } from "../pre-render-document.js"
 import { createRoot } from "../root.js"
 import { createTestRoot, hasNativeTestRenderer, TestRenderer, type TestRoot } from "../testing.js"
 
@@ -295,7 +297,7 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     expect(document.documentElement.getAttribute("class")).toBe("light")
   })
 
-  it("gives the elements up when the root that took them fails to start, and the next root has them", () => {
+  it("gives the elements up when the root that bound them fails to start, and the next root has new ones", () => {
     const html = document.documentElement
     const failing = new TestRenderer({ width: 400, height: 300 })
     failing.setWindowKeyEvents = () => {
@@ -308,5 +310,28 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     expect(fresh.parentNode).toBe(document)
     mount()
     expect(document.documentElement).toBe(fresh)
+  })
+
+  it("keeps what was written before render when the root that took the elements fails before it bound any", () => {
+    // Elements the adapter refuses: the root's type check fails before it changes them.
+    registerNodeFactory(SOLID_ADAPTER, {
+      ...solidNodeFactory,
+      createDocumentElements(owner) {
+        const elements = solidNodeFactory.createDocumentElements(owner)
+        return { html: elements.html, head: {} as never, body: elements.body }
+      },
+    })
+    try {
+      const html = document.documentElement
+      const failing = new TestRenderer({ width: 400, height: 300 })
+      expect(() => createRoot(failing)).toThrow("were not made by the Solid adapter")
+      failing.dispose()
+      expect(document.documentElement).toBe(html)
+    } finally {
+      registerNodeFactory(SOLID_ADAPTER, solidNodeFactory)
+    }
+    // The adapter evaluated again: what the old factory made and nobody bound is not the next root's.
+    expect(document.documentElement.parentNode).toBe(document)
+    mount()
   })
 })

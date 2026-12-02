@@ -30,6 +30,7 @@ import {
   setTextControlSelectionRange,
   splitMotionStyle,
   syncNativeviewListeners,
+  bindPreRenderDocumentElements,
   takePreRenderDocumentElements,
   writePopoverAttribute,
 } from "@ghia/native/host"
@@ -391,6 +392,7 @@ export function installDocumentElements(base: Omit<Container, "html" | "head" | 
   const taken = takePreRenderDocumentElements(container.nativeRenderer, REACT_ADAPTER)
   const elements = taken === undefined ? createDocumentElements(null) : hostDocumentElements(taken)
   bindSubtree(container, elements.html)
+  if (taken !== undefined) bindPreRenderDocumentElements(container.nativeRenderer)
   const html = elements.html
   const head = elements.head
   const body = elements.body
