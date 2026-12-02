@@ -1,3 +1,5 @@
+import { existsSync, readdirSync } from "node:fs"
+import { join, relative, resolve, sep } from "node:path"
 import { isCSSRequest, type Plugin, type ResolvedConfig, type Rolldown } from "vite"
 import { inlineDevFontUrls } from "./font-urls.js"
 
@@ -70,15 +72,38 @@ if (import.meta.hot) {
     },
   }
 
+  let outputDirectory = ""
+  let assetsDirectory = ""
+  let urlAssets: ReadonlySet<string> = new Set()
   const build: Plugin = {
     name: "ghia:css-build",
     apply: "build",
     applyToEnvironment,
+    configResolved(config: ResolvedConfig) {
+      const options = config.environments[environmentName]?.build
+      if (options === undefined) return
+      outputDirectory = resolve(config.root, options.outDir)
+      assetsDirectory = options.assetsDir
+    },
     configEnvironment(name, environment) {
       if (name !== environmentName) return
       // `vite:asset` deletes every asset of a server consumer's build unless this is on, and the per-chunk CSS assets of
       // `vite:css-post` (which a plugin such as StyleX also appends to) are among them. `generateBundle` below turns them into code.
       return { build: { emitAssets: environment.build?.emitAssets ?? true } }
+    },
+    // A plugin that writes a `.css` file itself after the bundle is generated (StyleX does when no CSS asset exists to
+    // append to) is beyond `generateBundle`: the file lands in the output directory and nothing applies it.
+    closeBundle() {
+      const written = [outputDirectory, join(outputDirectory, assetsDirectory)]
+        .flatMap((directory) => (existsSync(directory) ? readdirSync(directory, { withFileTypes: true }) : []))
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
+        .map((entry) => relative(outputDirectory, join(entry.parentPath, entry.name)).split(sep).join("/"))
+        .filter((file) => !urlAssets.has(file))
+      if (written.length === 0) return
+      throw new Error(
+        `A plugin wrote CSS to the output directory, where nothing applies it: ${written.join(", ")}. ` +
+          "Import a CSS file from a module, so that the plugin appends its CSS to that file instead."
+      )
     },
     generateBundle: {
       order: "post",
@@ -103,7 +128,8 @@ if (import.meta.hot) {
           chunk.code = `import { updateStyle as __ghia_updateStyle } from ${JSON.stringify(STYLES_MODULE)}; ${calls.join(" ")} ${chunk.code}`
         }
         for (const file of consumed) delete bundle[file]
-        assertNoStrayCss(bundle)
+        urlAssets = importedAssets(bundle)
+        assertNoStrayCss(bundle, urlAssets)
       },
     },
   }
@@ -111,17 +137,21 @@ if (import.meta.hot) {
   return [capture, install, build]
 }
 
+function importedAssets(bundle: Rolldown.OutputBundle): Set<string> {
+  const files = new Set<string>()
+  for (const chunk of Object.values(bundle)) {
+    if (chunk.type !== "chunk" || chunk.viteMetadata === undefined) continue
+    for (const file of chunk.viteMetadata.importedAssets) files.add(file)
+  }
+  return files
+}
+
 /**
  * CSS that no chunk applies is dropped by the build without a trace: a sheet only `import()`ed lives in a chunk of CSS
  * that Vite deletes (a server consumer gets `Promise.resolve({})`), and `build.cssCodeSplit: false` gathers every sheet
  * in one file that no chunk lists. The CSS a module takes as a URL (`?url`) is the exception: that is a file, written on purpose.
  */
-function assertNoStrayCss(bundle: Rolldown.OutputBundle): void {
-  const urlAssets = new Set<string>()
-  for (const chunk of Object.values(bundle)) {
-    if (chunk.type !== "chunk" || chunk.viteMetadata === undefined) continue
-    for (const file of chunk.viteMetadata.importedAssets) urlAssets.add(file)
-  }
+function assertNoStrayCss(bundle: Rolldown.OutputBundle, urlAssets: ReadonlySet<string>): void {
   const stray = Object.values(bundle).filter(
     (output) => output.type === "asset" && output.fileName.endsWith(".css") && !urlAssets.has(output.fileName)
   )

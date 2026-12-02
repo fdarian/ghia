@@ -245,4 +245,35 @@ export default defineConfig({
     },
     TIMEOUT_MS * 2
   )
+  test(
+    "fails when a plugin writes a CSS file to the output directory itself",
+    async () => {
+      writeFileSync(
+        join(appDir, "vite.config.ts"),
+        `import { mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { defineConfig } from "vite"
+import { ghia } from "ghia"
+
+export default defineConfig({
+  plugins: [
+    ghia({ entry: "main.ts" }),
+    {
+      name: "writes-css",
+      writeBundle(options) {
+        mkdirSync(join(options.dir, "assets"), { recursive: true })
+        writeFileSync(join(options.dir, "assets", "written.css"), ".written{}")
+      },
+    },
+  ],
+})
+`
+      )
+
+      const failure = await runToFailure(["bun", CLI, "build", "--no-compile"], appDir)
+      expect(failure).toContain("A plugin wrote CSS to the output directory")
+      expect(failure).toContain("assets/written.css")
+    },
+    TIMEOUT_MS * 2
+  )
 })
