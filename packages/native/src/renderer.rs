@@ -13933,7 +13933,7 @@ fn build_plan(
                         Some("absolute" | "fixed")
                     )
                 });
-                if out_of_flow && ctx.placed_by_parent && ctx.scroller.is_some_and(|scroller| scroller.div) && ctx.retain.wants_entry_start(element.id) {
+                if out_of_flow && ctx.placed_by_parent && ctx.scroller.is_some_and(|scroller| scroller.div && scroller.movable) && ctx.retain.wants_entry_start(element.id) {
                     // What a frame that moves the content of the scroller builds a child that comes in from.
                     let shape = ctx.retain.current_shape();
                     let start = BuildStart::of(ctx);
