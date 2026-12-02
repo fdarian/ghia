@@ -25,21 +25,42 @@ function textImports(): Plugin {
 
 // StyleX collects the CSS of the files that import it (and only those: the plugin skips every other file). It serves that CSS
 // to a page over HTTP, which `ghia dev` (a Vite server in middleware mode, no listener) never reaches, so the same CSS the
-// plugin would write at build time is handed over as a module: `import css from "virtual:stylex-css"` in the file that renders
-// it, after the StyleX files it styles are imported.
+// plugin would write at build time is handed over as a module: `import css from "virtual:stylex-css"` in the file that renders it.
+// The CSS is complete only once every StyleX file is transformed, and when that is differs by mode. `ghia dev`'s module runner
+// loads modules in import order, so a file that imports the StyleX files before the virtual module reads it whole at load time.
+// A build loads modules in parallel (the virtual module is loaded while the StyleX files are still being transformed), so the
+// module exports a placeholder there and `generateBundle`, after every transform, writes the CSS over its literal in the chunks.
 const stylexPlugin = stylex.vite({ useCSSLayers: true })
 const STYLEX_CSS_ID = "virtual:stylex-css"
+const STYLEX_CSS_PLACEHOLDER = "__GHIA_STYLEX_CSS_PLACEHOLDER__"
+const STYLEX_CSS_PLACEHOLDER_LITERAL = new RegExp(`(["'\`])${STYLEX_CSS_PLACEHOLDER}\\1`, "g")
+const STYLEX_CSS_MODULE_ID = `\0${STYLEX_CSS_ID}`
 function stylexCss(): Plugin {
   return {
     name: "examples:stylex-css",
     resolveId(source) {
-      if (source === STYLEX_CSS_ID) return `\0${STYLEX_CSS_ID}`
+      if (source === STYLEX_CSS_ID) return STYLEX_CSS_MODULE_ID
     },
     load(id) {
-      if (id !== `\0${STYLEX_CSS_ID}`) return
+      if (id !== STYLEX_CSS_MODULE_ID) return
+      if (this.environment.mode === "build") return `export default ${JSON.stringify(STYLEX_CSS_PLACEHOLDER)}`
       const css: string = stylexPlugin.__stylexCollectCss()
       if (css === "") throw new Error(`${STYLEX_CSS_ID} was imported before any StyleX file was transformed`)
       return `export default ${JSON.stringify(css)}`
+    },
+    generateBundle(_options, bundle) {
+      const chunks = Object.values(bundle).filter((item) => item.type === "chunk" && item.moduleIds.includes(STYLEX_CSS_MODULE_ID))
+      if (chunks.length === 0) return
+      const css: string = stylexPlugin.__stylexCollectCss()
+      if (css === "") throw new Error(`${STYLEX_CSS_ID} was imported, but no StyleX file was transformed`)
+      const literal = JSON.stringify(css)
+      for (const chunk of chunks) {
+        if (chunk.type !== "chunk") continue
+        const code = chunk.code.replace(STYLEX_CSS_PLACEHOLDER_LITERAL, () => literal)
+        if (code === chunk.code) throw new Error(`${STYLEX_CSS_ID} is in ${chunk.fileName}, but its placeholder is not in the chunk's code`)
+        // Assigning marks the chunk as modified in Rolldown, which empties its `modules`; only a chunk that changed is assigned.
+        chunk.code = code
+      }
     },
   }
 }
