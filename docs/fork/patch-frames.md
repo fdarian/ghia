@@ -877,8 +877,8 @@ keeps what builds it again.
   The outermost recorded or skipped root with the flag is a *patch root* (`Record::patch_root`) if nothing is lifted out of it
   and nothing runs on it (`to_record` leaves a root with a running animation unrecorded: it is built every frame). A patch root is
   wrapped as `gpui::retained(..).patchable()` and its `FrameEnv` is kept in the plan (`Plan::patch_roots`, `Plan::patch_root_ids`),
-  next to the units of running animations and apart from them: nothing runs on it, so it is not a source for a time-driven change. A
-  scroller in it is no reason to refuse it: its offset is a source of its own. A patch root is what gpui keeps a `PatchUnit` and the
+  next to the units of running animations and apart from them: nothing runs on it, so it is not a source for a time-driven change. An
+  element the build excludes from every record (a scroller, below) is a reason to refuse it. A patch root is what gpui keeps a `PatchUnit` and the
   surroundings of for every frame, so the more roots there are, the more a frame built whole costs (measured below).
 - **What is built inside a patch root is built whole and recorded by no root of its own** (`Retain::patch_root_unit`, as in a unit:
   nothing inside is skipped, and no node inside is recorded), so that a patch, which builds the root as one piece, lays out,
@@ -917,6 +917,18 @@ keeps what builds it again.
     A root is refused too often, never too seldom; the build re-decides with the real flags. `Recording::patch_root` and `Record::patch_root` then ask `Node::hands_lifts_out` (`!forms_context && below.lifts`),
     the clause that a relocation does not share (`Node::blocks_move` is the one a relocation asks: the relevance watch, and a hole among what the root hands out; a
     recording that is moved takes plain boxes along): a patch prepaints the watch itself. A lifted row that forms no context and holds a lifted child, and an element above a lifted row, are not patch roots;
+  - nothing in it is **excluded from every record** (`Exclusion`): a recording refuses a root that holds such an element when the root is left,
+    and by then the roots inside it were already kept from being made, so an element above an in-flow `overflow: auto` div that holds hover rows was
+    no root and neither were the rows (every hover there was a whole frame, `Outside`). `scan_patch_root` therefore holds per element whether it or
+    something below it is one (`PatchRootScan::excludes`), from what the tree says before the build (`hover_paint::declared_exclusion`, the
+    predicates the build decides each exclusion by: a scroller is `scroll::Axes::scrolls_for_user`), and `can_be_patch_root` refuses on it; the roots that
+    are left are the rows, as for a positioned scroller, which lifts. Covered: `Scroller` (`overflow` `scroll` or `auto` on an axis), `PaintReporter`
+    (`onScroll` on an element that has a scroll offset), `Highlight` (a `highlight` prop), `VirtualList`, `Anchored`, `LayoutAnimation` (a `layout` prop),
+    `DisplayContents`, `Sticky`, `Fixed`, `UnstableLayout` (`lays_out_unstably`) and `CollapsedTable` (an element that declares `border-collapse: collapse`
+    and has a child: its parts are excluded, the table is not). Not covered, because only the instance says so after it is built: `Svg` (not yet
+    rasterised, or a big document that moves) and `CustomElement` (no `retain_state`); a root that holds one is refused when it is left, as before. An
+    exclusion a state block declares (`hover: { position: 'sticky' }`) is not in the declared style the scan reads either. A virtual row is a root
+    whatever it holds. The scroller itself is never a root (it is excluded): the rows below it are;
   - nothing in it has a **size an intrinsic keyword gives** (`min-content`, `fit-content`, ...): its box is measured under another
     style and asked for again, and a retained root that holds one is laid out again by every frame unless the box is a root of its own
     (`retained-intrinsic.test.tsx`);

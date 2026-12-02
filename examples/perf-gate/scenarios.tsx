@@ -317,9 +317,9 @@ function patchOutcome(session: Session): { patchedFrames: number; unpatchable: R
 }
 
 /** `hover` over the rows of one section of `hover-idioms.tsx`; `transitions` says the section's rows transition their colour.
- *  `wholeFrames` is the reason a section that is drawn whole today gives (`patch.unpatchable`): the span must patch none of
- *  its frames and count that reason for every one, so a recording that accepts the counts of a patched section cannot pass. */
-function idiomHover(name: string, section: SectionName, transitions: boolean, wholeFrames?: string): Scenario {
+ *  `wholeFrames` are the reasons a section that is drawn whole today gives (`patch.unpatchable`): the span must patch none of
+ *  its frames and count one of them for every one, so a recording that accepts the counts of a patched section cannot pass. */
+function idiomHover(name: string, section: SectionName, transitions: boolean, wholeFrames?: string[]): Scenario {
   return {
     name,
     fixture: { name: 'hover-idioms' },
@@ -350,8 +350,8 @@ function idiomHover(name: string, section: SectionName, transitions: boolean, wh
             if (outcome.patchedFrames !== outcomeBefore.patchedFrames) {
               throw new Error(`${name}: ${outcome.patchedFrames - outcomeBefore.patchedFrames} frames of the span were patched, expected none`)
             }
-            const counted = (outcome.unpatchable[wholeFrames] ?? 0) - (outcomeBefore.unpatchable[wholeFrames] ?? 0)
-            if (counted !== STEPS) throw new Error(`${name}: ${counted} frames were built whole as ${wholeFrames}, expected ${STEPS}`)
+            const counted = wholeFrames.reduce((sum, reason) => sum + (outcome.unpatchable[reason] ?? 0) - (outcomeBefore.unpatchable[reason] ?? 0), 0)
+            if (counted !== STEPS) throw new Error(`${name}: ${counted} frames were built whole as ${wholeFrames.join(' or ')}, expected ${STEPS}`)
           }
           // Outside the span: the runs that the crossings started finish.
           if (transitions) for (let i = 0; i < IDIOM_TRANSITION_FRAMES; i++) session.frame()
@@ -504,8 +504,10 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-table-row', 'table-row', false),
   idiomHover('hover-row-transition-child', 'row-transition-child', false),
   idiomHover('hover-transition-colors-var', 'transition-colors-var', true),
-  idiomHover('hover-scroller-transition', 'scroller-transition', true, 'Outside'),
-  idiomHover('hover-state-variants', 'state-variants', false, 'Hover'),
+  // A crossing that starts a run in a row of the scroller is declined (`RunningInScroller`); one that finds the run of the crossing before it
+  // is `Outside`: a root in a `div` scroller is not recorded while a run is in it.
+  idiomHover('hover-scroller-transition', 'scroller-transition', true, ['RunningInScroller', 'Outside']),
+  idiomHover('hover-state-variants', 'state-variants', false, ['Hover']),
   plainPage('scroll-feed', 'feed', ['divider', 'wrapper'], 0),
   plainPage('scroll-chat', 'chat', [], 200),
   {
