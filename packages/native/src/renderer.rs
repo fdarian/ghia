@@ -15880,6 +15880,10 @@ pub struct ScrollPatchCounters {
     pub rows_removed: f64,
     /// The roots of a `div` scroller that those frames built again where they were, because the scroll put a culled one into reach.
     pub runs_rebuilt: f64,
+    /// Of those, the roots whose recording ran out of its region where culling would keep them: the others were culled roots that came into reach.
+    pub runs_uncovered: f64,
+    /// The roots whose recording does not cover where the scroll put them and that stayed clear of the clip, which the frames moved as they were.
+    pub runs_apart: f64,
     /// The presentations whose damage carried a shift, not the copies made: a platform may draw such a frame whole
     /// (a window that is not opaque, a composed window, a target that is not valid, a shift that does not fit the target).
     pub shifted: f64,
@@ -15942,6 +15946,8 @@ pub(crate) fn patch_counters_js(view: &GpuixView, window: &gpui::Window) -> Patc
                 rows_rebuilt: scroll.rows_rebuilt as f64,
                 rows_removed: scroll.rows_removed as f64,
                 runs_rebuilt: scroll.runs_rebuilt as f64,
+                runs_uncovered: scroll.runs_uncovered as f64,
+                runs_apart: scroll.runs_apart as f64,
                 shifted: scroll.shifted as f64,
                 rows_measured_by_layout: measures.iter().map(|measure| measure.by_layout).sum::<u64>() as f64,
                 rows_measured_by_declaration: measures.iter().map(|measure| measure.by_exact_size).sum::<u64>() as f64,

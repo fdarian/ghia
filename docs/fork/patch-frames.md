@@ -1587,7 +1587,12 @@ scroller's pixels on both axes (`ShiftPlan` takes `shift.x` too). Code: zed `win
   of a chat are in one column). The code is zed `window/scroll_patch/rebuild.rs`. A child that is no relocatable root, an id the builder does not know, or a page without a builder
   is `NotRelocatable.entered`. The same build serves a root that is not culled whose recording runs out: when a scroll puts it where its region does not cover the clip
   (`Region.top`, `.bottom`, `.side`) or under a clip that differs (`Clip`), the translate builds it again where it is (and records it around where it is now) when the builder knows
-  it, as the list does for a row, and holds the frame as before when it does not; a culled root that stays apart is not built for that.
+  it, as the list does for a row, and holds the frame as before when it does not; a culled root that stays apart is not built for that. Nor is a root that the shift
+  puts where culling would leave it out: the scroller keeps what culling measured every kept root against (its box and what is painted below it, with the outset, `Reaches` in
+  zed `scroll_patch/div.rs`, made by the same function as the cull test), and a root whose recording runs out where those are both clear of the clip is moved as it is, and its
+  clipped-away operations are what a frame built whole leaves of it (a root that culling reaches later is replayed from a recording it fits: culling does not turn a recording
+  into an empty one, only a build under culling does). It is built when it meets the clip. `runsRebuilt` counts every root built again, `runsUncovered` those among them whose
+  recording ran out (the rest were culled roots coming into reach), and `runsApart` the roots a scroll left as they were by this rule, once per root and frame.
 
 - **Roots with differing z-indexes decline.** Roots that differ in `z-index` and are lifted into a stacking context outside the scroller are painted where that
   context paints them, ordered by it, so what a run left in the frame is not the recording's operations placed one after the other. The classifier calls such a frame
