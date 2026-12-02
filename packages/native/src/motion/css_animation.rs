@@ -2111,6 +2111,22 @@ impl CssAnimations {
         })
     }
 
+    /// Adds to `into` the elements with a run in effect (current, or filling) on `z-index` or `visibility`, with what they run on
+    /// as `Z_INDEX_RUN` and `VISIBILITY_RUN`: the animations a style owns and the ones a script made (`animate`), a dormant
+    /// element's among them. Read from the runs and not from what a build saw, for a run started since the last frame is here.
+    pub(crate) fn stacking_runs(&self, into: &mut Vec<(u64, u8)>) {
+        for (id, state) in &self.states {
+            let bits = state
+                .every_run()
+                .filter(|run| run.is_relevant())
+                .flat_map(|run| run.properties.iter())
+                .fold(0, |bits, key| bits | key.stacking_run());
+            if bits != 0 {
+                into.push((*id, bits));
+            }
+        }
+    }
+
     /// `id` is left dormant by the frame being built: its clock is carried on by
     /// `advance_dormant`, and `dormant_wake` says when that is due.
     pub(crate) fn enter_dormant(&mut self, id: u64) {
@@ -5648,6 +5664,37 @@ mod tests {
 
     fn bare() -> StyleDesc {
         style("{}")
+    }
+
+    #[test]
+    fn a_run_on_a_z_index_or_a_visibility_is_a_stacking_run_from_the_moment_a_script_makes_it_until_it_is_gone() {
+        const STACKING: &str = r#"[{ "offset": 0, "zIndex": 5 }, { "offset": 1, "zIndex": 5 }]"#;
+        const HIDING: &str = r#"[{ "offset": 0, "visibility": "hidden" }, { "offset": 1, "visibility": "hidden" }]"#;
+        let runs = |frames: &Frames| {
+            let mut runs = Vec::new();
+            frames.animations.stacking_runs(&mut runs);
+            runs
+        };
+        let mut frames = Frames::new();
+        assert!(runs(&frames).is_empty());
+        // No frame has been drawn since the script made it.
+        let ramp = animate(&mut frames, 0, RAMP, timing(1000.0, |_| {}));
+        assert!(runs(&frames).is_empty(), "an opacity is no stacking run");
+        command(&mut frames, 0, ramp, Command::Cancel);
+        let id = animate(&mut frames, 0, STACKING, timing(1000.0, |update| update.fill = Some(FillMode::Forwards)));
+        assert_eq!(runs(&frames), [(1, crate::motion::Z_INDEX_RUN)]);
+        // Finished, and filling: still in effect.
+        frames.frame(0, &bare());
+        frames.frame(1500, &bare());
+        assert_eq!(runs(&frames), [(1, crate::motion::Z_INDEX_RUN)], "a fill is in effect");
+        command(&mut frames, 1500, id, Command::Cancel);
+        assert!(runs(&frames).is_empty(), "cancelled");
+        // Without a fill the run is gone when it ends.
+        animate(&mut frames, 1500, HIDING, timing(1000.0, |_| {}));
+        assert_eq!(runs(&frames), [(1, crate::motion::VISIBILITY_RUN)]);
+        frames.frame(1500, &bare());
+        frames.frame(2600, &bare());
+        assert!(runs(&frames).is_empty(), "ended with no fill");
     }
 
     #[test]
