@@ -22,23 +22,30 @@ export interface MotionBindingHost {
   motionReleases: Array<() => void>
 }
 
+/** Whether `style` holds a motion value. It allocates nothing, so a host asks it before `splitMotionStyle` on every style set. */
+export function hasMotionValue(style: object | null | undefined): boolean {
+  if (style == null) return false
+  for (const key in style) {
+    if (Object.hasOwn(style, key) && isMotionValue(Reflect.get(style, key))) return true
+  }
+  return false
+}
+
 export function splitMotionStyle(
   style: object | null | undefined
 ): { style: StyleDesc | undefined; motionValues: Record<string, MotionValue> | undefined } {
   if (style == null) return { style: undefined, motionValues: undefined }
-  let motionValues: Record<string, MotionValue> | undefined
-  const plain: Record<string, unknown> = {}
-  for (const key of Object.keys(style)) {
-    const value: unknown = Reflect.get(style, key)
-    if (isMotionValue(value)) {
-      motionValues ??= {}
-      motionValues[key] = value
-    } else {
-      plain[key] = value
-    }
-  }
   // Untouched when it holds no motion value, so the common style is not copied.
-  return { style: (motionValues ? plain : style) as StyleDesc, motionValues }
+  if (!hasMotionValue(style)) return { style: style as StyleDesc, motionValues: undefined }
+  const motionValues: Record<string, MotionValue> = {}
+  const plain: Record<string, unknown> = {}
+  for (const key in style) {
+    if (!Object.hasOwn(style, key)) continue
+    const value: unknown = Reflect.get(style, key)
+    if (isMotionValue(value)) motionValues[key] = value
+    else plain[key] = value
+  }
+  return { style: plain as StyleDesc, motionValues }
 }
 
 const MOTION_TRANSFORM_WIRE_NAMES: Record<string, string> = { scale: "motionScale", rotate: "motionRotate" }

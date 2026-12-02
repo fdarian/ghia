@@ -23,17 +23,16 @@ function textImports(): Plugin {
   }
 }
 
-// StyleX collects the CSS of the files that import it (and only those: the plugin skips every other file). It serves that CSS
-// to a page over HTTP, which `ghia dev` (a Vite server in middleware mode, no listener) never reaches, so the same CSS the
-// plugin would write at build time is handed over as a module: `import css from "virtual:stylex-css"` in the file that renders it.
-// The CSS is complete only once every StyleX file is transformed, and when that is differs by mode. `ghia dev`'s module runner
-// loads modules in import order, so a file that imports the StyleX files before the virtual module reads it whole at load time.
-// A build loads modules in parallel (the virtual module is loaded while the StyleX files are still being transformed), so the
-// module exports a placeholder there and `generateBundle`, after every transform, writes the CSS over its literal in the chunks.
+// StyleX collects the CSS of the files that import it (and only those: the plugin skips every other file). A build needs nothing
+// more: the plugin appends that CSS to a CSS asset the app's bare `import "./x.css"` produced (the web's rule too), and `ghia build`
+// turns CSS assets into code. `ghia dev` serves StyleX's dev origin (its runtime, the CSS route and its update event), but the runtime
+// writes its `<style>` into `document.head`, which cannot be written before the first `render()`, so an entry that awaits before
+// rendering would lose StyleX's CSS until an edit. This bridge stays until the document can be written before the first render: the
+// CSS the plugin collected is handed over as a module, `import css from "virtual:stylex-css"` in the file that renders it.
+// `ghia dev`'s module runner loads modules in import order, so a file that imports the StyleX files before the virtual module reads
+// the CSS whole at load time. A build exports an empty string, since the stylesheet already comes from the CSS asset.
 const stylexPlugin = stylex.vite({ useCSSLayers: true })
 const STYLEX_CSS_ID = "virtual:stylex-css"
-const STYLEX_CSS_PLACEHOLDER = "__GHIA_STYLEX_CSS_PLACEHOLDER__"
-const STYLEX_CSS_PLACEHOLDER_LITERAL = new RegExp(`(["'\`])${STYLEX_CSS_PLACEHOLDER}\\1`, "g")
 const STYLEX_CSS_MODULE_ID = `\0${STYLEX_CSS_ID}`
 function stylexCss(): Plugin {
   return {
@@ -43,24 +42,10 @@ function stylexCss(): Plugin {
     },
     load(id) {
       if (id !== STYLEX_CSS_MODULE_ID) return
-      if (this.environment.mode === "build") return `export default ${JSON.stringify(STYLEX_CSS_PLACEHOLDER)}`
+      if (this.environment.mode === "build") return `export default ""`
       const css: string = stylexPlugin.__stylexCollectCss()
       if (css === "") throw new Error(`${STYLEX_CSS_ID} was imported before any StyleX file was transformed`)
       return `export default ${JSON.stringify(css)}`
-    },
-    generateBundle(_options, bundle) {
-      const chunks = Object.values(bundle).filter((item) => item.type === "chunk" && item.moduleIds.includes(STYLEX_CSS_MODULE_ID))
-      if (chunks.length === 0) return
-      const css: string = stylexPlugin.__stylexCollectCss()
-      if (css === "") throw new Error(`${STYLEX_CSS_ID} was imported, but no StyleX file was transformed`)
-      const literal = JSON.stringify(css)
-      for (const chunk of chunks) {
-        if (chunk.type !== "chunk") continue
-        const code = chunk.code.replace(STYLEX_CSS_PLACEHOLDER_LITERAL, () => literal)
-        if (code === chunk.code) throw new Error(`${STYLEX_CSS_ID} is in ${chunk.fileName}, but its placeholder is not in the chunk's code`)
-        // Assigning marks the chunk as modified in Rolldown, which empties its `modules`; only a chunk that changed is assigned.
-        chunk.code = code
-      }
     },
   }
 }

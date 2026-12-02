@@ -52,6 +52,11 @@
       "import": "./dist/idle-gc.js",
       "default": "./dist/idle-gc.js"
     },
+    "./imported-styles": {
+      "types": "./dist/css/imported-styles.d.ts",
+      "import": "./dist/css/imported-styles.js",
+      "default": "./dist/css/imported-styles.js"
+    },
     "./roots": {
       "types": "./dist/roots.d.ts",
       "import": "./dist/roots.js",

@@ -333,6 +333,28 @@ describe.skipIf(!hasNativeTestRenderer)("Solid motion values in style", () => {
     expect(wide.host).toBeUndefined()
   })
 
+  it("binds a value when a mounted element's style goes from plain to one with it, and unbinds going back", () => {
+    const app = createTestRoot()
+    app.renderer.clockPause()
+    const wide = motionValue(90)
+    const [style, setStyle] = createSignal<Record<string, number | MotionValue<number>>>({ width: 20, height: 10 })
+    app.render(() => (
+      <div style={row}>
+        <div testId="box" style={style()} />
+      </div>
+    ))
+    expect(sizeOf(app.renderer, "box").width).toBe(20)
+    expect(wide.host).toBeUndefined()
+
+    app.flushSync(() => setStyle({ width: wide, height: 10 }))
+    expect(wide.host).toBe(app.renderer)
+    expect(sizeOf(app.renderer, "box").width).toBe(90)
+
+    app.flushSync(() => setStyle({ width: 35, height: 10 }))
+    expect(wide.host).toBeUndefined()
+    expect(sizeOf(app.renderer, "box").width).toBe(35)
+  })
+
   it("keeps a shared value bound when an element mounts again before the flush", () => {
     const app = createTestRoot()
     app.renderer.clockPause()

@@ -11666,7 +11666,7 @@ fn retained_root(
     if skip.ignores_text_color {
         retained = retained.ignoring_text_color();
     }
-    retained = retained.cull_outset(skip.subtree.outset());
+    retained = retained.cull_outset(skip.subtree.outset()).reach_outset(skip.subtree.painted_outset());
     if let Some(z) = skip.lift_z {
         retained = retained.lift_z(z);
     }
@@ -11743,7 +11743,6 @@ pub(crate) fn replay_hook(
             gpui::RetainedPhase::LiftedBegin(rel) => return tapes.begin_lifted(id, rel),
             gpui::RetainedPhase::LiftedEnd => return tapes.end_lifted(id),
             gpui::RetainedPhase::LiftedPaint(rel) => crate::tape::Phase::Lifted(rel),
-            gpui::RetainedPhase::Scrolled(shift) => return tapes.shift(window.window_handle().window_id(), id, shift),
         };
         tapes.replay(window.window_handle().window_id(), id, phase, delta, &tapes.doc_of(id));
     }
@@ -11818,7 +11817,8 @@ fn recorded_root(
     let hook = replay_hook(id, ctx.tapes.clone(), ctx.measurements.clone(), ctx.doc_path());
     let mut retained = gpui::retained(retained_id(id), recording.token, taped_build(id, element, ctx.tapes.clone(), ctx.doc_path()))
         .on_replay_translated(hook)
-        .cull_outset(recording.subtree.outset());
+        .cull_outset(recording.subtree.outset())
+        .reach_outset(recording.subtree.painted_outset());
     if let Some(overscan) = recording.overscan {
         retained = retained.relocatable(overscan);
     }
@@ -12743,7 +12743,7 @@ fn build_element_unpumped(
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 );
-                build_host_container(element, style, stacking_root || pseudo_context, lift_absorbed, places_absolute, ctx, window, cx)
+                build_host_container(element, style, stacking_root || pseudo_context, lift_absorbed, places_absolute, escapes, ctx, window, cx)
             }
         }
         "virtual-list" => {
@@ -12850,6 +12850,7 @@ fn build_element_unpumped(
                 crate::layout::cull::Subtree::of_element(
                     crate::layout::cull::Subtree::empty(),
                     style,
+                    escapes,
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 )
@@ -13233,6 +13234,7 @@ pub(crate) fn build_host_container(
     forced_context: bool,
     lift_absorbed: bool,
     places_absolute: bool,
+    escapes: bool,
     ctx: &mut BuildCtx,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<GpuixView>,
@@ -13513,6 +13515,7 @@ pub(crate) fn build_host_container(
     ctx.subtree = crate::layout::cull::Subtree::of_element(
         ctx.subtree,
         style,
+        escapes,
         &ctx.inherited.colors,
         &ctx.inherited.lengths,
     );

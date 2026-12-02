@@ -1,0 +1,2 @@
+/* Empty on purpose. The StyleX plugin appends the stylesheet it extracts to a CSS file the build already has, and a build
+   with none has the plugin write one itself, which nothing applies. `stack.tsx` imports this file for that. */
