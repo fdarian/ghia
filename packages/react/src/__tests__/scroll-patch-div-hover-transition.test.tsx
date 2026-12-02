@@ -533,10 +533,9 @@ describeNative("a row of a div scroller with a colour transition under the hover
     }
   }
 
-  // The smooth scroll takes the row that runs wholly out of the clip, and the hover follows the scroll at its end: the row the pointer left runs back, a
-  // tick of it is a patch, and it paints a quad that the clip hides, which a frame built whole leaves out of its operations. The pictures are the same;
-  // the verifier compares the operation log of a root outside its clip (it does so for a root painted in its region), so it skips here.
-  unverified("shows what patching off shows for a smooth scroll that starts in the run", () => {
+  // The smooth scroll takes the row that runs wholly out of the clip, and the hover follows the scroll at its end: the row the pointer left runs back.
+  // A tick of a root wholly outside its clip is a frame built whole (`OutsideClip`), as it culls the root, so the verifier finds the logs equal.
+  it("shows what patching off shows for a smooth scroll that starts in the run", () => {
     const on = smooth("on")
     const off = smooth("patch-off")
     sameAsOff(on, off, "patching off")
