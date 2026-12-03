@@ -895,8 +895,11 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
         }
       })
       sameAsOff(shown)
-      // The verifier records no box root gpui knows (`Box:UnknownUnit`), so the commit is declined before it is built.
-      if (layout === "anchor" || !verifying) expect(shown.on.unpatchable.RunInRelaidRoot, "the commit").toBeGreaterThanOrEqual(1)
+      // The verifier records no box root gpui knows (`Box:UnknownUnit`), so the commit is declined before it is built. The box is a root
+      // the document may move now, which gpui does not know as a box either: unverified it is the same decline (as many refusals and
+      // patches as before, only the reason of the commit differs).
+      if (layout === "anchor") expect(shown.on.unpatchable.RunInRelaidRoot, "the commit").toBeGreaterThanOrEqual(1)
+      else if (!verifying) expect(shown.on.unpatchable["Box:UnknownUnit"], "the commit").toBeGreaterThanOrEqual(1)
       expect(shown.off.unpatchable.RunInRelaidRoot).toBeUndefined()
     })
   }

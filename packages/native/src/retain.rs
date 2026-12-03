@@ -341,6 +341,11 @@ impl Dynamic {
     /// is running can be asked of its own state (`Sources::dormant`).
     pub(crate) const OWN: u8 =
         Self::Motion as u8 | Self::Transition as u8 | Self::Animation as u8 | Self::MotionValues as u8 | Self::Blink as u8;
+
+    /// The kinds that run for as long as the element lives and only paint, so that the element is dormant when it is culled
+    /// (`Dormancy`): a transition ends by itself and a caret is one clock, and neither is a reason to keep a recording from
+    /// being culled at the clip.
+    pub(crate) const RUNS_ON: u8 = Self::Motion as u8 | Self::Animation as u8 | Self::MotionValues as u8 | Self::InlineMotion as u8;
 }
 
 /// What the build of an element is a function of that the retained tree can see.
@@ -438,6 +443,8 @@ struct Record {
     lifts: bool,
     /// gpui is not asked to move a recording of it (`Node::blocks_move`).
     blocks_move: bool,
+    /// The element or something in it runs a loop (`Dynamic::RUNS_ON`): `Below::animated`.
+    animated: bool,
     /// Something it hands to the context around it is a retained root of its own, `Below::lifted_roots`.
     lifted_roots: bool,
     /// The element or something in it carries the relevance watch, `Below::watched` for the parent.
@@ -556,8 +563,7 @@ const CHANGED: usize = UNDER + Exclusion::ALL.len();
 const SPINE: usize = CHANGED + Cause::ALL.len();
 const ESCAPES: usize = SPINE + 1;
 const MOVED: usize = ESCAPES + 1;
-const OVERSIZED: usize = MOVED + 1;
-pub(crate) const RETAINED: usize = OVERSIZED + 1;
+pub(crate) const RETAINED: usize = MOVED + 1;
 pub(crate) const SLOTS: usize = RETAINED + 1;
 
 /// What a counted slot is called in a report.
@@ -569,7 +575,6 @@ pub(crate) fn slot_name(slot: usize) -> String {
         SPINE => "spine".to_owned(),
         ESCAPES => "escapes".to_owned(),
         MOVED => "moved:scroll".to_owned(),
-        OVERSIZED => "oversized:scroll".to_owned(),
         RETAINED => "retained".to_owned(),
         _ => unreachable!("no slot {slot}"),
     }
@@ -672,14 +677,11 @@ impl Scroller {
         self.fits(id) == Some(true)
     }
 
-    /// Whether the element's last box is too big for a root, if it has one. What a box of a `div` scroller holds past it counts
-    /// (`ElementBounds::overflow_width`): a box that is as small as the window and holds a page that is much taller (the body
-    /// of a document that scrolls) is the spine of what it holds and no root, as the box that holds the cards of a scroller is
-    /// when it is as tall as they are, and the boxes below it are the roots.
-    fn too_big(&self, id: u64) -> bool {
-        self.fits(id) == Some(false)
-    }
-
+    /// Whether the element's last box is small enough to be recorded to move, and so for a scroller to move; `None` if it has
+    /// none. What a box of a `div` scroller holds past it counts (`ElementBounds::overflow_width`): a box that is as small as
+    /// the window and holds a page that is much taller (the body of a document that scrolls) is the spine of what it holds,
+    /// and the boxes below it are what moves. It is not a reason for a box to be no root: one that does not fit is still
+    /// recorded and replayed where it is, with no overscan, and built in a frame that moves it.
     fn fits(&self, id: u64) -> Option<bool> {
         crate::automation::get_bounds(self.window, id).map(|bounds| {
             let (past_x, past_y) = if self.div { (bounds.overflow_width, bounds.overflow_height) } else { (0.0, 0.0) };
@@ -795,6 +797,11 @@ impl Node {
     /// [`Self::lifts_watched`] for what is, and [`Self::hands_lifts_out`] for what a patch declines.
     fn lifts_out(&self, below: &Below) -> bool {
         self.lifts_watched(below) || self.hands_lifts_out(below)
+    }
+
+    /// Whether a loop that only ends with the element runs on it (`Dynamic::RUNS_ON`).
+    fn runs_on(&self) -> bool {
+        self.vol.dynamic & Dynamic::RUNS_ON != 0
     }
 
     /// Whether the element lifts itself and carries the relevance watch, or has one below it. A replay that
@@ -956,6 +963,10 @@ struct Below {
     escapes: bool,
     /// Something below was built with a motion running on it.
     dynamic: bool,
+    /// Something below runs a loop that only ends with the element (`Dynamic::RUNS_ON`), built now or skipped asleep: the element
+    /// is recorded to be culled at the clip of its scroller and not past it, since an element in the band
+    /// that overscan adds is not culled, and so is not dormant, and is built by every frame.
+    animated: bool,
     /// Something below has more than a transition that only paints running on it ([`runs_a_paint_transition`]): a root that a
     /// patch repaints holds the transitions a hover or a commit starts in it, and nothing else that runs.
     busy: bool,
@@ -3824,7 +3835,7 @@ impl Retain {
                     Some(wrapped) if self.layout_only => wrapped,
                     _ => node
                         .scroller
-                        .filter(|scroller| scroller.holds(node.id) && !record.blocks_move)
+                        .filter(|scroller| scroller.holds(node.id) && !record.blocks_move && !record.animated)
                         .map(|scroller| scroller.overscan),
                 };
                 let planned = overscan.is_some() && moved && record.seasoned;
@@ -3899,14 +3910,11 @@ impl Retain {
         if node.exclusion.is_some() {
             return Err(Kept::Excluded);
         }
-        // A root under a scroller is one gpui can move or one that is built: a box too big to be
-        // recorded to move is not a root, and what is moved by a scroller is built unless it can be.
-        // What a subtree built late holds is built with it, since the recording of a subtree in
-        // another cannot be put elsewhere on its own.
-        if self.inside_relocatable
-            || node.scroller.is_some_and(|scroller| scroller.too_big(node.id))
-            || (node.moved && !self.relocates(node, self.records.get(&node.id)))
-        {
+        // A root under a scroller is one gpui can move or one that is built: what is moved by a scroller is built unless it
+        // can be (a box too big to be recorded to move is a root that stays, and is built in a frame that moves it). What a
+        // subtree built late holds is built with it, since the recording of a subtree in another cannot be put elsewhere on
+        // its own.
+        if self.inside_relocatable || (node.moved && !self.relocates(node, self.records.get(&node.id))) {
             return Err(Kept::Moved);
         }
         if self.deltas.spine.contains(&node.id) {
@@ -4037,13 +4045,11 @@ impl Retain {
         if !sticky_root && !self.worth(own.size, node.costly) {
             return None;
         }
-        if node.scroller.is_some_and(|scroller| scroller.too_big(node.id)) {
-            return None;
-        }
         let lifts = node.lift_z.is_some() || lifts_out;
+        let animated = own.animated || node.runs_on();
         let overscan = node
             .scroller
-            .filter(|scroller| !blocks_move && scroller.fits(node.id) != Some(false))
+            .filter(|scroller| !blocks_move && !animated && scroller.fits(node.id) != Some(false))
             .map(|scroller| scroller.overscan);
         Some(Recording {
             // No frame replays a sticky root from a recording: the box stays where the containing block and the scrollport put it, which the
@@ -4080,6 +4086,7 @@ impl Retain {
             // last build folded, which is `Record::lifts`, and the same goes for the watch.
             (Some(_), Some(record)) => {
                 own.lifted_roots = record.lifted_roots;
+                own.animated = record.animated;
                 (record.lifts, record.epoch, record.token, record.holes, record.watches)
             }
             (Some(_), None) => unreachable!("an element is skipped by the record of its last build"),
@@ -4148,6 +4155,7 @@ impl Retain {
         }
         parent.escapes |= escaped;
         parent.size += size;
+        parent.animated |= own.animated || node.runs_on();
         parent.dynamic |= own.dynamic || (node.skipped.is_none() && node.vol.dynamic != 0);
         parent.busy |= own.busy || (node.skipped.is_none() && node.vol.dynamic != 0 && !node.runs_a_paint_transition());
         if parent.excluded.is_none() {
@@ -4625,20 +4633,13 @@ impl Retain {
                 && node.skipped.is_none()
                 && node.scroller.is_some_and(|scroller| scroller.holds(node.id));
             let relocates = holds && !self.relocation.resting;
-            let too_big = eligible
-                && node.skipped.is_none()
-                && node.scroller.is_some_and(|scroller| scroller.too_big(node.id));
-            let oversized = clean && too_big;
             // What a scroller that only appeared moves is not a loss: the frame after it finds the rows still.
             let carried = (node.moved || self.moved[at]) && self.deltas.scrolling && !relocates;
-            candidates |= node.skipped.is_some() || (eligible && self.worth(own.size, node.costly) && !carried && !too_big);
+            candidates |= node.skipped.is_some() || (eligible && self.worth(own.size, node.costly) && !carried);
 
             let slot = if parent.is_some_and(|parent| self.retained[parent]) {
                 self.retained[at] = true;
                 RETAINED
-            } else if oversized {
-                counts[OVERSIZED] += 1;
-                OVERSIZED
             } else if node.skipped.is_none() && clean && eligible && self.moved[at] && !relocates {
                 counts[MOVED] += 1;
                 MOVED
@@ -4719,6 +4720,7 @@ impl Retain {
                     lift_run: node.lift_run,
                     lifts,
                     blocks_move,
+                    animated: own.animated || node.runs_on(),
                     lifted_roots: own.lifted_roots,
                     watches: node.watches_relevance || own.watched,
                     holes,
@@ -7160,7 +7162,7 @@ mod tests {
     }
 
     #[test]
-    fn a_box_of_a_div_scroller_whose_content_reaches_past_it_by_more_than_the_roots_budget_is_no_root() {
+    fn a_box_of_a_div_scroller_whose_content_reaches_past_it_by_more_than_the_roots_budget_is_not_moved() {
         let window = gpui::WindowId::from(3);
         let viewport = gpui::size(gpui::px(800.0), gpui::px(600.0));
         let scroller = |div| Scroller { window, viewport, overscan: gpui::px(1800.0), div, key: 0 };
@@ -7171,14 +7173,14 @@ mod tests {
         };
         // Window-sized and holding a page of 54 000: the spine, as the body of a document is.
         past(2, 54000.0);
-        assert!(scroller(true).too_big(2) && !scroller(true).holds(2));
+        assert!(!scroller(true).holds(2) && scroller(true).fits(2) == Some(false));
         // A few pixels of text past a fixed box is no reason: still a root.
         past(3, 6.0);
-        assert!(scroller(true).holds(3) && !scroller(true).too_big(3));
+        assert!(scroller(true).holds(3) && scroller(true).fits(3) == Some(true));
         // The rows of a list are not judged by what they hold past them.
         assert!(scroller(false).holds(2));
         // A box that has not painted has no figure: neither.
-        assert!(!scroller(true).holds(4) && !scroller(true).too_big(4));
+        assert!(!scroller(true).holds(4) && scroller(true).fits(4).is_none());
     }
 
     #[test]
@@ -7222,6 +7224,70 @@ mod tests {
         page.edit(1);
         let skip = page_in(&mut page, false, None).expect("the build recorded it where it stays");
         assert_eq!(skip.overscan, None);
+    }
+
+    #[test]
+    fn a_box_of_a_div_scroller_that_does_not_fit_is_recorded_and_skipped_where_it_stays() {
+        let window = gpui::WindowId::from(7);
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(800.0), gpui::px(600.0)), overscan: gpui::px(1800.0), div: true, key: 0 };
+        let mut bounds = crate::automation::ElementBounds::plain(0.0, 0.0, 800.0, 600.0);
+        bounds.overflow_height = 54000.0;
+        crate::automation::set_bounds(window, 2, bounds);
+        let mut page = Units::new();
+        assert!(page_in(&mut page, false, Some(scroller)).is_none());
+        page.edit(1);
+        let skip = page_in(&mut page, false, Some(scroller)).expect("a box too big to be moved is a root that stays: the frame that moves nothing skips it");
+        assert_eq!(skip.overscan, None, "and it is not recorded to be moved");
+        // A frame that moves its scroller builds it: what gpui would put elsewhere is a recording of the root that fits.
+        page.scrolls.insert(1, gpui::ScrollHandle::new());
+        page.edit(1);
+        page.edit(2);
+        assert!(page_in(&mut page, false, Some(scroller)).is_none(), "2 was edited");
+        page.edit(1);
+        assert!(page_in(&mut page, false, Some(scroller)).is_some());
+        page.scrolls[&1].set_offset(gpui::point(gpui::px(0.0), gpui::px(-40.0)));
+        page.edit(1);
+        assert!(page_in(&mut page, false, Some(scroller)).is_none(), "built where the scroller moved it");
+    }
+
+    /// A frame of the page in which 3, inside the root 2 of the scroller, runs a loop that paints, and `culled` says whether
+    /// the frame finds it dormant. Gives the skip of 2.
+    fn animated_page(page: &mut Units, scroller: Scroller, culled: bool, runs: bool) -> Option<Skip> {
+        let ask = move |id: u64| id == 3 && culled;
+        let mut sources = sources_of(&page.tree, &page.focus, &page.handles, &page.scrolls, &[], false);
+        sources.dormant = &ask;
+        page.retain.begin_frame(sources);
+        let mut skip = None;
+        page.element(1, None, |page| {
+            skip = page.enter_in(2, Some(scroller));
+            if skip.is_none() {
+                page.retain.stacking(|| (None, true));
+                page.element(3, runs.then_some(true), |_| {});
+                page.leaf(4);
+                page.retain.exit();
+            }
+        });
+        page.retain.finish_frame();
+        skip
+    }
+
+    #[test]
+    fn a_root_that_holds_a_loop_is_recorded_to_be_culled_at_the_clip_of_its_scroller_and_not_past_it() {
+        let window = gpui::WindowId::from(8);
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(800.0), gpui::px(600.0)), overscan: gpui::px(1800.0), div: true, key: 0 };
+        crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
+        for (runs, overscan) in [(false, Some(gpui::px(1800.0))), (true, None)] {
+            let mut page = Units::new();
+            assert!(animated_page(&mut page, scroller, false, runs).is_none());
+            // The loop is found dormant (culled, and it only paints): the root around it is skipped. A band of overscan around the clip
+            // keeps what is in it from being culled, so a loop in it would never be dormant and the root would be built by every frame.
+            let skip = (0..3)
+                .find_map(|_| {
+                    page.edit(1);
+                    animated_page(&mut page, scroller, runs, runs)
+                }).expect("skipped");
+            assert_eq!(skip.overscan, overscan, "a loop runs: {runs}");
+        }
     }
 
     /// A frame of the page in which 2 holds the content a read forces (`forced`) or skips, edited so that it is
