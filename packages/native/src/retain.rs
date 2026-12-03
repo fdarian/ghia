@@ -3396,6 +3396,11 @@ impl Retain {
         false
     }
 
+    /// Whether a box root of the last frame built whole is above `id` in the tree.
+    pub(crate) fn is_in_box_root(&self, tree: &crate::retained_tree::RetainedTree, id: u64) -> bool {
+        self.nested_in(tree, id, &self.plan.box_ids)
+    }
+
     /// Whether an element of `roots` is above `id` in the tree.
     fn nested_in(&self, tree: &crate::retained_tree::RetainedTree, id: u64, roots: &FxHashSet<u64>) -> bool {
         let mut at = tree.elements.get(&id).and_then(|element| element.parent);

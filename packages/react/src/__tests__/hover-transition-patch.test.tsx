@@ -901,6 +901,9 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       if (layout === "anchor") expect(shown.on.unpatchable.RunInRelaidRoot, "the commit").toBeGreaterThanOrEqual(1)
       else if (!verifying) expect(shown.on.unpatchable["Box:UnknownUnit"], "the commit").toBeGreaterThanOrEqual(1)
       expect(shown.off.unpatchable.RunInRelaidRoot).toBeUndefined()
+      // The tick that ends the run of a unit in a box root is built whole: the frame after records the box (its scroller moves it), and the
+      // unit inside has no recording of its own for the verifier to compare the patch of the last tick with.
+      if (layout === "box") expect(shown.on.unpatchable.RunEnded, "the tick that ends the run").toBe(1)
     })
   }
 
