@@ -143,14 +143,15 @@ impl ColorContext {
     /// This element's computed `color`. A build that reads it reads the colour the element inherits
     /// unless an element between declared its own.
     pub(crate) fn current(&self) -> gpui::Rgba {
-        self.note_read();
+        reads::note(self.current_origin);
         self.current
     }
 
     /// Notes that what is built from this context depends on `current` without asking for it: text
     /// takes its colour from gpui's text style, which `declared` of the nearest element above sets.
+    /// Unlike a read of `current`, that is a read of the colour gpui paints with (`Frame::close_text`).
     pub(crate) fn note_read(&self) {
-        reads::note(self.current_origin);
+        reads::note_text(self.current_origin);
     }
 
     /// Runs `build`, and says what it read of the colour this context has.
@@ -164,6 +165,12 @@ impl ColorContext {
             ColorReads::Other
         };
         (built, reads)
+    }
+
+    /// Whether `build` reads the colour this context has, as a question about a style that is not
+    /// built from it: what it reads is not a read of the element being built.
+    pub(crate) fn would_read(&self, build: impl FnOnce()) -> bool {
+        reads::mute(build).1 != u64::MAX
     }
 
     /// The text colour this element sets on gpui, which is not a read: it sets it.
@@ -204,6 +211,8 @@ pub(crate) mod reads {
         static OPEN: Cell<u64> = const { Cell::new(0) };
         /// The least place noted while the open element was built, with what is below it.
         static LOWEST: Cell<u64> = const { Cell::new(u64::MAX) };
+        /// The least place whose text colour (the colour of gpui's text style) was noted, with what is below it.
+        static LOWEST_TEXT: Cell<u64> = const { Cell::new(u64::MAX) };
     }
 
     /// A retained element being built: closing it says what it read.
@@ -212,6 +221,7 @@ pub(crate) mod reads {
         number: u64,
         outer: u64,
         outer_lowest: u64,
+        outer_lowest_text: u64,
     }
 
     pub(crate) fn open() -> Frame {
@@ -221,6 +231,7 @@ pub(crate) mod reads {
             number,
             outer: OPEN.replace(number),
             outer_lowest: LOWEST.replace(u64::MAX),
+            outer_lowest_text: LOWEST_TEXT.replace(u64::MAX),
         }
     }
 
@@ -228,10 +239,23 @@ pub(crate) mod reads {
         /// Whether the element read the colour it inherits. What it read goes on to the element
         /// around it, which reads what is above that.
         pub(crate) fn close(self) -> bool {
+            self.close_both().0
+        }
+
+        /// Whether the element took the colour of the text style around it (text, a marker, an adapter's): the colour gpui
+        /// paints with, which a patch of a root recorded under a fixed one paints under again (`ignoring_text_color`). A
+        /// `currentColor` that resolves to a colour is no such read: it is a value, resolved from the context it is built with.
+        pub(crate) fn close_text(self) -> bool {
+            self.close_both().1
+        }
+
+        fn close_both(self) -> (bool, bool) {
             let lowest = LOWEST.get();
+            let lowest_text = LOWEST_TEXT.get();
             OPEN.set(self.outer);
             LOWEST.set(self.outer_lowest.min(lowest));
-            lowest < self.number
+            LOWEST_TEXT.set(self.outer_lowest_text.min(lowest_text));
+            (lowest < self.number, lowest_text < self.number)
         }
     }
 
@@ -244,6 +268,20 @@ pub(crate) mod reads {
         LOWEST.set(LOWEST.get().min(origin));
     }
 
+    pub(super) fn note_text(origin: u64) {
+        note(origin);
+        LOWEST_TEXT.set(LOWEST_TEXT.get().min(origin));
+    }
+
+    /// Runs `build` and says the least place it noted (`u64::MAX` for none), which does not go on
+    /// to the element being built: the work is a question about the style, not a build of it.
+    pub(super) fn mute<R>(build: impl FnOnce() -> R) -> (R, u64) {
+        let outer = LOWEST.replace(u64::MAX);
+        let built = build();
+        let seen = LOWEST.replace(outer);
+        (built, seen)
+    }
+
     /// Runs `build` and says the least place it noted (`u64::MAX` for none), which goes on to the
     /// element being built as if `build` had run unwatched.
     pub(super) fn watch<R>(build: impl FnOnce() -> R) -> (R, u64) {
@@ -252,6 +290,12 @@ pub(crate) mod reads {
         let seen = LOWEST.replace(outer.min(LOWEST.get()));
         (built, seen)
     }
+}
+
+/// Runs `validate`, a question about a style that is not built from a context: what it reads is not a read of the element
+/// being built.
+pub(crate) fn unread<R>(validate: impl FnOnce() -> R) -> R {
+    reads::mute(validate).0
 }
 
 /// What a piece of work read of the colour a context inherits, see [`ColorContext::watch_reads`].
@@ -370,6 +414,12 @@ impl ColorContext {
 
     pub(crate) fn resolve(&self, value: &str) -> Option<gpui::Rgba> {
         resolve_color(value, self)
+    }
+
+    /// Whether `value` is a colour, which is no read of `current`: a declaration that another one
+    /// overrides is validated here, and only the colour that wins is resolved (and read).
+    pub(crate) fn is_valid(&self, value: &str) -> bool {
+        reads::mute(|| resolve_color(value, self)).0.is_some()
     }
 
     /// Whether every colour resolves the same in both. `resolve_unclamped` reads
@@ -963,6 +1013,24 @@ mod tests {
         context.current();
         assert!(card.close(), "the card reads what the page set");
         assert!(!page.close(), "the page set it");
+    }
+
+    #[test]
+    fn a_currentcolor_value_is_a_read_of_the_colour_and_no_read_of_the_text_colour() {
+        let context = ColorContext::root(Scheme::Light).descend(&style(None, None));
+        let frame = reads::open();
+        context.current();
+        assert!(!frame.close_text(), "a value resolved from the context is not what gpui paints text with");
+        let frame = reads::open();
+        context.current();
+        assert!(frame.close(), "it is a read all the same");
+        let frame = reads::open();
+        context.note_read();
+        assert!(frame.close_text(), "text takes the colour of the text style");
+        let page = reads::open();
+        let card = reads::open();
+        context.note_read();
+        assert!(card.close_text() && page.close_text(), "what an element read goes on to the one around it");
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createRunnableDevEnvironment, DevEnvironment, type Plugin, type ResolvedConfig } from "vite"
 import { cssPlugins } from "./css.js"
+import { forwardDevSocket } from "./dev-origin/ws.js"
 import { inlineDevFontUrls } from "./font-urls.js"
 import { SERVER_PORT_SLOT_KEY } from "./protocol.js"
 import { createUiHotChannel, type UiHotChannel } from "./ui-channel.js"
@@ -16,7 +17,9 @@ export const PLUGIN_NAME = "ghia"
 
 const SERVER_PORT_MODULE = "virtual:ghia/server"
 const SERVER_MAIN_MODULE = "virtual:ghia/server-main"
-const APP_ID_MODULE = "virtual:ghia/app-id"
+export const APP_ID_MODULE = "virtual:ghia/app-id"
+export const DOM_GLOBALS_MODULE = "@ghia/native/dom-globals"
+export const PRELUDE_MODULE = "virtual:ghia/prelude"
 const RESOLVED_PREFIX = "\0"
 
 export interface GhiaOptions {
@@ -56,8 +59,41 @@ export interface GhiaPluginApi {
   readonly serverChannel: WorkerHotChannel
   /** Absolute path of the `compile.outfile` option; undefined when it is not set. Set once the config is resolved. */
   readonly compileOutfile: string | undefined
+  /**
+   * How a framework plugin registers itself in `configResolved`, whatever the order of the plugins. The adapter's
+   * registration module is one of its `imports`: the adapter is the document's node factory, so it loads before any
+   * script (an HTML script in `ghia dev` included) reads the document. `ghia()` chooses when it builds the entry and
+   * `virtual:ghia/prelude`, once the entry is final, see `preludeImportsFor`. A registration replaces an earlier one of
+   * the same `name`: the same plugin objects resolve again for each environment of a builder and for a server restart.
+   */
+  registerPreludeCandidate(candidate: PreludeCandidate): void
   /** The app id the runtime gets: the `appId` option, else the package name; undefined when there is neither. Set once the config is resolved. */
   readonly appId: string | undefined
+}
+
+export type PreludeCandidate = {
+  /** The framework, for the error that names the candidates. */
+  readonly name: string
+  /** Modules imported right after `@ghia/native/dom-globals`, in order. */
+  readonly imports: readonly string[]
+  /** Whether the framework compiles this entry (its `include` and `exclude`). */
+  compiles(entry: string): boolean
+}
+
+/**
+ * One framework registered loads its adapter whatever its filter says (a filter that excludes the entry
+ * still leaves one adapter to load); several are told apart by the entry. The adapter is the document's node factory and
+ * two adapters make `document.createElement` ambiguous, so an entry no one or more than one of them compiles is an error.
+ */
+function preludeImportsFor(candidates: readonly PreludeCandidate[], entry: string | undefined): readonly string[] {
+  if (candidates.length === 0) return []
+  if (candidates.length === 1) return candidates[0].imports
+  const names = candidates.map((candidate) => candidate.name).join(", ")
+  if (entry === undefined) throw new Error(`Several frameworks are registered (${names}) and the app has no entry to tell which one it loads. An app loads one adapter.`)
+  const chosen = candidates.filter((candidate) => candidate.compiles(entry))
+  if (chosen.length === 1) return chosen[0].imports
+  const which = chosen.length === 0 ? "none of them compiles" : `${chosen.map((candidate) => candidate.name).join(" and ")} compile`
+  throw new Error(`Several frameworks are registered (${names}) and ${which} the entry ${entry}. An app loads one adapter: set include and exclude so that exactly one framework compiles the entry.`)
 }
 
 export const ENTRY_FILE_NAMES: Record<string, string> = {
@@ -65,8 +101,9 @@ export const ENTRY_FILE_NAMES: Record<string, string> = {
   [SERVER_ENVIRONMENT_NAME]: "server.js",
 }
 
-const DOM_GLOBALS_IMPORT = 'import "@ghia/native/dom-globals";'
-const APP_ID_IMPORT = `import ${JSON.stringify(APP_ID_MODULE)};`
+const importOf = (id: string) => `import ${JSON.stringify(id)};`
+const DOM_GLOBALS_IMPORT = importOf(DOM_GLOBALS_MODULE)
+const APP_ID_IMPORT = importOf(APP_ID_MODULE)
 // Read by `@ghia/native` (js/shell/storage.ts) when `localStorage` is first used.
 const APP_ID_SLOT_KEY = "@ghia/native/app-id"
 
@@ -96,6 +133,7 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
   let serverEntry: string | undefined
   let compileOutfile: string | undefined
   let appId: string | undefined
+  const preludeCandidates = new Map<string, PreludeCandidate>()
   const uiChannel = createUiHotChannel()
   const serverChannel = options.server === undefined ? undefined : new WorkerHotChannel()
 
@@ -129,8 +167,12 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
               consumer: "server",
               dev: {
                 moduleRunnerTransform: true,
-                createEnvironment: (name, config) =>
-                  createRunnableDevEnvironment(name, config, { hot: true, transport: uiChannel }),
+                createEnvironment: (name, config, context) => {
+                  const environment = createRunnableDevEnvironment(name, config, { hot: true, transport: uiChannel })
+                  // `ghia dev` is the only server with `ws: false`. This runs before any `configureServer`, so a plugin's `server.ws.on` is never dropped.
+                  if (config.server.ws === false) forwardDevSocket(context.ws, environment.hot)
+                  return environment
+                },
               },
               resolve: {
                 conditions: UI_CONDITIONS,
@@ -237,6 +279,9 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
         if (id === APP_ID_MODULE && this.environment.name === ENVIRONMENT_NAME) {
           return RESOLVED_PREFIX + id
         }
+        if (id === PRELUDE_MODULE && this.environment.name === ENVIRONMENT_NAME) {
+          return RESOLVED_PREFIX + id
+        }
         if (id === SERVER_PORT_MODULE && this.environment.name === ENVIRONMENT_NAME) {
           return RESOLVED_PREFIX + id
         }
@@ -249,6 +294,9 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
     load(id) {
       if (id === RESOLVED_PREFIX + APP_ID_MODULE) {
         return appIdModule(appId)
+      }
+      if (id === RESOLVED_PREFIX + PRELUDE_MODULE) {
+        return [APP_ID_IMPORT, DOM_GLOBALS_IMPORT, ...preludeImportsFor([...preludeCandidates.values()], entry).map(importOf)].join("\n") + "\n"
       }
       if (id === RESOLVED_PREFIX + SERVER_PORT_MODULE) {
         if (serverEntry === undefined) {
@@ -269,8 +317,8 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
       handler(code, id) {
         if (this.environment.name !== ENVIRONMENT_NAME || id.split("?")[0] !== entry) return
         // Same line, so the line numbers of the source map stay right. The app id comes first: a module the entry imports may read `localStorage` while it loads.
-        const imports = appId === undefined ? DOM_GLOBALS_IMPORT : `${APP_ID_IMPORT} ${DOM_GLOBALS_IMPORT}`
-        return { code: `${imports} ${code}`, map: null }
+        const imports = [...(appId === undefined ? [] : [APP_ID_IMPORT]), DOM_GLOBALS_IMPORT, ...preludeImportsFor([...preludeCandidates.values()], entry).map(importOf)]
+        return { code: `${imports.join(" ")} ${code}`, map: null }
       },
     },
 
@@ -283,6 +331,9 @@ function ghiaPlugin(options: GhiaOptions): Plugin<GhiaPluginApi> {
       },
       get compileOutfile() {
         return compileOutfile
+      },
+      registerPreludeCandidate(candidate: PreludeCandidate) {
+        preludeCandidates.set(candidate.name, candidate)
       },
       get appId() {
         return appId

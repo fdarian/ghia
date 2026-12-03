@@ -22,7 +22,7 @@ describeNative("document.body in React", () => {
     testRoot.unmount()
   })
 
-  it("is a stand-in html, head and body once the root unmounts, never null", () => {
+  it("is a new html, head and body of the document once the root unmounts, never null", () => {
     let box: PublicInstance | null = null
     testRoot.render(<div ref={(instance) => (box = instance ?? box)} style={{ width: 40, height: 20 }} />)
     const mounted = document.documentElement
@@ -40,7 +40,8 @@ describeNative("document.body in React", () => {
     expect(standIn.getBoundingClientRect().height).toBe(0)
     testRoot = createTestRoot()
     testRoot.render(<div style={{ width: 40, height: 20 }} />)
-    expect(document.documentElement).not.toBe(standIn)
+    // What the document had while it had no root is the next root's.
+    expect(document.documentElement).toBe(standIn)
     expect(document.body.children.length).toBe(1)
   })
 

@@ -7,6 +7,7 @@ import {
   runAll,
   runSteps,
   runThenAlways,
+  throwThenAlways,
   runMotionReleases,
   syncWindowEventListeners,
   syncWindowSelectionChange,
@@ -22,15 +23,13 @@ import type {
   RootEventHandlers,
 } from "@ghia/native/host"
 import {
-  createHostElement,
-  createHostText,
-  HostFragment,
   HostRoot,
   isHostElement,
   removeHostNode,
   type HostElement,
   type HostNode,
 } from "./host.js"
+import { solidNodeFactory } from "./pre-render-document.js"
 import { universalRender } from "./universal.js"
 import { reportUncaughtError } from "./uncaught-error.js"
 
@@ -71,7 +70,7 @@ const elementMounters = new WeakMap<HostRoot, (element: HostElement, code: () =>
  * disposes it and removes what it rendered; the window's root disposes it too when it unmounts.
  */
 export function renderIntoElement(code: () => JSX.Element, element: Element): () => void {
-  // A stand-in element (the body of a closed window) or another adapter's element is no host element: it has no window to mount in.
+  // The body a document had before any root, the body of a closed window and another adapter's element have no window to mount in.
   if (isHostElement(element) && element.mounted && element.root !== null) {
     const mount = elementMounters.get(element.root)
     if (mount !== undefined) return mount(element, code)
@@ -165,44 +164,65 @@ export function createRoot(
     try {
       container.ensureDocumentElements()
     } catch (error) {
-      detach()
-      throw error
+      abandon(error)
     }
-    renderer.setWindowKeyEvents?.(
-      // Always on: the Tab and Escape defaults run on the key event, and
-      // `window` listeners can be added at any time.
-      true,
-      true,
-      binding.windowKeyEventId
+    try {
+      renderer.setWindowKeyEvents?.(
+        // Always on: the Tab and Escape defaults run on the key event, and
+        // `window` listeners can be added at any time.
+        true,
+        true,
+        binding.windowKeyEventId
+      )
+      stopWindowEventListeners = syncWindowEventListeners(renderer)
+      stopElementSource = installElementSource(
+        renderer,
+        (id) => container.elements.get(id),
+        () => ({ html: container.html, head: container.head, body: container.body }),
+        solidNodeFactory
+      )
+      // Sent on every attach, so a remount without the option restores the default.
+      mutations.setKeyboardFocusDim(rootHandlers.keyboardFocusDim !== false)
+      selectionChange = syncWindowSelectionChange(
+        renderer,
+        binding.windowSelectionEventId,
+        () => Boolean(rootHandlers.onSelectionChange) || selectionListeners.size > 0
+      )
+      syncAppearance()
+    } catch (error) {
+      abandon(error)
+    }
+  }
+
+  // Detaching gives up the document's pre-render elements this root took: the next root gets the same ones, with what the entry
+  // wrote, if this one had bound none, else new ones, since the document's are torn down with this root as an unmount does.
+  const abandon = (error: unknown): never => {
+    return throwThenAlways(
+      error,
+      () => runSteps([() => container.destroyDocumentElements(), () => mutations.flushMutations(), detach], "Releasing a root that failed to start failed")
     )
-    stopWindowEventListeners = syncWindowEventListeners(renderer)
-    stopElementSource = installElementSource(
-      renderer,
-      (id) => container.elements.get(id),
-      () => ({ html: container.html, head: container.head, body: container.body }),
-      { createElement: createHostElement, createTextNode: createHostText, createDocumentFragment: () => new HostFragment() }
-    )
-    // Sent on every attach, so a remount without the option restores the default.
-    mutations.setKeyboardFocusDim(rootHandlers.keyboardFocusDim !== false)
-    selectionChange = syncWindowSelectionChange(
-      renderer,
-      binding.windowSelectionEventId,
-      () => Boolean(rootHandlers.onSelectionChange) || selectionListeners.size > 0
-    )
-    syncAppearance()
   }
 
   const detach = () => {
-    if (!binding?.detach()) return
-    renderer.setWindowKeyEvents?.(false, false, binding.windowKeyEventId)
-    stopWindowEventListeners?.()
-    stopWindowEventListeners = undefined
-    stopElementSource?.()
-    stopElementSource = undefined
-    selectionChange?.stop()
-    selectionChange = undefined
-    renderer.setWindowAppearanceChange?.(false, binding.windowAppearanceEventId)
+    const releasing = binding
+    if (!releasing?.detach()) return
+    // Cleared before the steps: one that throws must not leave a binding a later attach or detach would release again.
     binding = undefined
+    const releasingKeyEventId = releasing.windowKeyEventId
+    const releasingAppearanceEventId = releasing.windowAppearanceEventId
+    const stopListeners = stopWindowEventListeners
+    const stopSource = stopElementSource
+    const stoppingSelection = selectionChange
+    stopWindowEventListeners = undefined
+    stopElementSource = undefined
+    selectionChange = undefined
+    runSteps([
+      () => renderer.setWindowKeyEvents?.(false, false, releasingKeyEventId),
+      () => stopListeners?.(),
+      () => stopSource?.(),
+      () => stoppingSelection?.stop(),
+      () => renderer.setWindowAppearanceChange?.(false, releasingAppearanceEventId),
+    ], "Releasing the window listeners failed")
   }
 
   attach()

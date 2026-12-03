@@ -31,7 +31,7 @@ import { ToggleEvent } from "./dom/toggle-event.js"
 import { NodeFilter, TreeWalker } from "./dom/tree-walker.js"
 import { Selection } from "./dom/selection.js"
 import { EVENT_CLASSES } from "./events/classes.js"
-import { replaceStandInDocumentElements, standInDocumentElements } from "./dom/stand-in-document.js"
+import { hasStandInDocumentElements, replaceStandInDocumentElements, standInDocumentElements } from "./dom/stand-in-document.js"
 import { CaretPosition } from "./editing/caret-position.js"
 import { document, globalWindow, installStandInDocument, window } from "./events/window-target.js"
 import { Window } from "./events/window-targets.js"
@@ -103,6 +103,7 @@ const DOM_CLASSES = {
 
 installStandInDocument({
   elements: (owner) => standInDocumentElements(owner as unknown as Node),
+  has: (owner) => hasStandInDocumentElements(owner as unknown as Node),
   replace: (owner, mounted) => replaceStandInDocumentElements(owner as unknown as Node, mounted),
 })
 

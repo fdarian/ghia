@@ -205,7 +205,7 @@ pub(crate) fn paragraph_slots(window: WindowId) -> usize {
 
 /// A frame brought rows in: the paragraphs they painted go where the rows of each of `rows` (in the order of
 /// the list) have theirs.
-pub(crate) fn order_by_rows(window: WindowId, rows: &[crate::tape::Roots]) {
+pub(crate) fn order_by_rows(window: WindowId, rows: &crate::tape::RowIndex) {
     PARAGRAPHS.with(|paragraphs| paragraphs.borrow_mut().entry(window).or_default().order_by_rows(rows, Kind::Paragraph, entry_of));
 }
 

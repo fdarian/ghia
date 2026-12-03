@@ -1,11 +1,12 @@
 import { ENVIRONMENT_NAME, findPluginApi, SERVER_ENVIRONMENT_NAME } from "ghia"
 import solidRefresh from "solid-refresh/babel"
-import type { Plugin, ResolvedConfig } from "vite"
+import { createFilter, type Plugin, type ResolvedConfig } from "vite"
 import vitePluginSolid, { type Options } from "vite-plugin-solid"
 import { solidLibrarySource } from "./vite/library-source.js"
 
 export const RUN_START_MODULE = "virtual:ghia/solid-run-start"
 const RESOLVED_RUN_START_MODULE = `\0${RUN_START_MODULE}`
+const REGISTER_MODULE = "@ghia/solid/register"
 
 export type SolidOptions = {
   /** The files `solid()` compiles; default every `.jsx` and `.tsx` file. An app that also uses `react()` names the Solid files here. */
@@ -21,6 +22,9 @@ export type SolidOptions = {
 export function solid(options: SolidOptions = {}): Plugin[] {
   let hot = false
   let config: ResolvedConfig
+  // A config with `react()` too splits the files by `include` and `exclude`; `ghia()` tells the two apart by the entry once it is final.
+  const filter = createFilter(options.include, options.exclude)
+  const compilesEntry = (entry: string) => (options.include === undefined && options.exclude === undefined) || filter(entry)
 
   return [
     solidLibrarySource(),
@@ -29,6 +33,14 @@ export function solid(options: SolidOptions = {}): Plugin[] {
       configResolved(resolved) {
         config = resolved
         hot = resolved.command === "serve" && resolved.mode !== "production" && resolved.mode !== "test"
+        const api = findPluginApi(resolved.plugins)
+        // The adapter registers before any script reads the document, an HTML script of `ghia dev` included, and the register
+        // module loads solid-js, so the run-start flag reset comes first.
+        api.registerPreludeCandidate({
+          name: "solid()",
+          imports: hot ? [RUN_START_MODULE, REGISTER_MODULE] : [REGISTER_MODULE],
+          compiles: compilesEntry,
+        })
       },
     },
     {

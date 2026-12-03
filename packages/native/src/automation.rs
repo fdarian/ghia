@@ -425,10 +425,10 @@ impl WindowBounds {
         self.live.clear();
     }
 
-    /// Moves the boxes of the roots `roots` by `shift`: the replays that put them back are further
-    /// by it, and the boxes that the frame wrote (a root that was built) are moved where they are
-    /// kept. The tape of the root says which elements it wrote.
-    fn shift(&mut self, tape: &crate::tape::Tape, held: &FxHashSet<u64>, shift: Point<Pixels>) {
+    /// Moves the boxes of a root by `shift`: the replays that put them back are further by it, and the boxes that the frame wrote
+    /// (a root that was built) are moved where they are kept. A root is the elements `ids` it wrote and the lists `held` it holds.
+    fn shift(&mut self, root: &(Vec<u64>, FxHashSet<u64>), shift: Point<Pixels>) {
+        let (ids, held) = root;
         let frame = self.frame;
         let moved = |live: &mut FxHashMap<u64, Point<Pixels>>| {
             for list in held {
@@ -441,12 +441,12 @@ impl WindowBounds {
         if let Some(kept) = self.kept.as_mut() {
             moved(&mut kept.live);
         }
-        tape.each(crate::tape::Kind::Bounds, &mut |data, _| {
-            let Some(stored) = self.boxes.get_mut(&id_of_bounds_write(data)) else { return };
+        for id in ids {
+            let Some(stored) = self.boxes.get_mut(id) else { continue };
             if stored.frame == frame && stored.recorded.as_ref().is_some_and(|(_, list)| held.contains(list)) {
                 stored.bounds = stored.bounds.translated(shift);
             }
-        });
+        }
     }
 
     /// Moves the boxes of `ids` that the frame shown wrote: the elements between a scroller and the roots a frame moved from their
@@ -589,12 +589,14 @@ pub(crate) fn id_of_bounds_write(data: &dyn std::any::Any) -> u64 {
     bounds_write(data).1
 }
 
-/// A frame moved the rows of a list in place: the boxes the lists `held` (a root's, nested ones too) hold (the elements
-/// the `tape` of the root wrote) are `shift` further, whether the frame shown made them or put them back.
-pub(crate) fn shift(window: WindowId, tape: &crate::tape::Tape, held: &FxHashSet<u64>, shift: Point<Pixels>) {
+/// A frame moved the rows of a list in place: the boxes of each of `roots` (the elements it wrote, and the lists it holds) are
+/// `shift` further, whether the frame shown made them or put them back.
+pub(crate) fn shift(window: WindowId, roots: &[(Vec<u64>, FxHashSet<u64>)], shift: Point<Pixels>) {
     BOUNDS.with(|cell| {
         if let Some(bounds) = cell.borrow_mut().get_mut(&window) {
-            bounds.shift(tape, held, shift);
+            for root in roots {
+                bounds.shift(root, shift);
+            }
         }
     });
 }

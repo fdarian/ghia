@@ -70,8 +70,12 @@ function editFile(file: string, from: string, to: string): void {
   writeFileSync(path, source.replace(from, to))
 }
 
-/** The same app with `react()`'s injected first import of the refresh runtime left out. */
-function writeConfigWithoutRuntimeSetup(): string {
+/**
+ * The same app with `react()`'s injected first import of the refresh runtime left out, and with plugin-react's own
+ * preamble too when `withoutHtmlPreamble`: `ghia dev` applies the tags a plugin injects with `transformIndexHtml`,
+ * and plugin-react injects its preamble that way, so it sets the runtime up without the first import.
+ */
+function writeConfigWithoutRuntimeSetup(options: { withoutHtmlPreamble: boolean }): string {
   const file = "vite.config.no-setup.ts"
   writeFileSync(
     join(appDir, file),
@@ -83,6 +87,11 @@ const plugins = react()
 const setup = plugins.find((plugin) => plugin.name === "ghia:react-refresh")
 if (setup === undefined) throw new Error("react() has no ghia:react-refresh plugin")
 delete setup.transform
+if (${options.withoutHtmlPreamble}) {
+  const preamble = plugins.find((plugin) => plugin.name === "vite:react-refresh")
+  if (preamble === undefined || preamble.transformIndexHtml === undefined) throw new Error("plugin-react has no transformIndexHtml preamble")
+  delete preamble.transformIndexHtml
+}
 
 export default defineConfig({ plugins: [ghia({ entry: "main.tsx" }), plugins] })
 `
@@ -169,12 +178,23 @@ describe("react() under ghia dev", () => {
   )
 
   test(
-    "fails loudly at the first component when the refresh runtime was never set up",
+    "fails loudly at the first component when neither the first import nor plugin-react's HTML preamble set the refresh runtime up",
     async () => {
-      const run = spawn(["bun", GHIA_CLI, "dev", "--config", writeConfigWithoutRuntimeSetup()])
+      const run = spawn(["bun", GHIA_CLI, "dev", "--config", writeConfigWithoutRuntimeSetup({ withoutHtmlPreamble: true })])
       await run.waitFor("can't detect preamble")
 
       expect(run.output()).not.toContain("RENDERED")
+    },
+    TIMEOUT_MS * 2
+  )
+
+  test(
+    "plugin-react's HTML preamble sets the refresh runtime up on its own, as `ghia dev` applies the tags a plugin injects",
+    async () => {
+      const run = spawn(["bun", GHIA_CLI, "dev", "--config", writeConfigWithoutRuntimeSetup({ withoutHtmlPreamble: false })])
+      await run.waitFor("RENDERED label v1 1")
+
+      expect(run.output()).not.toContain("can't detect preamble")
     },
     TIMEOUT_MS * 2
   )

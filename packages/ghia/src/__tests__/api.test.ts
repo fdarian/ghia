@@ -6,20 +6,23 @@ import { build, dev } from "../../dist/index.js"
 const PACKAGE_ROOT = join(import.meta.dirname, "..", "..")
 const SCRATCH_ROOT = join(PACKAGE_ROOT, "fixtures", "tmp")
 const TIMEOUT_MS = 60_000
+const FS_EVENT_LATENCY_MS = 500
 
 let appDir: string
 
-beforeEach(() => {
+beforeEach(async () => {
   mkdirSync(SCRATCH_ROOT, { recursive: true })
   appDir = mkdtempSync(join(SCRATCH_ROOT, "api-"))
   cpSync(join(PACKAGE_ROOT, "fixtures", "app"), appDir, { recursive: true })
+  // FSEvents reports a write up to a few hundred ms late, and a server that starts in that window sees its own config as changed and restarts.
+  await Bun.sleep(FS_EVENT_LATENCY_MS)
 })
 
 afterEach(() => {
   rmSync(appDir, { recursive: true, force: true })
 })
 
-function writeEntrylessConfig(): string {
+async function writeEntrylessConfig(): Promise<string> {
   writeFileSync(
     join(appDir, "vite.config.entryless.ts"),
     `import { defineConfig } from "vite"
@@ -28,6 +31,7 @@ import { ghia } from "ghia"
 export default defineConfig({ plugins: [ghia()] })
 `
   )
+  await Bun.sleep(FS_EVENT_LATENCY_MS)
   return join(appDir, "vite.config.entryless.ts")
 }
 
@@ -45,7 +49,7 @@ describe("build()", () => {
   test(
     "rejects when the plugin has no entry",
     async () => {
-      await expect(build({ root: appDir, configFile: writeEntrylessConfig(), compile: false })).rejects.toThrow("ghia build needs an entry")
+      await expect(build({ root: appDir, configFile: await writeEntrylessConfig(), compile: false })).rejects.toThrow("ghia build needs an entry")
     },
     TIMEOUT_MS
   )
@@ -64,7 +68,7 @@ describe("build()", () => {
   test(
     "builds the entry it is given for a config without one",
     async () => {
-      await build({ root: appDir, configFile: writeEntrylessConfig(), entry: "bare.ts", compile: false })
+      await build({ root: appDir, configFile: await writeEntrylessConfig(), entry: "bare.ts", compile: false })
       expect(readFileSync(join(appDir, "dist", "main.js"), "utf8")).toContain("WINDOW_AT_LOAD")
     },
     TIMEOUT_MS
@@ -102,6 +106,21 @@ describe("dev()", () => {
   )
 
   test(
+    "puts globalThis.fetch back when it closes",
+    async () => {
+      const before = globalThis.fetch
+      const handle = await dev({ root: appDir })
+      try {
+        expect(globalThis.fetch).not.toBe(before)
+      } finally {
+        await handle.close()
+      }
+      expect(globalThis.fetch).toBe(before)
+    },
+    TIMEOUT_MS
+  )
+
+  test(
     "runs the entry it is given, resolved against the root, over the plugin's",
     async () => {
       const log = spyOn(console, "log")
@@ -121,7 +140,7 @@ describe("dev()", () => {
     "runs the entry it is given for a config without one",
     async () => {
       const log = spyOn(console, "log")
-      const handle = await dev({ root: appDir, configFile: writeEntrylessConfig(), entry: "bare.ts" })
+      const handle = await dev({ root: appDir, configFile: await writeEntrylessConfig(), entry: "bare.ts" })
       try {
         expect(log).toHaveBeenCalledWith("WINDOW_AT_LOAD object")
       } finally {
@@ -135,7 +154,7 @@ describe("dev()", () => {
   test(
     "rejects when the plugin has no entry, and leaves no server open",
     async () => {
-      await expect(dev({ root: appDir, configFile: writeEntrylessConfig() })).rejects.toThrow("ghia dev needs an entry")
+      await expect(dev({ root: appDir, configFile: await writeEntrylessConfig() })).rejects.toThrow("ghia dev needs an entry")
     },
     TIMEOUT_MS
   )

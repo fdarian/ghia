@@ -135,7 +135,7 @@ fn is_valid(style: &StyleDesc) -> bool {
     let colors = ColorContext::root(Scheme::Light);
     [&style.color, &style.outline_color, &style.text_decoration_color]
         .into_iter()
-        .all(|color| color.as_deref().is_none_or(|text| colors.resolve(text).is_some()))
+        .all(|color| color.as_deref().is_none_or(|text| colors.is_valid(text)))
 }
 
 #[cfg(test)]

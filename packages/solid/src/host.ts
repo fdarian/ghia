@@ -16,8 +16,10 @@ import {
   Text,
   defineScrollMembers,
   ElementListeners,
+  type ListenerSink,
   EVENT_PROP_NAMES,
   blurHostElement,
+  clickWithoutNativeElement,
   eventTypesWithOverrides,
   focusHostElement,
   attributeText,
@@ -49,11 +51,15 @@ import {
   SentWrites,
   writePopoverAttribute,
   serializeCustomProp,
+  hasMotionValue,
   splitMotionStyle,
   styleFromCssText,
   syncMotionBindings,
   syncNativeviewListeners,
+  bindPreRenderDocumentElements,
+  takePreRenderDocumentElements,
   unregisterEventHandlers,
+  assignSelectionMember,
   readTextControlSelection,
   UnmountedTextSelection,
   requestFormSubmit,
@@ -90,6 +96,7 @@ import type {
   NodeRoot,
   ParentBinding,
   SelectionDirection,
+  TextSelectionSnapshot,
   ScrollableElement,
   StyleDesc,
   TextBinding,
@@ -97,9 +104,10 @@ import type {
   WebviewMethods,
 } from "@ghia/native/host"
 import type { DomEvent } from "@ghia/native/host"
+import type { HostPreRenderRoot } from "./pre-render-document.js"
 
 export type HostNode = HostElement | HostText
-export type HostParent = HostRoot | HostElement
+export type HostParent = HostRoot | HostPreRenderRoot | HostElement
 /** What a node is placed in: a parent of the renderer, or a fragment code holds nodes in. */
 export type HostContainer = HostParent | HostFragment
 export type HostPropertyValue =
@@ -142,6 +150,8 @@ export class HostRoot implements MotionBindingHost {
   readonly nativeRenderer: NativeRenderer
   readonly eventHandlers: EventHandlerMap
   readonly allocateId: () => number
+  /** What every element of the root attaches its listeners to. */
+  readonly listenerSink: ListenerSink
 
   /** The window's `<html>`: its native root. A child of this root only in that it is mounted through it. Made by `ensureDocumentElements`, which comes before anything reads it. */
   html!: HostElement
@@ -150,6 +160,8 @@ export class HostRoot implements MotionBindingHost {
   /** The `<body>` in `html`, where the app's top-level nodes are. */
   body!: HostElement
   private hasDocumentElements = false
+  /** The root tore its document down: a node that still names it, kept by code, is in no root and mounts in any. `ensureDocumentElements` clears it. */
+  closed = false
 
   constructor(options: {
     mutations: MutationRenderer
@@ -161,11 +173,17 @@ export class HostRoot implements MotionBindingHost {
     this.nativeRenderer = options.nativeRenderer
     this.eventHandlers = options.eventHandlers
     this.allocateId = options.allocateId
+    this.listenerSink = { eventHandlers: options.eventHandlers, renderer: options.mutations }
   }
 
   /** The app's top-level nodes: what `body` holds. */
   get childList(): HostNode[] {
     return this.body.childList
+  }
+
+  /** The `document` of the root's window, which `html`'s `parentNode` is. */
+  get document(): Document {
+    return documentOf(this.nativeRenderer)
   }
 
   /**
@@ -174,67 +192,111 @@ export class HostRoot implements MotionBindingHost {
    */
   ensureDocumentElements(): void {
     if (this.hasDocumentElements && this.html.mounted) return
+    this.closed = false
+    const elements = this.takeDocumentElements()
     this.hasDocumentElements = true
-    const elements = this.mountDocumentElements()
     this.html = elements.html
     this.head = elements.head
     this.body = elements.body
+    // From the take on the elements are bound to this root: a throw here leaves the teardown to the caller (`destroyDocumentElements`).
+    elements.html.parent = this
+    mount(this, elements.html)
+    this.mutations.setRoot(elements.html.nativeId)
   }
 
   /** Destroys `<html>` and, with it, `<head>` and `<body>`, once the app's nodes are out of them. Releases both even when one throws. */
   destroyDocumentElements(): void {
     runSteps([
-      () => this.finishRemovals(),
+      () => this.finishRemovals(true),
       () => this.destroyHtml(),
     ], "Tearing down the document failed")
   }
 
   private destroyHtml(): void {
-    if (!this.html.mounted) return
+    this.closed = true
+    if (!this.hasDocumentElements || !this.html.mounted) return
+    const id = this.html.nativeId
     // If markUnmounted throws partway, the descendants it did not reach keep `mounted = true` while
     // their native elements are destroyed: accepted, the alternative is leaking the native tree.
     try {
       markUnmounted(this.html)
     } finally {
       this.html.parent = null
-      this.mutations.destroyElement(this.html.nativeId)
+      try {
+        this.mutations.destroyElement(id)
+      } finally {
+        // What code put in the document and still holds (a portal host in `body`) mounts in the next root as a new node does.
+        unbindSubtree(this.html)
+      }
     }
   }
 
-  /** Destroys the removed nodes that stayed out of the tree, each one even when another throws. Call before each flush. */
-  finishRemovals(): void {
+  /**
+   * Destroys the removed nodes that stayed out of the tree, each one even when another throws. Call before each flush.
+   * `leaving`: the root is being torn down, so what code kept of them is in no root afterwards.
+   */
+  finishRemovals(leaving = false): void {
     const removed = [...this.removals]
     this.removals.clear()
     runAll(removed, (node) => {
       if (!node.mounted || isConnected(node)) return
+      const id = node.nativeId
       // A throw while marking a subtree unmounted must not keep its native elements alive. The
       // descendants it did not reach keep `mounted = true` while their native element is destroyed: accepted.
       try {
         markUnmounted(node)
       } finally {
-        this.mutations.destroyElement(node.nativeId)
+        try {
+          this.mutations.destroyElement(id)
+        } finally {
+          if (leaving) unbindSubtree(node)
+        }
       }
     }, "Releasing removed nodes failed")
   }
 
-  /** Built through the host machinery an app's elements go through, then mounted as the window's root. */
-  private mountDocumentElements(): { html: HostElement; head: HostElement; body: HostElement } {
-    const html = createHostElement(ROOT_ELEMENT_TYPES.html)
-    const head = createHostElement(ROOT_ELEMENT_TYPES.head)
-    const body = createHostElement(ROOT_ELEMENT_TYPES.body)
-    html.parent = this
-    for (const child of [head, body]) {
-      html.childList.push(child)
-      child.parent = html
-    }
-    mount(this, html)
-    this.mutations.setRoot(html.nativeId)
-    return { html, head, body }
+  /**
+   * The elements the document had before this root, with everything written into them, else new ones built through
+   * the host machinery an app's elements go through. A document's elements are the root's from here: it drops them.
+   */
+  private takeDocumentElements(): HostDocumentElements {
+    const taken = takePreRenderDocumentElements(this.nativeRenderer, SOLID_ADAPTER)
+    const elements = taken === undefined ? createDocumentElements(this) : hostDocumentElements(taken)
+    if (taken !== undefined) bindPreRenderDocumentElements(this.nativeRenderer)
+    return elements
   }
+}
+
+/** The name Solid registers its node factory under, and the name its pre-render document elements are taken by. */
+export const SOLID_ADAPTER = "solid"
+
+export type HostDocumentElements = { html: HostElement; head: HostElement; body: HostElement }
+
+/** An `<html>` with its `<head>` and `<body>`, linked under `parent` and mounted by nobody. */
+export function createDocumentElements(parent: HostRoot | HostPreRenderRoot): HostDocumentElements {
+  const html = createHostElement(ROOT_ELEMENT_TYPES.html)
+  const head = createHostElement(ROOT_ELEMENT_TYPES.head)
+  const body = createHostElement(ROOT_ELEMENT_TYPES.body)
+  html.parent = parent
+  for (const child of [head, body]) {
+    html.childList.push(child)
+    child.parent = html
+  }
+  return { html, head, body }
+}
+
+function hostDocumentElements(elements: { html: object; head: object; body: object }): HostDocumentElements {
+  if (!isHostElement(elements.html) || !isHostElement(elements.head) || !isHostElement(elements.body)) {
+    throw new Error("The document's pre-render elements were not made by the Solid adapter")
+  }
+  return { html: elements.html, head: elements.head, body: elements.body }
 }
 
 /** `Symbol.for`, so a node built by a second copy of this module is still one. */
 const HOST_NODE = Symbol.for("@ghia/solid/host-node")
+
+/** `Symbol.for` for the same reason as `HOST_NODE`: `mount` may be handed a node a second copy of this module made. */
+const DROP_DETACHED_SELECTION = Symbol.for("@ghia/solid/drop-detached-selection")
 
 export class HostElement extends HTMLElement {
   readonly kind = "element" as const
@@ -332,11 +394,12 @@ export class HostElement extends HTMLElement {
   }
 
   hasPointerCapture(pointerId: number): boolean {
-    return this.methods().hasPointerCapture(pointerId)
+    return this.mounted && this.methods().hasPointerCapture(pointerId)
   }
 
   click(): void {
-    this.methods().click()
+    if (this.mounted) this.methods().click()
+    else clickWithoutNativeElement(this)
   }
 
   requestPointerLock(): void {
@@ -374,23 +437,29 @@ export class HostElement extends HTMLElement {
 
   /** `<input>` and `<textarea>` only. */
   get selectionStart(): number | null {
-    return this.mountedControl()
-      ? readTextControlSelection(this.textControl("selectionStart")).start
-      : this.unmountedSelection("selectionStart").read().start
+    return this.readSelection("selectionStart").start
+  }
+
+  set selectionStart(value: number | null) {
+    assignSelectionMember(this, () => this.readSelection("selectionStart"), "selectionStart", value)
   }
 
   /** `<input>` and `<textarea>` only. */
   get selectionEnd(): number | null {
-    return this.mountedControl()
-      ? readTextControlSelection(this.textControl("selectionEnd")).end
-      : this.unmountedSelection("selectionEnd").read().end
+    return this.readSelection("selectionEnd").end
+  }
+
+  set selectionEnd(value: number | null) {
+    assignSelectionMember(this, () => this.readSelection("selectionEnd"), "selectionEnd", value)
   }
 
   /** `<input>` and `<textarea>` only. */
   get selectionDirection(): SelectionDirection | null {
-    return this.mountedControl()
-      ? readTextControlSelection(this.textControl("selectionDirection")).direction
-      : this.unmountedSelection("selectionDirection").read().direction
+    return this.readSelection("selectionDirection").direction
+  }
+
+  set selectionDirection(value: SelectionDirection | null) {
+    assignSelectionMember(this, () => this.readSelection("selectionDirection"), "selectionDirection", value)
   }
 
   /** `<webview>` only. See `WebviewMethods`. */
@@ -473,8 +542,18 @@ export class HostElement extends HTMLElement {
     )
   }
 
+  private readSelection(member: string): TextSelectionSnapshot {
+    return this.mountedControl()
+      ? readTextControlSelection(this.textControl(member))
+      : this.unmountedSelection(member).read()
+  }
+
   private mountedControl(): boolean {
     return this.root !== null && this.mounted
+  }
+
+  [DROP_DETACHED_SELECTION](): void {
+    this.detachedSelection = undefined
   }
 
   /** The selection a control keeps until it is mounted; see `UnmountedTextSelection`. */
@@ -543,7 +622,7 @@ export class HostElement extends HTMLElement {
   }
 
   setImage(bytes: Buffer | Uint8Array): void {
-    this.root?.nativeRenderer.setImage?.(this.nativeId, bytes as Buffer)
+    this.mountedRenderer()?.setImage?.(this.nativeId, bytes as Buffer)
   }
 
   setImagePixels(
@@ -552,7 +631,7 @@ export class HostElement extends HTMLElement {
     pixels: Buffer | Uint8Array,
     options?: ImagePixelsOptions
   ): void {
-    this.root?.nativeRenderer.setImagePixels?.(
+    this.mountedRenderer()?.setImagePixels?.(
       this.nativeId,
       width,
       height,
@@ -601,10 +680,13 @@ function isConnected(node: HostNode): boolean {
   return treeRoot(node) !== null
 }
 
+/** The children of every text node, which has none: nothing can be inserted into a text node (`insertHostNode` takes elements, and the DOM API throws), so a push into this throws. */
+const NO_CHILDREN: readonly HostNode[] = Object.freeze([])
+
 export class HostText extends Text {
   readonly kind = "text" as const
   readonly [HOST_NODE] = true
-  readonly childList: HostNode[] = []
+  readonly childList: readonly HostNode[] = NO_CHILDREN
   parent: HostContainer | null = null
   root: HostRoot | null = null
   nativeId = 0
@@ -644,7 +726,7 @@ export class HostFragment extends DocumentFragment {
 function parentNodeOf(node: HostNode): HostElement | HostFragment | Document | null {
   const parent = node.parent
   if (parent === null) return null
-  return parent.kind === "root" ? documentOf(parent.nativeRenderer) : parent
+  return parent.kind === "root" ? parent.document : parent
 }
 
 class ElementDomBinding implements ElementBinding {
@@ -846,17 +928,21 @@ export function setHostProperty(
     return
   }
   if (name === "style") {
-    const split = splitMotionStyle(styleObjectOf(value))
-    const next = split.style ?? {}
-    if (hasMutationObservers()) recordAttributeChanges(node, () => ["style"], () => node.setFrameworkStyle(next))
+    const written = styleObjectOf(value)
+    const split = hasMotionValue(written) ? splitMotionStyle(written) : undefined
+    const next = split ? (split.style ?? {}) : (written ?? {})
+    if (hasMutationObservers()) setFrameworkStyleObserved(node, next)
     else {
       node.setFrameworkStyle(next)
       bumpTreeVersion()
     }
-    node.motionValues = split.motionValues
+    node.motionValues = split?.motionValues
     if (node.root && node.mounted) {
       node.writeStyle()
-      syncMotionBindings(node.root, node.root.mutations, node.nativeId, node.motionValues, node.kind === "element" ? node.elementType : undefined, node.liveStyle)
+      // Nothing to bind and nothing bound before: `syncMotionBindings` would compare two absent bindings and return.
+      if (node.motionValues !== undefined || node.root.motionBindings.has(node.nativeId)) {
+        syncMotionBindings(node.root, node.root.mutations, node.nativeId, node.motionValues, node.kind === "element" ? node.elementType : undefined, node.liveStyle)
+      }
     }
     return
   }
@@ -879,14 +965,28 @@ export function setHostProperty(
   }
   if (name === "popover" && node.props.get(name) !== value) {
     // A showing popover whose prop changed closes, with its events, once the prop is stored and sent.
-    writePopoverAttribute(node, () => storeAndSyncProp(node, name, value))
+    writePopoverProp(node, name, value)
     return
   }
   storeAndSyncProp(node, name, value)
 }
 
+// The closures of these three live in functions of their own: a closure capturing a parameter makes JavaScriptCore allocate
+// a lexical environment on every call of the function that holds it, whether or not the branch runs.
+function setFrameworkStyleObserved(node: HostElement, next: StyleDesc): void {
+  recordAttributeChanges(node, () => ["style"], () => node.setFrameworkStyle(next))
+}
+
+function writePopoverProp(node: HostElement, name: string, value: HostPropertyValue): void {
+  writePopoverAttribute(node, () => storeAndSyncProp(node, name, value))
+}
+
+function storeHostPropObserved(node: HostElement, name: string, value: HostPropertyValue): void {
+  recordAttributeChanges(node, () => [name], () => storeHostProp(node, name, value))
+}
+
 function storeAndSyncProp(node: HostElement, name: string, value: HostPropertyValue): void {
-  if (hasMutationObservers()) recordAttributeChanges(node, () => [name], () => storeHostProp(node, name, value))
+  if (hasMutationObservers()) storeHostPropObserved(node, name, value)
   else {
     storeHostProp(node, name, value)
     bumpTreeVersion()
@@ -994,13 +1094,19 @@ function syncNativeviewProps(root: HostRoot, node: HostElement): void {
 
 function mount(root: HostRoot, node: HostNode): void {
   if (node.root && node.root !== root) {
-    throw new Error("Cannot move a GPUIX host node between roots")
+    if (!node.root.closed) throw new Error("Cannot move a GPUIX host node between roots")
+    // Its id is the closed root's window's: another window may have an element of that id.
+    node.nativeId = 0
   }
   node.root = root
   if (!node.nativeId) node.nativeId = root.allocateId()
   if (node.mounted) return
   node.mounted = true
-  if (node.kind === "element") root.elements.set(node.nativeId, node)
+  if (node.kind === "element") {
+    // Native holds the selection from here: the one kept in JS while it was released would come back after the next release.
+    node[DROP_DETACHED_SELECTION]()
+    root.elements.set(node.nativeId, node)
+  }
   root.mutations.createElement(node.nativeId, node.kind === "text" ? "#text" : node.elementType)
   if (node.kind === "text") {
     root.mutations.setText(node.nativeId, node.text)
@@ -1008,12 +1114,14 @@ function mount(root: HostRoot, node: HostNode): void {
     node.sent.reset()
     node.writeStyle()
     if (node.motionValues) syncMotionBindings(root, root.mutations, node.nativeId, node.motionValues, node.elementType, node.liveStyle)
-    node.listeners.attach({ eventHandlers: root.eventHandlers, renderer: root.mutations, elementId: node.nativeId })
-    for (const [name, value] of node.props) {
-      syncAttribute(root, node, name, value)
-      if (!EVENT_PROP_NAMES.has(name) && customPropAllowed(node, name)) {
-        const serialized = serializeCustomProp(name, value)
-        if (node.sent.writesProp(name, serialized)) root.mutations.setCustomProp(node.nativeId, name, serialized)
+    node.listeners.attach(root.listenerSink, node.nativeId)
+    if (node.props.size > 0) {
+      for (const [name, value] of node.props) {
+        syncAttribute(root, node, name, value)
+        if (!EVENT_PROP_NAMES.has(name) && customPropAllowed(node, name)) {
+          const serialized = serializeCustomProp(name, value)
+          if (node.sent.writesProp(name, serialized)) root.mutations.setCustomProp(node.nativeId, name, serialized)
+        }
       }
     }
     if (node.elementType === "nativeview") syncNativeviewProps(root, node)
@@ -1080,6 +1188,12 @@ export function insertHostNode(
   else root.mutations.appendChild(parent.nativeId, node.nativeId)
 }
 
+function unbindSubtree(node: HostNode): void {
+  node.root = null
+  node.nativeId = 0
+  for (const child of node.childList) unbindSubtree(child)
+}
+
 function markUnmounted(node: HostNode): void {
   node.mounted = false
   if (node.root) {
@@ -1128,8 +1242,8 @@ function retireNode(node: HostNode): void {
  * Whether `node`, or a node under it, was mounted by a root other than `target`: mounting it there
  * would throw after the tree was changed. A mounted node's subtree is in its own root already.
  */
-function belongsToOtherRoot(node: HostNode, target: HostRoot): boolean {
-  if (node.root !== null && node.root !== target) return true
+function belongsToOtherRoot(node: HostNode, target: HostRoot | HostPreRenderRoot): boolean {
+  if (node.root !== null && node.root !== target && !node.root.closed) return true
   if (node.mounted || node.kind !== "element") return false
   return node.childList.some((child) => belongsToOtherRoot(child, target))
 }
@@ -1139,13 +1253,13 @@ function belongsToOtherRoot(node: HostNode, target: HostRoot): boolean {
  * which holds for a parent that code took out of the document this turn and native has not yet
  * released; else the root of the tree it is in.
  */
-function crossRootTarget(parent: HostNode): HostRoot | null {
+function crossRootTarget(parent: HostNode): HostRoot | HostPreRenderRoot | null {
   return parent.mounted ? parent.root : treeRoot(parent)
 }
 
 /** The root whose tree `node` is in, or `null` for a node that is in none. */
-function treeRoot(node: HostNode): HostRoot | null {
-  let current: HostNode | HostRoot | HostFragment = node
+function treeRoot(node: HostNode): HostRoot | HostPreRenderRoot | null {
+  let current: HostNode | HostRoot | HostPreRenderRoot | HostFragment = node
   while (current.kind !== "root") {
     if (current.parent === null) return null
     current = current.parent

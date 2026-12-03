@@ -112,7 +112,7 @@ function Row(props: { message: Message; selected: boolean; top: number; onSelect
   )
 }
 
-export function App(props: { messages: Message[] }) {
+export function App(props: { messages: Message[]; overscan?: number }) {
   const [messages] = createSignal<Message[]>(props.messages)
   const [haystacks] = createSignal<string[]>(
     props.messages.map((m) => `${m.fromName} ${m.subject} ${m.snippet}`.toLowerCase()),
@@ -137,6 +137,7 @@ export function App(props: { messages: Message[] }) {
     },
     getScrollElement: () => listEl as never,
     estimateSize: () => ROW_HEIGHT,
+    overscan: props.overscan,
   })
 
   function select(index: number) {

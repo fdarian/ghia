@@ -4,6 +4,7 @@
 import React, { useRef, useState } from "react"
 import { beforeEach, describe, expect, it } from "vitest"
 import type { EventPayload } from "@ghia/native"
+import type { TextControlInstance } from "../index"
 import { createTestRoot, hasNativeTestRenderer } from "../testing"
 
 const describeNative = hasNativeTestRenderer ? describe : describe.skip
@@ -129,6 +130,50 @@ describeNative("text control selection", () => {
     expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1])
     input.setSelectionRange(-3, 2)
     expect([input.selectionStart, input.selectionEnd]).toEqual([0, 2])
+  })
+
+  it("takes selectionStart, selectionEnd and selectionDirection as setSelectionRange does, keeping the other two", () => {
+    let input
+    testRoot.render(<Field initial="hello" onRef={(el) => (input = el)} />)
+
+    input.setSelectionRange(1, 3, "backward")
+    input.selectionStart = 2
+    expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([2, 3, "backward"])
+    input.selectionStart = 4
+    expect([input.selectionStart, input.selectionEnd]).toEqual([4, 4])
+    input.setSelectionRange(3, 4, "backward")
+    input.selectionEnd = 5
+    expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([3, 5, "backward"])
+    input.selectionEnd = 1
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1])
+    input.setSelectionRange(1, 3)
+    input.selectionDirection = "forward"
+    expect(input.selectionDirection).toBe("forward")
+    input.selectionDirection = "sideways"
+    expect(input.selectionDirection).toBe("none")
+  })
+
+  it("types the three selection members as assignable on a TextControlInstance ref", () => {
+    let control: TextControlInstance | undefined
+    testRoot.render(<Field initial="hello" onRef={(el) => (control = el as TextControlInstance)} />)
+    if (control === undefined) throw new Error("the input has no ref")
+
+    control.setSelectionRange(1, 3, "backward")
+    control.selectionStart = 2
+    control.selectionEnd = 4
+    control.selectionDirection = "forward"
+    expect([control.selectionStart, control.selectionEnd, control.selectionDirection]).toEqual([2, 4, "forward"])
+  })
+
+  it("converts a selectionDirection assignment to a string as the DOM does", () => {
+    let input
+    testRoot.render(<Field initial="hello" onRef={(el) => (input = el)} />)
+
+    input.setSelectionRange(1, 3)
+    input.selectionDirection = { toString: () => "backward" }
+    expect(input.selectionDirection).toBe("backward")
+    input.selectionDirection = null
+    expect(input.selectionDirection).toBe("none")
   })
 
   it("counts offsets in UTF-16 code units", () => {
