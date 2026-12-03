@@ -1751,6 +1751,11 @@ above it, so nothing recorded it and its operations were loose in the scroller),
   puts them are drawn again (`ShiftPlan::residual`); the splice adds the operations that come in. The header at the top of the scroller is drawn, and what is
   around it is copied. (`ShiftPlan::new` gives the shift up when a root that culling left out is among the moves: it is painted under the empty mask, which is not
   the clip the pixels are copied inside, so a feed whose roots are culled does not shift.)
+- **What a splice costs.** A splice of any root, however small, made the tab order again from the log (`TabStopMap::splice` rebuilds a sum tree of every tab stop of
+  the page), which was 56% of a tick that built a two-element header (10.5M instructions a tick): a splice that takes no tab stop out and puts none in leaves the
+  tab order as it is (`splice_one`). On the sticky feed of the plain-scroll page (`PAGE=feed FEED_FLAGS=sticky`, 720 ticks): 0 of 720 patched, mean 12.8M, worst 45.5M
+  before; 719 of 720, mean 3.96M, median 3.27M, worst 24.3M (a first tick; in the steady state 14M: a card that comes in beside the header, or the 13 headers
+  whose recordings run out of their region in one tick) after. The feed without a sticky header: mean 2.29M (2.28M), worst 16.1M (19.9M); chat of 500: 4.87M (4.78M), 23.9M (23.9M).
 - **Counts.** `getPatchCounters().scrollPatch.runsRebuilt` counts a sticky box built again as it counts any root. The perf gate scenario `scroll-feed-sticky` pins
   the decline reasons of the page (`held`, `applyDeclines`).
 
