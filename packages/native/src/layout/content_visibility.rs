@@ -517,7 +517,10 @@ impl Relevance {
         }
         let known = self.0.lock();
         let skipped = match known.elements.get(&id) {
-            Some(element) if element.auto => element.wanted_skipped(&known.holds(), id),
+            // An element that is no `auto` any more has its record until the build forgets it (`Self::built`): what that frame
+            // is entered with must be what the frames after it ask, or the record it leaves never matches and a root that holds
+            // it is replayed with a structure that a build of the same state does not have.
+            Some(element) if element.auto && declared => element.wanted_skipped(&known.holds(), id),
             _ if declared => true,
             _ => return None,
         };
@@ -1209,6 +1212,19 @@ mod tests {
         assert!(!relevance.answer(1, false));
         assert!(!relevance.wants_answer(1));
         assert!(skips(&relevance, ContentVisibility::Auto, 1));
+    }
+
+    #[test]
+    fn an_element_that_is_no_auto_any_more_has_the_key_of_the_frames_after_its_last_auto_build() {
+        let relevance = Relevance::default();
+        relevance.built(1, true, true, false);
+        relevance.built(2, true, true, false);
+        assert!(relevance.key(1, ContentVisibility::Auto).is_some());
+        // The frame that finds `hidden` is entered while the record of the `auto` it was is still there, and leaves it forgotten.
+        let entered = relevance.key(1, ContentVisibility::Hidden);
+        relevance.built(1, false, false, true);
+        assert_eq!(entered, relevance.key(1, ContentVisibility::Hidden), "a record it never matched would be built again by every frame");
+        assert_eq!(entered, None);
     }
 
     #[test]
