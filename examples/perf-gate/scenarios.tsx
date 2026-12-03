@@ -591,6 +591,8 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-state-variants', 'state-variants', false, { patched: STEPS - 5, whole: { Hover: 5 } }),
   plainPage('scroll-feed', 'feed', ['divider', 'wrapper'], 0),
   plainPage('scroll-chat', 'chat', [], 200),
+  // A sticky header every 10 cards: each header is a root the translate builds where it is stuck, and the pinned decline reasons stay empty.
+  plainPage('scroll-feed-sticky', 'feed', ['sticky'], 0),
   {
     name: 'idle',
     fixture: mailbox('inline'),
