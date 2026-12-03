@@ -505,8 +505,10 @@ describeNative("a page of retained cards", () => {
       // The cards were not touched: every one but the one written is skipped and publishes its boxes.
       expect(during.layoutReplays - counters.layoutReplays).toBeGreaterThanOrEqual(COUNT - 1)
       // What is built is html, body, the page and the card written. The page is taller than the window, so html scrolls the
-      // document and is excluded as a scroller: it is built and leaves no layout record, as a scroller `div` would not.
-      if (!verifying) expect(during.layoutBuilds - counters.layoutBuilds).toBe(3)
+      // document and is excluded as a scroller: it is built and leaves no layout record, as a scroller `div` would not. The body and
+      // the page are the spine of the cards (a box whose content reaches far past it is no root that moves) and leave none either: one
+      // layout build, of the card (it was 3, the spine of a document that was no scroller for retention).
+      if (!verifying) expect(during.layoutBuilds - counters.layoutBuilds).toBe(1)
       expect(boxes()).toEqual(before)
       // The page, the card and what changed in it: nowhere near the 2000 elements a build makes.
       if (!verifying) expect(built).toBeLessThan(30)
