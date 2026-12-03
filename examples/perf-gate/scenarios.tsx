@@ -579,7 +579,8 @@ export const scenarios: Scenario[] = [
   idiomHover('hover-transition-default', 'transition-default', true, 'patched'),
   idiomHover('hover-transition-all', 'transition-all', true, 'patched'),
   idiomHover('hover-listener', 'listener', false, 'patched'),
-  idiomHover('hover-table-row', 'table-row', false, { patched: 0, whole: { Hover: STEPS } }),
+  // A table with collapsed borders (Tailwind's preflight): its rows are patch roots, as in a separate table.
+  idiomHover('hover-table-row', 'table-row', false, 'patched'),
   idiomHover('hover-row-transition-child', 'row-transition-child', false, 'patched'),
   idiomHover('hover-transition-colors-var', 'transition-colors-var', true, 'patched'),
   // The rows of a `div` scroller run a colour transition: a crossing is a patched frame, and so is each tick of the run it starts.

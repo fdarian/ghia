@@ -530,6 +530,28 @@ fn motion_description(tree: &crate::retained_tree::RetainedTree, id: u64) -> Opt
     tree.elements.get(&id)?.custom_props().get("motion")
 }
 
+/// Whether something runs on `id` that changes the colour of a border, which a collapsed table paints and no part repaints:
+/// a border colour, or the text colour when the borders of the part follow it (`follows_color`, asked only then).
+pub(crate) fn animates_border_colour(
+    transitions: &CssTransitions,
+    animations: &CssAnimations,
+    states: &HashMap<u64, MotionState>,
+    id: u64,
+    follows_color: impl FnOnce() -> bool,
+) -> bool {
+    let border = AnimProp::is_border_colour;
+    if transitions.animates(id, border) || animations.animates(id, border) || states.get(&id).is_some_and(|state| state.animates(border)) {
+        return true;
+    }
+    animates_text_colour(transitions, animations, states, id) && follows_color()
+}
+
+/// Whether something runs on `id` that changes its text colour.
+pub(crate) fn animates_text_colour(transitions: &CssTransitions, animations: &CssAnimations, states: &HashMap<u64, MotionState>, id: u64) -> bool {
+    let text = AnimProp::is_text_colour;
+    transitions.animates(id, text) || animations.animates(id, text) || states.get(&id).is_some_and(|state| state.animates(text))
+}
+
 /// The nearest ancestor whose `motion` hands variant names down (`controls`), which is where
 /// the gestures of a target that came from a variant label are read. Mirrors the React and Solid
 /// variant context, which nests the same way.
@@ -1106,6 +1128,11 @@ impl MotionState {
                 PropKey::Style(prop) => prop.paints_only() || !(track.is_measured() || track.sample(now).active),
                 PropKey::Svg(_) => true,
             })
+    }
+
+    /// Whether the description animates a property that `is` names, which moves or rests.
+    fn animates(&self, is: impl Fn(AnimProp) -> bool) -> bool {
+        self.tracks.keys().any(|key| matches!(key, PropKey::Style(prop) if is(*prop)))
     }
 
     /// Whether the `opacity` track is moving at `now`: an animation of the opacity is current.

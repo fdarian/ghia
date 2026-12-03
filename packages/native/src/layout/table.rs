@@ -172,46 +172,83 @@ fn span_prop(element: &RetainedElement, name: &str, default: u16, min: u16, max:
     }
 }
 
-/// What the tables with collapsed borders built this frame handed to their parts: a cell finds its
-/// border widths here when it is built, after the table.
+/// What the tables with collapsed borders resolved when they were last built, which their parts read when they are built,
+/// patched or replayed after it: a cell finds its border widths here, and the table the borders it paints. It is kept
+/// in the tree (`ResolvedStyles::collapsed`) because a part built alone (a patched row) has no table build to read, and a
+/// part the frame replays holds the widths of the build that made it, which [`Self::insert`] compares with the new ones.
 #[derive(Default)]
 pub(crate) struct Collapsed {
     cells: HashMap<BoxKey, [f32; 4]>,
     tables: HashMap<BoxKey, ([f32; 4], Arc<gpui::CollapsedBorders>)>,
     /// Whose border each edge of a table has, for [`Self::repaint`].
     owners: HashMap<BoxKey, super::collapse::Owners>,
-    /// The borders of the parts of a table, as it resolved the edges with them. A part that is painted
-    /// with other widths or styles afterwards (it moves in a transition) makes the table resolve again.
-    used: Vec<(u64, [crate::css::border::SideBorder; 4])>,
+    /// The anonymous boxes each element holds the keys of, for [`Self::forget`].
+    anonymous: HashMap<u64, Vec<BoxKey>>,
 }
 
 impl Collapsed {
-    pub(crate) fn note_used(&mut self, used: impl IntoIterator<Item = (u64, [crate::css::border::SideBorder; 4])>) {
-        self.used.extend(used);
+    /// The elements among the cells of `resolved` whose widths are not the ones the last resolution gave them (a cell that has
+    /// none is new): what a part replayed from the build before was laid out with.
+    pub(crate) fn differing(&self, resolved: &super::collapse::Resolved) -> Vec<u64> {
+        resolved
+            .cells
+            .iter()
+            .filter(|(key, widths)| self.cells.get(key) != Some(widths))
+            .map(|(key, _)| match key {
+                BoxKey::Element(id) => *id,
+                // Built with the element that holds it, which is the one to build again.
+                BoxKey::Anonymous { container, .. } => *container,
+            })
+            .collect()
     }
 
-    /// Takes the parts noted since `from`: the ones of the table that was just built.
-    pub(crate) fn used_since(&mut self, from: usize) -> Vec<(u64, [crate::css::border::SideBorder; 4])> {
-        self.used.split_off(from)
-    }
-
-    pub(crate) fn used_len(&self) -> usize {
-        self.used.len()
-    }
-
-    pub(crate) fn insert(&mut self, table: BoxKey, resolved: super::collapse::Resolved) {
+    /// Keeps the resolution of `table`, and returns what [`Self::differing`] says of it.
+    pub(crate) fn insert(&mut self, table: BoxKey, resolved: super::collapse::Resolved) -> Vec<u64> {
+        let moved = self.differing(&resolved);
+        for key in resolved.cells.keys() {
+            self.note_anonymous(*key);
+        }
         self.cells.extend(resolved.cells);
+        self.note_anonymous(table);
         self.tables.insert(table, (resolved.table, resolved.borders));
         self.owners.insert(table, resolved.owners);
+        moved
     }
 
-    /// Gives the edges of `table` the colours their owners were painted with: the parts of a table are built
+    fn note_anonymous(&mut self, key: BoxKey) {
+        if let BoxKey::Anonymous { container, .. } = key {
+            let keys = self.anonymous.entry(container).or_default();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+
+    /// Drops what is kept of the element `id` and of the anonymous boxes it holds.
+    pub(crate) fn forget(&mut self, id: u64) {
+        let element = BoxKey::Element(id);
+        for key in std::iter::once(element).chain(self.anonymous.remove(&id).into_iter().flatten()) {
+            self.cells.remove(&key);
+            self.tables.remove(&key);
+            self.owners.remove(&key);
+        }
+    }
+
+    /// The borders of `table` with the colours their owners were painted with: the parts of a table are built
     /// after it resolved the edges with the colours of their last build, which a transition has moved.
-    pub(crate) fn repaint(&mut self, table: BoxKey, painted: &dyn Fn(u64) -> Option<[crate::css::border::SideBorder; 4]>) {
-        let (Some((_, borders)), Some(owners)) = (self.tables.get_mut(&table), self.owners.get(&table)) else {
-            return;
-        };
-        *borders = Arc::new(super::collapse::recolored(borders, owners, painted));
+    pub(crate) fn recolored(
+        &self,
+        table: BoxKey,
+        painted: &dyn Fn(u64) -> Option<[crate::css::border::SideBorder; 4]>,
+    ) -> Option<Arc<gpui::CollapsedBorders>> {
+        let ((_, borders), owners) = (self.tables.get(&table)?, self.owners.get(&table)?);
+        Some(Arc::new(super::collapse::recolored(borders, owners, painted)))
+    }
+
+    pub(crate) fn set_borders(&mut self, table: BoxKey, borders: Arc<gpui::CollapsedBorders>) {
+        if let Some((_, kept)) = self.tables.get_mut(&table) {
+            *kept = borders;
+        }
     }
 
     pub(crate) fn table(&self, key: BoxKey) -> Option<&([f32; 4], Arc<gpui::CollapsedBorders>)> {
@@ -222,6 +259,26 @@ impl Collapsed {
     /// that is in no table has none.
     pub(crate) fn cell(&self, key: BoxKey) -> [f32; 4] {
         self.cells.get(&key).copied().unwrap_or_default()
+    }
+}
+
+/// The borders of the parts of the tables built in a frame, as each table resolved its edges with them. A part that
+/// is painted with other widths or styles afterwards (it moves in a transition) makes the table resolve again.
+#[derive(Default)]
+pub(crate) struct UsedBorders(Vec<(u64, [crate::css::border::SideBorder; 4])>);
+
+impl UsedBorders {
+    pub(crate) fn note(&mut self, used: impl IntoIterator<Item = (u64, [crate::css::border::SideBorder; 4])>) {
+        self.0.extend(used);
+    }
+
+    /// Takes the parts noted since `from`: the ones of the table that was just built.
+    pub(crate) fn since(&mut self, from: usize) -> Vec<(u64, [crate::css::border::SideBorder; 4])> {
+        self.0.split_off(from)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 }
 

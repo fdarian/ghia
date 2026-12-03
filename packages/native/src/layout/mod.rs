@@ -7,6 +7,7 @@ pub(crate) mod box_generation;
 pub(crate) mod box_root;
 pub(crate) mod container;
 pub(crate) mod collapse;
+pub(crate) mod collapsed_build;
 pub(crate) mod containing_block;
 pub(crate) mod content_visibility;
 pub(crate) mod contents;

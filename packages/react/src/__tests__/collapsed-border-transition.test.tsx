@@ -362,7 +362,14 @@ describeNative("a border-color transition on a row of a collapsed table", { time
   it("changes in one frame, building none of the siblings, without a transition", async () => {
     const { frames } = await glide({ transition: false })
     report("no transition", frames)
-    expectNoBuilds(frames)
+    // The frame that commits the change builds the parts of the table that gpui has no recording of yet (the rows and cells the
+    // page was first built with are not what a replay takes), and the siblings, however many, are never among them.
+    const builds = frames.map((frame) => frame.builds)
+    const large = await glide({ transition: false, siblings: SIBLINGS * 4 })
+    if (!verifying) {
+      expect(large.frames.map((frame) => frame.builds)).toEqual(builds)
+      expect(builds.slice(1)).toEqual(builds.slice(1).map(() => 0))
+    }
     const { colors } = await glide({ transition: false, capture: "each" })
     expect(colors).toEqual(colors.map(() => "0,0,221,255"))
   })

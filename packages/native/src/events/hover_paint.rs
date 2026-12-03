@@ -445,8 +445,13 @@ fn differs_by_paint_only(off: &StyleDesc, on: &StyleDesc, held: bool) -> bool {
     probe.outline_color = on.outline_color.clone();
     probe.outline = on.outline.clone();
     probe.text_decoration_color = on.text_decoration_color.clone();
+    copy_borders(&mut probe, on);
+    probe == *on
+}
+
+fn copy_borders(probe: &mut StyleDesc, from: &StyleDesc) {
     macro_rules! copy_borders {
-        ($($field:ident),+) => { $(probe.$field = on.$field.clone();)+ };
+        ($($field:ident),+) => { $(probe.$field = from.$field.clone();)+ };
     }
     copy_borders!(
         border, border_block, border_inline, border_top, border_right, border_bottom, border_left, border_color,
@@ -454,7 +459,46 @@ fn differs_by_paint_only(off: &StyleDesc, on: &StyleDesc, held: bool) -> bool {
         border_top_width, border_right_width, border_bottom_width, border_left_width, border_style,
         border_top_style, border_right_style, border_bottom_style, border_left_style
     );
-    probe == *on
+}
+
+/// Whether `on` has other borders than `off`, in any spelling and for any part of one: a colour, a width, a style, or a
+/// declaration a `var()` holds as text.
+fn borders_differ(off: &StyleDesc, on: &StyleDesc) -> bool {
+    let mut probe = off.clone();
+    copy_borders(&mut probe, on);
+    probe != *off || held(off, "border") != held(on, "border")
+}
+
+/// Whether `on` has another text colour than `off`, written as a colour or held by a `var()`.
+fn text_colour_differs(off: &StyleDesc, on: &StyleDesc) -> bool {
+    off.color != on.color || held(off, "color") != held(on, "color")
+}
+
+fn held<'a>(style: &'a StyleDesc, property: &str) -> Vec<&'a crate::css::var_substitution::VarDeclaration> {
+    style.var_declarations.as_deref().unwrap_or_default().iter().filter(|held| held.key().starts_with(property)).collect()
+}
+
+/// Whether the borders the table paints for the part `id` differ between `off` and `on`: the part declares others, or a
+/// text colour that they, or the borders of a part below it, follow (`currentColor`).
+fn changes_collapsed_borders(tree: &RetainedTree, id: u64, off: &StyleDesc, on: &StyleDesc) -> bool {
+    borders_differ(off, on) || (text_colour_differs(off, on) && crate::layout::collapsed_build::borders_follow_color(tree, id))
+}
+
+/// Whether the hover (`states`) of the element `id` gives it other borders, and the element is a part of a table with
+/// collapsed borders. The table paints those, over its cells, so a patch that builds the part again does not repaint them:
+/// the hover is a frame built whole, which builds the table with the colours its parts are painted with.
+pub(crate) fn hover_restyles_collapsed_borders(tree: &RetainedTree, id: u64, style: &StyleDesc, states: PointerStates) -> bool {
+    tree.resolved.borrow().borders_of(id).is_some()
+        && changes_collapsed_borders(tree, id, &resolve_pointer_states(style, PointerStates::default()), &resolve_pointer_states(style, states))
+}
+
+/// [`hover_restyles_collapsed_borders`] for a commit that restyles the element `id` from `old` to `new`, in the states
+/// either declares.
+pub(crate) fn restyle_changes_collapsed_borders(tree: &RetainedTree, id: u64, old: &StyleDesc, new: &StyleDesc) -> bool {
+    tree.resolved.borrow().borders_of(id).is_some()
+        && declared_states(old, new)
+            .into_iter()
+            .any(|states| changes_collapsed_borders(tree, id, &resolve_pointer_states(old, states), &resolve_pointer_states(new, states)))
 }
 
 /// A value below 1 makes the element a layer of its own, so crossing 1 changes what is painted
@@ -631,6 +675,60 @@ mod tests {
         assert!(!hover_paints(r##"{"borderBottom":"1px solid red","hover":{"borderBottom":"2px solid red"}}"##));
         assert!(!hover_paints(r##"{"border":"1px solid red","hover":{"borderStyle":"dashed"}}"##));
         assert!(!hover_paints(r##"{"hover":{"border":"1px solid red"}}"##), "a border that appears takes room");
+    }
+
+    /// Whether the hover of `json` gives a part of a collapsed table (an element with a border record) other borders. The
+    /// record is the one a build of the part writes: its borders follow the text colour when the style paints one of them
+    /// with `currentColor`.
+    fn hover_restyles_a_collapsed_part(json: &str, part_of_a_collapsed_table: bool) -> bool {
+        let style = style(json);
+        let (tree, id) = tree_of(style.clone());
+        if part_of_a_collapsed_table {
+            let colors = ColorContext::root(Scheme::Light);
+            let lengths = LengthContext::initial(0.0, 0.0);
+            let mut sides = None;
+            let following = colors.would_read(|| sides = Some(crate::css::border::sides(&style, &colors, &lengths)));
+            tree.resolved.borrow_mut().record_borders(id, sides.unwrap(), following);
+        }
+        hover_restyles_collapsed_borders(&tree, id, &style, PointerStates { hovered: true, ..Default::default() })
+    }
+
+    #[test]
+    fn a_hover_that_changes_a_border_of_a_part_of_a_collapsed_table_is_not_a_patch_of_the_part() {
+        let base = r##""borderBottom":"1px solid #f4f4f5""##;
+        for (what, refinement) in [
+            ("a colour", r##""borderBottomColor":"red""##),
+            ("a shorthand", r##""borderBottom":"1px solid red""##),
+            ("a width", r##""borderBottom":"2px solid #f4f4f5""##),
+            ("a style", r##""borderBottomStyle":"dashed""##),
+        ] {
+            let json = format!(r##"{{{base},"backgroundColor":"#fff","hover":{{{refinement}}}}}"##);
+            assert!(hover_restyles_a_collapsed_part(&json, true), "{what}");
+            assert!(!hover_restyles_a_collapsed_part(&json, false), "{what} on an element no collapsed table paints");
+        }
+        let background = format!(r##"{{{base},"backgroundColor":"#fff","hover":{{"backgroundColor":"#eee"}}}}"##);
+        assert!(!hover_restyles_a_collapsed_part(&background, true), "a background leaves the part a patch");
+    }
+
+    #[test]
+    fn a_hover_that_changes_the_text_colour_is_a_border_change_for_a_part_whose_borders_follow_it() {
+        let follows = r##"{"borderBottom":"1px solid","backgroundColor":"#fff","hover":{"color":"blue"}}"##;
+        assert!(hover_restyles_a_collapsed_part(follows, true), "the borders are the text colour");
+        assert!(!hover_restyles_a_collapsed_part(follows, false), "an element no collapsed table paints");
+        let own = r##"{"borderBottom":"1px solid red","backgroundColor":"#fff","hover":{"color":"blue"}}"##;
+        assert!(!hover_restyles_a_collapsed_part(own, true), "the borders have colours of their own");
+        let held = r##"{"borderBottom":"1px solid","hover":{"color":"var(--tint)"}}"##;
+        assert!(hover_restyles_a_collapsed_part(held, true), "a colour a var() holds");
+        let held_own = r##"{"borderBottom":"1px solid red","hover":{"color":"var(--tint)"}}"##;
+        assert!(!hover_restyles_a_collapsed_part(held_own, true), "a var() colour that no border follows");
+    }
+
+    #[test]
+    fn a_border_colour_that_wins_over_the_shorthand_is_not_a_border_that_follows_the_text_colour() {
+        let preflight = r##"{"border":"0 solid","borderBottomWidth":"1px","borderColor":"#e5e7eb","hover":{"color":"blue"}}"##;
+        assert!(!hover_restyles_a_collapsed_part(preflight, true), "a Tailwind v4 preflight under a border colour");
+        let none = r##"{"border":"0 solid","borderBottomWidth":"1px","hover":{"color":"blue"}}"##;
+        assert!(hover_restyles_a_collapsed_part(none, true), "with no colour of its own");
     }
 
     #[test]
