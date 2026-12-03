@@ -445,8 +445,6 @@ struct Record {
     blocks_move: bool,
     /// The element or something in it runs a loop (`Dynamic::RUNS_ON`): `Below::animated`.
     animated: bool,
-    /// Something in it is a root recorded to be moved: `Below::moving`.
-    moving: bool,
     /// Something it hands to the context around it is a retained root of its own, `Below::lifted_roots`.
     lifted_roots: bool,
     /// The element or something in it carries the relevance watch, `Below::watched` for the parent.
@@ -682,7 +680,7 @@ impl Scroller {
     }
 
     /// Whether the element's last box is too big for a scroller to move, if it has one: it is no root that moves. It stays where it is,
-    /// as a root, unless it holds roots that move (`Below::moving`): then it is their spine, built, and they are the roots.
+    /// as a root only if it is a patch root or a box root; any other is the spine of what it holds, built, and the boxes below it are the roots.
     fn too_big(&self, id: u64) -> bool {
         self.fits(id) == Some(false)
     }
@@ -972,10 +970,6 @@ struct Below {
     escapes: bool,
     /// Something below was built with a motion running on it.
     dynamic: bool,
-    /// Something below is a root recorded to be moved by the scroller it is in (it has an overscan), with no root of its own between: what a
-    /// recorded root nests is the root's, and it is moved or left with it. A box that is too big for the scroller
-    /// to move and holds one is the spine of the roots: recording it would nest them, and a translate cannot move a root inside another.
-    moving: bool,
     /// Something below runs a loop that only ends with the element (`Dynamic::RUNS_ON`), built now or skipped asleep: the element
     /// is recorded to be culled at the clip of its scroller and not past it, since an element in the band
     /// that overscan adds is not culled, and so is not dormant, and is built by every frame.
@@ -3867,9 +3861,6 @@ impl Retain {
                 self.nodes.push(node);
                 self.below.push(Below::default());
                 self.settle(at as usize);
-                if overscan.is_some() {
-                    self.note_moving_root(at as usize);
-                }
                 self.relocation.planned += u32::from(planned);
                 if let Some(record) = self.records.get_mut(&entry.id) {
                     record.seasoned = true;
@@ -3931,7 +3922,8 @@ impl Retain {
         // that moves it; any other box that big is the spine). What a subtree built late holds is built with it, since the
         // recording of a subtree in another cannot be put elsewhere on its own.
         if self.inside_relocatable
-            || (node.scroller.is_some_and(|scroller| scroller.too_big(node.id)) && self.records.get(&node.id).is_some_and(|record| record.moving))
+            || (node.scroller.is_some_and(|scroller| scroller.too_big(node.id))
+                && !self.records.get(&node.id).is_some_and(|record| record.patch_root || record.box_root))
             || (node.moved && !self.relocates(node, self.records.get(&node.id)))
         {
             return Err(Kept::Moved);
@@ -3999,13 +3991,6 @@ impl Retain {
         self.settle(at);
         let recording = self.to_record(at);
         self.nodes[at].wrapped = recording.as_ref().map(|recording| recording.overscan);
-        // A root that is recorded is what a scroller moves or leaves be, whatever it nests; one that is not leaves what is in it to the box around.
-        match &recording {
-            Some(recording) if recording.overscan.is_some() => self.note_moving_root(at),
-            Some(_) => {}
-            None if self.below[at].moving => self.note_moving_root(at),
-            None => {}
-        }
         let id = self.nodes[at].id;
         if self.recording_as(at, self.nodes[at].box_candidate, true).is_some_and(|recording| recording.box_root) {
             self.box_candidates.insert(id);
@@ -4074,9 +4059,9 @@ impl Retain {
         let lifts = node.lift_z.is_some() || lifts_out;
         let patch_root = node.patch_root && !node.hands_lifts_out(own) && own.size <= PATCH_ROOT_MAX_ELEMENTS;
         let box_root = box_root && !lifts && !running && own.size <= UNIT_MAX_ELEMENTS;
-        // A box too big for its scroller to move is a root that stays (a hover or an edit repaints or lays it out in place) unless it holds
-        // roots that are moved: it is their spine, and recording it would nest them.
-        if own.moving && node.scroller.is_some_and(|scroller| scroller.too_big(node.id)) {
+        // A box too big for its scroller to move is a root that stays only as a patch root or a box root, which a hover or an edit repaints or
+        // lays out in place; any other is the spine of the roots it holds, and recording it would nest them (gpui cannot move a root in another).
+        if !(patch_root || box_root) && node.scroller.is_some_and(|scroller| scroller.too_big(node.id)) {
             return None;
         }
         let animated = own.animated || node.runs_on();
@@ -4120,7 +4105,6 @@ impl Retain {
             (Some(_), Some(record)) => {
                 own.lifted_roots = record.lifted_roots;
                 own.animated = record.animated;
-                own.moving = record.moving;
                 (record.lifts, record.epoch, record.token, record.holes, record.watches)
             }
             (Some(_), None) => unreachable!("an element is skipped by the record of its last build"),
@@ -4224,14 +4208,6 @@ impl Retain {
     /// Where the children of the element being built that came back absent are.
     pub(crate) fn absent_children(&mut self) -> Vec<usize> {
         self.top().map(|node| std::mem::take(&mut node.absent_children)).unwrap_or_default()
-    }
-
-    /// The node `at` is a root recorded to be moved: the box around it holds one.
-    fn note_moving_root(&mut self, at: usize) {
-        let parent = self.nodes[at].parent;
-        if parent != NO_PARENT {
-            self.below[parent as usize].moving = true;
-        }
     }
 
     fn top(&mut self) -> Option<&mut Node> {
@@ -4675,8 +4651,10 @@ impl Retain {
                 && node.skipped.is_none()
                 && node.scroller.is_some_and(|scroller| scroller.holds(node.id));
             let relocates = holds && !self.relocation.resting;
+            let rootable = (node.patch_root && !node.hands_lifts_out(&own) && own.size <= PATCH_ROOT_MAX_ELEMENTS && node.holds_only_a_run_a_patch_follows(&own))
+                || (node.box_root && !lifts && own.size <= UNIT_MAX_ELEMENTS && node.vol.dynamic == 0 && !own.dynamic);
             let too_big = eligible
-                && own.moving
+                && !rootable
                 && node.skipped.is_none()
                 && node.scroller.is_some_and(|scroller| scroller.too_big(node.id));
             let oversized = clean && too_big;
@@ -4771,7 +4749,6 @@ impl Retain {
                     lifts,
                     blocks_move,
                     animated: own.animated || node.runs_on(),
-                    moving: own.moving,
                     lifted_roots: own.lifted_roots,
                     watches: node.watches_relevance || own.watched,
                     holes,
@@ -7278,16 +7255,21 @@ mod tests {
     }
 
     #[test]
-    fn a_box_of_a_div_scroller_that_does_not_fit_and_holds_no_root_that_moves_is_recorded_and_skipped_where_it_stays() {
+    fn a_patch_root_of_a_div_scroller_that_does_not_fit_is_recorded_and_skipped_where_it_stays_and_a_plain_box_is_the_spine() {
         let window = gpui::WindowId::from(7);
         let scroller = Scroller { window, viewport: gpui::size(gpui::px(800.0), gpui::px(600.0)), overscan: gpui::px(1800.0), div: true, key: 0 };
         let mut bounds = crate::automation::ElementBounds::plain(0.0, 0.0, 800.0, 600.0);
         bounds.overflow_height = 54000.0;
         crate::automation::set_bounds(window, 2, bounds);
+        let mut plain = Units::new();
+        assert!(page_in(&mut plain, false, Some(scroller)).is_none());
+        plain.edit(1);
+        assert!(page_in(&mut plain, false, Some(scroller)).is_none(), "a plain box that big is the spine of the roots below it: built");
         let mut page = Units::new();
+        page.patch_roots.insert(2);
         assert!(page_in(&mut page, false, Some(scroller)).is_none());
         page.edit(1);
-        let skip = page_in(&mut page, false, Some(scroller)).expect("a box too big to be moved is a root that stays: the frame that moves nothing skips it");
+        let skip = page_in(&mut page, false, Some(scroller)).expect("a patch root too big to be moved is a root that stays: the frame that moves nothing skips it");
         assert_eq!(skip.overscan, None, "and it is not recorded to be moved");
         // A frame that moves its scroller builds it: what gpui would put elsewhere is a recording of the root that fits.
         page.scrolls.insert(1, gpui::ScrollHandle::new());
