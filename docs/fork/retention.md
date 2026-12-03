@@ -166,7 +166,7 @@ Excluded (`Exclusion`), so the element and every box around it is built:
 - a `highlight`;
 - a custom element that has no `retain_state` (`<code-block>`, `<markdown>` and `<diff>` hold scrollers whose offset only gpui knows; an `<svg>` whose raster is not settled). `<input>` and `<textarea>` have one, an epoch of everything but their blink, and are retained ([patch-frames.md](patch-frames.md#an-input-is-retained-and-its-caret-is-a-tick-74));
 - a virtual list (`Exclusion::VirtualList`: it and every box around it is built; its rows are roots of their own, [below](#rows-of-a-virtual-list));
-- a `display: contents` element built as an element of its own; `<anchored>`; `position: sticky` or `fixed`;
+- a `display: contents` element built as an element of its own; `<anchored>`; `position: sticky` or `fixed` (a sticky box that is a child of a `div` scroller is built by every frame all the same, and is recorded as a root of its own for the scroller's translate to build where it is stuck or move, [patch-frames.md](patch-frames.md#a-sticky-box-in-a-div-scroller-is-a-root-the-translate-builds-where-it-is-stuck-slice-s2));
 - a width keyword or a natural width (`UnstableLayout`);
 - an `overflow: scroll` or `auto` element. A scroller is a boundary: the box around it is built too, but its children are the roots;
 - a `layout` (FLIP) element.

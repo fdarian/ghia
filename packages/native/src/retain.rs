@@ -4007,10 +4007,15 @@ impl Retain {
             return None;
         }
         let escaped = node.absolute || (!node.positioned && own.escapes);
-        if node.exclusion.is_some() || own.excluded.is_some() || escaped {
+        // A sticky box that is a child of a `div` scroller is recorded as a root of its own, though no frame skips it: where it is stuck is
+        // decided by the prepaint of a build, so a scroll builds it where it is (`Window::set_scroll_patch_builder`) or moves it where the
+        // box is clear of the clip. What holds it is no root, and neither is what is above it, which `own.excluded` keeps.
+        let sticky_root = node.exclusion == Some(Exclusion::Sticky) && node.scroller.is_some_and(|scroller| scroller.div && scroller.holds(node.id));
+        if (node.exclusion.is_some() && !sticky_root) || own.excluded.is_some() || escaped {
             return None;
         }
-        if !self.worth(own.size, node.costly) {
+        // A sticky box is recorded whatever its size: it is what makes the scroller's content a set of roots.
+        if !sticky_root && !self.worth(own.size, node.costly) {
             return None;
         }
         if node.scroller.is_some_and(|scroller| scroller.too_big(node.id)) {
@@ -4022,7 +4027,9 @@ impl Retain {
             .filter(|scroller| !blocks_move && scroller.fits(node.id) != Some(false))
             .map(|scroller| scroller.overscan);
         Some(Recording {
-            token: own.token,
+            // No frame replays a sticky root from a recording: the box stays where the containing block and the scrollport put it, which the
+            // key of the root does not say.
+            token: if sticky_root { self.unit_key() } else { own.token },
             lift_z: node.lift_z,
             ignores_text_color: !node.reads_colors && !lifts,
             subtree: node.subtree,
