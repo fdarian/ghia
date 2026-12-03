@@ -410,9 +410,9 @@ const PAGE_WHEEL_AT = { x: 400, y: 300 }
 /**
  * An ordinary `overflow: auto` page of examples/solid/plain-scroll wheeled down PAGE_TICKS ticks and back, a frame after each:
  * 7200 px each way, four of the 1800 px overscans of its retained cards. The fixture is the profile's own App, so the counts
- * and the profile describe one page.
+ * and the profile describe one page. `document`: the page is the window's (its content a child of `<body>`, scrolled through `<html>`).
  */
-function plainPage(name: string, page: 'feed' | 'chat', feedFlags: FeedFlag[], chatMessages: number): Scenario {
+function plainPage(name: string, page: 'feed' | 'chat', feedFlags: FeedFlag[], chatMessages: number, document = false): Scenario {
   return {
     name,
     fixture: mailbox('inline'),
@@ -420,14 +420,14 @@ function plainPage(name: string, page: 'feed' | 'chat', feedFlags: FeedFlag[], c
       const renderer = session.renderer
       let handle: (() => PageHandle) | undefined
       session.mountPage(() => (
-        <PageApp page={page} feedFlags={new Set(feedFlags)} chatMessages={chatMessages} fontFamily={FONT_FAMILY} onReady={(ready) => (handle = ready)} />
+        <PageApp page={page} feedFlags={new Set(feedFlags)} chatMessages={chatMessages} fontFamily={FONT_FAMILY} document={document} onReady={(ready) => (handle = ready)} />
       ))
       for (let i = 0; i < 5; i++) session.frame()
       renderer.clockAdvance(3000)
       renderer.advanceTime(3000)
       for (let i = 0; i < 5; i++) session.frame()
       if (!handle) throw new Error('the page did not call onReady')
-      const scroller = renderer.findByTestId('scroller')
+      const scroller = document ? renderer.findByType('html')[0] : renderer.findByTestId('scroller')
       if (!scroller) throw new Error('the page has no scroller')
       const metrics = () => {
         const read = renderer.getScrollMetrics(scroller.id)
@@ -593,6 +593,9 @@ export const scenarios: Scenario[] = [
   plainPage('scroll-chat', 'chat', [], 200),
   // A sticky header every 10 cards: each header is a root the translate builds where it is stuck, and the pinned decline reasons stay empty.
   plainPage('scroll-feed-sticky', 'feed', ['sticky'], 0),
+  // The same pages as the document's: no scroller of their own, `<body>` holds them and `<html>` scrolls. A wheel tick is a translate as in a `div` scroller.
+  plainPage('scroll-doc-feed', 'feed', [], 0, true),
+  plainPage('scroll-doc-feed-sticky', 'feed', ['sticky'], 0, true),
   {
     name: 'idle',
     fixture: mailbox('inline'),

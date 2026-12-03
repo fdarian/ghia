@@ -9,7 +9,7 @@ export type FeedFlag = "divider" | "wrapper" | "tall" | "code" | "sticky"
 export const FEED_FLAGS: FeedFlag[] = ["divider", "wrapper", "tall", "code", "sticky"]
 
 export type PageHandle = {
-  /** The scrolling div: `scrollTop` and `scrollHeight` are read and written on it as a page's script does. */
+  /** The scrolling div (`<html>` for a document page): `scrollTop` and `scrollHeight` are read and written on it as a page's script does. */
   scroller: HostElement
   /** Chat only: appends text to the last message through its signal. */
   appendToLast: (text: string) => void
@@ -23,6 +23,8 @@ export type AppProps = {
   chatMessages: number
   /** The scroller's font family; the default is the system's, a test that pins counts passes the font it loaded. */
   fontFamily?: string
+  /** The page is the document's: its content is a child of `<body>` and the window scrolls it, with no scroller of its own. */
+  document?: boolean
   /** Called while the App is built; the handle is read after the first render, once the scroller is mounted. */
   onReady: (handle: () => PageHandle) => void
 }
@@ -248,6 +250,14 @@ export function App(props: AppProps) {
       />
     )
   props.onReady(handle)
+  if (props.document) {
+    const body = document.body
+    body.style.backgroundColor = scrollerStyle.backgroundColor
+    body.style.color = scrollerStyle.color
+    body.style.fontFamily = props.fontFamily ?? scrollerStyle.fontFamily
+    scroller = document.documentElement as HostElement
+    return content
+  }
   return (
     <div
       testId="scroller"

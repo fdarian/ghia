@@ -235,6 +235,7 @@ pub(crate) fn custom_surface_with_role(
         false,
         false,
         None,
+        None,
     );
     el = match ctx.focus_handle {
         Some(handle) => crate::focus::apply_focus_styles(

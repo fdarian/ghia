@@ -39,6 +39,15 @@ pub(crate) enum Role {
     Body,
 }
 
+/// The root stacking context of the document: an anonymous box as big as the window around the element of `<html>`, so that
+/// `<html>` forms a context only when its own style makes one, as any element does. gpui holds a scroller that is a stacking
+/// context as one that reorders its children (`NotRelocatable.layered`), and a document that scrolls is that one. It is no host:
+/// it has no id, no hitbox and no accessibility node, and it is as large as the `<html>` box, which fills the window.
+pub(crate) fn root_context(root: gpui::AnyElement) -> gpui::AnyElement {
+    use gpui::prelude::*;
+    gpui::div().size_full().stacking_context().child(root).into_any_element()
+}
+
 pub(crate) const VISIBLE: Axes = Axes { x: Overflow::Visible, y: Overflow::Visible };
 
 /// What the root decides in its build and the body, built inside it, builds from; and the styles the two are painted
@@ -48,6 +57,9 @@ pub(crate) struct Canvas {
     pub from_body: bool,
     /// The fill the body was last built with, for the root to paint once its children are built.
     pub fill: Option<Fill>,
+    /// The canvas has layers (gradients, images) the root painted as it was last built: they are positioned by the offset of the
+    /// document, so a wheel step is not a move of what was painted (`on_translated` declines it).
+    pub has_layers: bool,
     /// The overflow the root computes to, before the body gives its own.
     root: Axes,
     rewrites: StyleMemo<Arc<StyleDesc>>,
@@ -55,7 +67,7 @@ pub(crate) struct Canvas {
 
 impl Default for Canvas {
     fn default() -> Self {
-        Self { from_body: false, fill: None, root: VISIBLE, rewrites: StyleMemo::default() }
+        Self { from_body: false, fill: None, has_layers: false, root: VISIBLE, rewrites: StyleMemo::default() }
     }
 }
 
@@ -286,22 +298,30 @@ pub(crate) fn paint_canvas<E: gpui::Styled>(mut el: E, tree: &RetainedTree, elem
     if role_of(tree, element) != Some(Role::Root) {
         return el;
     }
-    let resolved = tree.resolved.borrow();
-    let canvas = resolved.canvas();
-    let layers = match canvas.fill.clone().filter(|_| canvas.from_body) {
-        Some(fill) => {
-            if let Some(color) = fill.color {
-                el = el.bg(color);
+    let layers = {
+        let resolved = tree.resolved.borrow();
+        let canvas = resolved.canvas();
+        match canvas.fill.clone().filter(|_| canvas.from_body) {
+            Some(fill) => {
+                if let Some(color) = fill.color {
+                    el = el.bg(color);
+                }
+                fill.layers
             }
-            fill.layers
+            None => el.style().background_layers.take().unwrap_or_default(),
         }
-        None => el.style().background_layers.take().unwrap_or_default(),
     };
+    tree.resolved.borrow_mut().canvas_mut().has_layers = !layers.is_empty();
     if !layers.is_empty() {
         let offset = scroll.map_or_else(gpui::Point::default, |handle| crate::scroll::clamp_offset(handle.offset(), handle.max_offset()));
         el.style().background_layers = Some(layers.into_iter().map(|layer| scrolled(layer, -offset.x, -offset.y)).collect());
     }
     el
+}
+
+/// Whether the canvas of the document has layers as the root was last built.
+pub(crate) fn canvas_has_layers(tree: &RetainedTree) -> bool {
+    tree.resolved.borrow().canvas().has_layers
 }
 
 /// `layer` moved up and left by the distance the document is scrolled.

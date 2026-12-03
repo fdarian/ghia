@@ -11225,7 +11225,7 @@ impl gpui::Render for GpuixView {
                         scroller: None,
                     },
                 );
-                build_element(root_id, &mut ctx, window, cx)
+                crate::viewport::root_context(build_element(root_id, &mut ctx, window, cx))
             }
             None => gpui::Empty.into_any_element(),
         };
@@ -12480,6 +12480,8 @@ fn build_element_unpumped(
     let Some(element) = tree.elements.get(&id) else {
         return absent_host(id);
     };
+    // Its stacking context is the anonymous box around it (`viewport::root_context`), so it forms one only as its own style does.
+    let is_document_root = stacking_root && crate::viewport::role_of(tree, element) == Some(crate::viewport::Role::Root);
     // The states of a generated box (`.btn:hover::before`) are those of the element it belongs to.
     let state_id = crate::layout::generated::state_owner(id);
     crate::perf_counters::element_built();
@@ -12818,7 +12820,7 @@ fn build_element_unpumped(
             ctx.custom_registry.destroy_unless(id, host);
             if crate::layout::contents::is_display_contents(element) {
                 ctx.retain.exclude(crate::retain::Exclusion::DisplayContents);
-                build_contents_container(element, style, stacking_root, ctx, window, cx)
+                build_contents_container(element, style, stacking_root && !is_document_root, ctx, window, cx)
             } else {
                 ctx.text_box_trim = crate::css::text_box::requested(
                     style,
@@ -12826,7 +12828,7 @@ fn build_element_unpumped(
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 );
-                build_host_container(element, style, stacking_root || pseudo_context, lift_absorbed, places_absolute, escapes, ctx, window, cx)
+                build_host_container(element, style, (stacking_root && !is_document_root) || pseudo_context, lift_absorbed, places_absolute, escapes, ctx, window, cx)
             }
         }
         "virtual-list" => {
@@ -13260,7 +13262,7 @@ fn build_virtual_list(
     if range_report.is_some() {
         ctx.retain.exclude(crate::retain::Exclusion::PaintReporter);
     }
-    let list = crate::automation::track_host_bounds(list, element.id, None, false, false, range_report);
+    let list = crate::automation::track_host_bounds(list, element.id, None, false, false, None, range_report);
     let default_style = StyleDesc::default();
     crate::scrollbar::attach_to_list(
         list,
@@ -13445,9 +13447,15 @@ pub(crate) fn build_host_container(
             gpui::point(false, false),
             |axes| gpui::point(axes.x.scrolls_for_user(), axes.y.scrolls_for_user()),
         );
+        // The document is declared to scroll (`<html>` is `auto` whatever its content) and has the window for a box before its first
+        // layout: unlike a `div` scroller's content, what it holds is not recorded to be moved before it is known to overflow, or a page that
+        // never scrolls keeps recordings made for a scroller it never was.
         let document = crate::viewport::role_of(ctx.tree, element) == Some(crate::viewport::Role::Root);
         let moves = crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared)
-            .map(|scroller| if document { scroller.unmovable() } else { scroller });
+            .filter(|_| !document || handle.padding_box().size.width > gpui::px(0.0));
+        if document {
+            ctx.retain.note_document_scroller(moves.is_some());
+        }
         if declared.x || declared.y {
             ctx.retain.exclude(crate::retain::Exclusion::Scroller);
         }
@@ -13484,6 +13492,10 @@ pub(crate) fn build_host_container(
         selection_start,
         ctx.scroll_handles.contains_key(&element.id),
         collapsed_table,
+        Some({
+            let axes = style.map_or(crate::viewport::VISIBLE, crate::scroll::Axes::of);
+            crate::automation::Clips { x: axes.x != crate::scroll::Overflow::Visible, y: axes.y != crate::scroll::Overflow::Visible }
+        }),
         scroll_report,
     );
     if let Some(handle) = ctx.focus_handles.get(&element.id) {
@@ -13904,7 +13916,7 @@ fn build_plan(
                         Some("absolute" | "fixed")
                     )
                 });
-                if out_of_flow && ctx.placed_by_parent && ctx.scroller.is_some_and(|scroller| scroller.div && scroller.movable) && ctx.retain.wants_entry_start(element.id) {
+                if out_of_flow && ctx.placed_by_parent && ctx.scroller.is_some_and(|scroller| scroller.div) && ctx.retain.wants_entry_start(element.id) {
                     // What a frame that moves the content of the scroller builds a child that comes in from.
                     let shape = ctx.retain.current_shape();
                     let start = BuildStart::of(ctx);

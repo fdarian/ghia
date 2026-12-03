@@ -763,11 +763,10 @@ describe.skipIf(!hasNativeTestRenderer)("a page that the root scrolls is replaye
 })
 
 /**
- * The layers of the canvas are html's own operation, which a translate of what the roots recorded would leave where it was. The root
- * is never translated: it forms the root stacking context, so gpui holds its children as `NotRelocatable.layered`, and every wheel
- * step over the document is a frame built whole. This pins that with the picture: drawn as a display link draws, read from the frame
- * shown (`captureShownFrame`), as `captureScreenshot` builds the frame whole and would show it right either way. A change that
- * lets the root translate has to keep the canvas from going stale (decline while it has layers).
+ * The layers of the canvas are html's own operation, which a translate of what the roots recorded would leave where it was. A wheel
+ * step over a document is a translate (`scroll-patch-document.test.tsx`), except while the canvas has layers: the root's owner declines
+ * it (`applyDeclines.Window`) and the frame is built whole. This pins that with the picture: drawn as a display link draws, read from
+ * the frame shown (`captureShownFrame`), as `captureScreenshot` builds the frame whole and would show it right either way.
  */
 describe.skipIf(!hasNativeTestRenderer)("a wheel step over a document with a canvas of layers", () => {
   const transparentRows = (): Op[] =>
@@ -807,7 +806,8 @@ describe.skipIf(!hasNativeTestRenderer)("a wheel step over a document with a can
     expect(near(shown[0], start, 8)).toBe(false)
     const counters = renderer.getPatchCounters().scrollPatch
     expect(counters.patched).toBe(0)
-    expect(counters.held["NotRelocatable.layered"]).toBeGreaterThan(0)
+    // The root hands the translate to its owner, which declines it while the canvas has layers (`on_translated`'s `ready`).
+    expect(counters.applyDeclines["Window"]).toBeGreaterThan(0)
     renderer.dispose()
   })
 })

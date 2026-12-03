@@ -70,6 +70,11 @@ pub struct ElementBounds {
     /// The back of the element faces the viewer, so that `backface-visibility: hidden` hides it and what
     /// is in it (`Window::layout_faces_away`).
     pub faces_away: bool,
+    /// How far the content of the box reaches past its padding box, right and down, on an axis it does not clip (the extent taffy
+    /// keeps for every node, `Window::layout_content_size`; zero on a clipped axis). Retention reads it to take a box of a scroller
+    /// for a root (`retain::Scroller::fits`): a box whose content reaches too far is the spine of the page and not a root.
+    pub overflow_width: f64,
+    pub overflow_height: f64,
 }
 
 /// Layout resolution, the one of Chrome's `LayoutUnit`: a length is cut down to a multiple of
@@ -117,6 +122,8 @@ impl ElementBounds {
             culled: layout.culled,
             to_window: layout.to_window,
             faces_away: layout.faces_away,
+            overflow_width: layout_units(layout.overflow.width, layout.scale),
+            overflow_height: layout_units(layout.overflow.height, layout.scale),
         }
     }
 
@@ -227,6 +234,8 @@ impl ElementBounds {
             culled: false,
             to_window: TransformationMatrix::unit(),
             faces_away: false,
+            overflow_width: 0.0,
+            overflow_height: 0.0,
         }
     }
 
@@ -252,9 +261,11 @@ impl ElementBounds {
     }
 
     /// The box without what moves with its matrix, which a patch publishes with the matrix: which way it faces, whether
-    /// prepaint culled it.
+    /// prepaint culled it. And without the overflow, which is a hint for retention and no part of what a frame shows: it follows
+    /// the layout of the descendants, which a replayed box does not read again (a box that holds an `absolute` one whose containing
+    /// block changed is not built, and keeps the figure of the frame it was recorded in).
     fn apart_from_transform(self) -> Self {
-        Self { culled: false, to_window: TransformationMatrix::unit(), faces_away: false, ..self }
+        Self { culled: false, to_window: TransformationMatrix::unit(), faces_away: false, overflow_width: 0.0, overflow_height: 0.0, ..self }
     }
 
     /// The box `offset` away, in the single precision it is measured in, which is what painting
@@ -712,6 +723,8 @@ pub struct LaidOut {
     pub to_window: TransformationMatrix,
     /// See `ElementBounds::faces_away`.
     pub faces_away: bool,
+    /// See `ElementBounds::overflow_width`.
+    pub overflow: gpui::Size<Pixels>,
 }
 
 impl LaidOut {
@@ -725,6 +738,7 @@ impl LaidOut {
             culled: false,
             to_window: TransformationMatrix::unit(),
             faces_away: false,
+            overflow: gpui::size(px(0.0), px(0.0)),
         }
     }
 
@@ -777,6 +791,7 @@ impl From<gpui::LayoutSample> for LaidOut {
             culled: sample.culled,
             to_window: sample.to_window,
             faces_away: sample.faces_away,
+            overflow: gpui::size(px(0.0), px(0.0)),
         }
     }
 }
@@ -817,6 +832,7 @@ pub fn track_host_bounds<E>(
     selection_start: Option<bool>,
     scrolls: bool,
     collapsed_table: bool,
+    overflow: Option<Clips>,
     report: Option<PaintReporter>,
 ) -> E
 where
@@ -825,6 +841,15 @@ where
     let mut flags = 0;
     if scrolls {
         flags |= HostFlags::SCROLLS;
+    }
+    if let Some(clips) = overflow {
+        flags |= HostFlags::MEASURES_OVERFLOW;
+        if clips.x {
+            flags |= HostFlags::CLIPS_X;
+        }
+        if clips.y {
+            flags |= HostFlags::CLIPS_Y;
+        }
     }
     if collapsed_table {
         flags |= HostFlags::COLLAPSED_TABLE;
@@ -852,6 +877,31 @@ impl HostFlags {
     /// The element claims a selection-start region, which is selectable when `SELECTABLE` is set.
     const START_REGION: u8 = 4;
     const SELECTABLE: u8 = 8;
+    /// `ElementBounds::overflow_width` is worked out for the element, with the axes it clips. It is a function of the style and the layout and never of where the element is built, or a replay would publish what the build it was recorded in saw.
+    const MEASURES_OVERFLOW: u8 = 16;
+    const CLIPS_X: u8 = 32;
+    const CLIPS_Y: u8 = 64;
+}
+
+/// The axes of an element that clip what overflows them (`overflow` other than `visible`).
+#[derive(Clone, Copy)]
+pub struct Clips {
+    pub x: bool,
+    pub y: bool,
+}
+
+/// How far the content of the box reaches past its padding box, right and down, on the axes `flags` does not clip.
+fn content_overflow(window: &mut Window, layout_id: gpui::LayoutId, flags: u8, border_box: Bounds<Pixels>, insets: &LayoutInsets) -> gpui::Size<Pixels> {
+    if flags & HostFlags::MEASURES_OVERFLOW == 0 {
+        return gpui::size(px(0.0), px(0.0));
+    }
+    let content = window.layout_content_size(layout_id);
+    let padding_width = border_box.size.width - insets.border.left - insets.border.right;
+    let padding_height = border_box.size.height - insets.border.top - insets.border.bottom;
+    gpui::size(
+        if flags & HostFlags::CLIPS_X == 0 { (content.width - padding_width).max(px(0.0)) } else { px(0.0) },
+        if flags & HostFlags::CLIPS_Y == 0 { (content.height - padding_height).max(px(0.0)) } else { px(0.0) },
+    )
 }
 
 thread_local! {
@@ -887,7 +937,8 @@ impl gpui::LayoutProbe for HostBoundsProbe {
         let insets = window.layout_insets(layout_id);
         let window_id = window.window_handle().window_id();
         note_host_node(window, id, layout_id);
-        let laid_out = LaidOut { collapsed_table: flags & HostFlags::COLLAPSED_TABLE != 0, ..sample.into() };
+        let overflow = content_overflow(window, layout_id, flags, sample.border_box, &insets);
+        let laid_out = LaidOut { collapsed_table: flags & HostFlags::COLLAPSED_TABLE != 0, overflow, ..sample.into() };
         let to_window = laid_out.to_window;
         record_bounds(window_id, id, laid_out, bounds.origin, insets);
         let visible = window.visibility() == gpui::Visibility::Visible;

@@ -20,6 +20,7 @@
 //                             divider  a 1 px childless div between cards; wrapper  the cards sit in a content div with a background;
 //                             tall     one card in 10 is 1500 px (> 2 viewports) with a background; code  every 5th card has a
 //                             <pre style="overflow-x:auto"> of long lines; sticky  sticky section headers every 10 cards
+//   DOCUMENT=1               the page is the document's: its content is a child of <body> with no scroller, and `<html>` scrolls
 //   CHAT_MESSAGES=50          messages of the chat page
 //   EVENTS, TICKS             override the counts above
 //   OUT=file                  also writes the numbers of the run as JSON
@@ -70,6 +71,7 @@ const feedFlags = new Set<FeedFlag>(
   }),
 )
 if (feedFlags.size > 0 && PAGE !== "feed") throw new Error("FEED_FLAGS is for PAGE=feed")
+const DOCUMENT = process.env.DOCUMENT === "1"
 const CHAT_MESSAGES = Number(process.env.CHAT_MESSAGES ?? "50")
 const TICKS = Number(process.env.TICKS ?? "300")
 const TICK_MS = 1000 / 120
@@ -81,7 +83,7 @@ const root = createTestRoot({ ...WINDOW, appearance: "light" })
 const renderer = root.renderer
 renderer.setA11yActive(false)
 let handleOf: (() => PageHandle) | undefined
-root.render(() => <App page={PAGE} feedFlags={feedFlags} chatMessages={CHAT_MESSAGES} onReady={(handle) => (handleOf = handle)} />)
+root.render(() => <App page={PAGE} feedFlags={feedFlags} document={DOCUMENT} chatMessages={CHAT_MESSAGES} onReady={(handle) => (handleOf = handle)} />)
 renderer.clockPause()
 renderer.setInlineDraws(false)
 const runner = createTickRunner(renderer, { tickMs: TICK_MS, advanceExecutor: process.env.EXECUTOR_CLOCK === "1", split: false, raw: false })
@@ -89,9 +91,9 @@ runner.settle(process.env.SETTLE_LAX === "1")
 
 if (!handleOf) throw new Error("the page did not call onReady")
 const page = handleOf()
-const scrollerElement = renderer.findByTestId("scroller")
-if (!scrollerElement) throw new Error("no element with testId scroller")
-const scrollerId = scrollerElement.id
+const scrollerElement = DOCUMENT ? undefined : renderer.findByTestId("scroller")
+if (!DOCUMENT && !scrollerElement) throw new Error("no element with testId scroller")
+const scrollerId = DOCUMENT ? page.scroller.nativeId : (scrollerElement as NonNullable<typeof scrollerElement>).id
 /** [scrollLeft, scrollTop, scrollWidth, scrollHeight, clientWidth, clientHeight] */
 const metrics = () => {
   const read = renderer.getScrollMetrics(scrollerId)

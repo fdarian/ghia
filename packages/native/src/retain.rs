@@ -587,10 +587,6 @@ pub(crate) struct Scroller {
     pub overscan: gpui::Pixels,
     /// The scroller is a `div` whose content is its children, and not a virtual list that asks for its rows.
     pub div: bool,
-    /// Whether gpui can put what is recorded in it elsewhere when it moves. The one that scrolls the document is not: the
-    /// root is the stacking root, which holds its children as not relocatable, and a recording made to be moved there is
-    /// refused at the replay and built late, every frame (`viewport` module docs).
-    pub movable: bool,
     /// What gpui calls the scroller where it says which one a translate moved (`ScrollHandle::scroll_key`, `ListState::scroll_key`).
     pub key: gpui::ScrollKey,
 }
@@ -648,7 +644,7 @@ impl Scroller {
             (true, true) => viewport.width.max(viewport.height),
         };
         let overscan = if unlaid { reach * UNLAID_OVERSCAN_VIEWPORTS } else { reach * (1.0 + ROOT_VIEWPORTS) };
-        Some(Self { window, viewport, overscan, div: true, movable: true, key: handle.scroll_key() })
+        Some(Self { window, viewport, overscan, div: true, key: handle.scroll_key() })
     }
 
     /// The scroller a virtual list is for its rows: it always scrolls, by its height. Before its
@@ -667,29 +663,28 @@ impl Scroller {
         window_size: gpui::Size<gpui::Pixels>,
     ) -> Self {
         let viewport = if viewport.width <= gpui::px(0.0) || viewport.height <= gpui::px(0.0) { window_size } else { viewport };
-        Self { window, viewport, overscan: viewport.height * (1.0 + ROOT_VIEWPORTS) + overdraw, div: false, movable: true, key }
-    }
-
-    /// The scroller of the document: what is in it is built again when it moves, and never recorded to be moved.
-    pub(crate) fn unmovable(self) -> Self {
-        Self { movable: false, ..self }
+        Self { window, viewport, overscan: viewport.height * (1.0 + ROOT_VIEWPORTS) + overdraw, div: false, key }
     }
 
     /// Whether the element's last box is small enough to be recorded to move: one that has no box
     /// yet (it never painted) is not.
     fn holds(&self, id: u64) -> bool {
-        self.movable && self.fits(id) == Some(true)
+        self.fits(id) == Some(true)
     }
 
-    /// Whether the element's last box is too big for a root, if it has one.
+    /// Whether the element's last box is too big for a root, if it has one. What a box of a `div` scroller holds past it counts
+    /// (`ElementBounds::overflow_width`): a box that is as small as the window and holds a page that is much taller (the body
+    /// of a document that scrolls) is the spine of what it holds and no root, as the box that holds the cards of a scroller is
+    /// when it is as tall as they are, and the boxes below it are the roots.
     fn too_big(&self, id: u64) -> bool {
-        self.movable && self.fits(id) == Some(false)
+        self.fits(id) == Some(false)
     }
 
     fn fits(&self, id: u64) -> Option<bool> {
         crate::automation::get_bounds(self.window, id).map(|bounds| {
-            bounds.width <= f64::from(f32::from(self.viewport.width) * ROOT_VIEWPORTS)
-                && bounds.height <= f64::from(f32::from(self.viewport.height) * ROOT_VIEWPORTS)
+            let (past_x, past_y) = if self.div { (bounds.overflow_width, bounds.overflow_height) } else { (0.0, 0.0) };
+            bounds.width + past_x <= f64::from(f32::from(self.viewport.width) * ROOT_VIEWPORTS)
+                && bounds.height + past_y <= f64::from(f32::from(self.viewport.height) * ROOT_VIEWPORTS)
         })
     }
 }
@@ -1323,6 +1318,11 @@ pub(crate) struct Retain {
     /// A subtree gpui asked for is being built inside one that is recorded to move: what is in it
     /// is built, since the recording of a subtree in another cannot be put elsewhere on its own.
     inside_relocatable: bool,
+    /// Whether the document was a scroller when `<html>` was last built (`None` before the first build), and whether it changed in the
+    /// frame being built: what is recorded under it was recorded to be moved or to stay, and a replay that differs in that is refused
+    /// by gpui and built late without the handles of a root that moves, so every root is built once in the frame it changes.
+    document_scrolls: Option<bool>,
+    document_flipped: bool,
     /// The pass of the draw the frame being built is in, see [`Sources::pass`].
     pass: usize,
     /// How many elements the tree has in the frame being built.
@@ -1635,6 +1635,8 @@ impl Retain {
             relocation: Relocation::default(),
             gate: gate::Gate::default(),
             inside_relocatable: false,
+            document_scrolls: None,
+            document_flipped: false,
             pass: 1,
             elements: 0,
             quiet: true,
@@ -1845,6 +1847,7 @@ impl Retain {
         self.unit = None;
         self.patch_root_unit = None;
         self.box_open = None;
+        self.document_flipped = false;
         self.plan.serial += 1;
         if sources.layout_only {
             self.plan.layout_since = true;
@@ -3878,7 +3881,7 @@ impl Retain {
         if self.unit.is_some() || self.patch_root_unit.is_some() {
             return Err(Kept::InUnit);
         }
-        if self.deltas.all {
+        if self.deltas.all || self.document_flipped {
             return Err(Kept::Everything);
         }
         if self.records.get(&node.id).is_some_and(|record| record.selection != self.selection) {
@@ -4004,7 +4007,7 @@ impl Retain {
         // that blocks a move, a stretch that does not plan on moves) is built and left unrecorded, since nothing would use it.
         let moves_with_scroller = !self.relocation.resting
             && !blocks_move
-            && node.scroller.is_some_and(|scroller| scroller.movable && scroller.fits(node.id) != Some(false));
+            && node.scroller.is_some_and(|scroller| scroller.fits(node.id) != Some(false));
         let moved = node.moved
             && !moves_with_scroller
             && !(box_root && (candidate || self.relocates(node, self.records.get(&node.id))));
@@ -4040,7 +4043,7 @@ impl Retain {
         let lifts = node.lift_z.is_some() || lifts_out;
         let overscan = node
             .scroller
-            .filter(|scroller| !blocks_move && scroller.movable && scroller.fits(node.id) != Some(false))
+            .filter(|scroller| !blocks_move && scroller.fits(node.id) != Some(false))
             .map(|scroller| scroller.overscan);
         Some(Recording {
             // No frame replays a sticky root from a recording: the box stays where the containing block and the scrollport put it, which the
@@ -4356,6 +4359,12 @@ impl Retain {
         if let Some(node) = self.top() {
             node.vol.focus |= focus_bits(focus, id, has_handle);
         }
+    }
+
+    /// `<html>` was built, and the document scrolls or does not. A frame that finds it changed (not the first) builds every root.
+    pub(crate) fn note_document_scroller(&mut self, scrolls: bool) {
+        self.document_flipped = self.document_scrolls.is_some_and(|before| before != scrolls);
+        self.document_scrolls = Some(scrolls);
     }
 
     pub(crate) fn scroll(&mut self, offset: gpui::Point<gpui::Pixels>) {
@@ -7135,7 +7144,7 @@ mod tests {
     #[test]
     fn a_pass_that_only_lays_out_skips_a_root_with_the_overscan_it_was_wrapped_with() {
         let window = gpui::WindowId::from(1);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, movable: true, key: 0 };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         // A list laid out empty is no scroller, and the entry is wrapped to stay where it is.
@@ -7151,9 +7160,31 @@ mod tests {
     }
 
     #[test]
+    fn a_box_of_a_div_scroller_whose_content_reaches_past_it_by_more_than_the_roots_budget_is_no_root() {
+        let window = gpui::WindowId::from(3);
+        let viewport = gpui::size(gpui::px(800.0), gpui::px(600.0));
+        let scroller = |div| Scroller { window, viewport, overscan: gpui::px(1800.0), div, key: 0 };
+        let past = |id: u64, height: f64| {
+            let mut bounds = crate::automation::ElementBounds::plain(0.0, 0.0, 800.0, 600.0);
+            bounds.overflow_height = height;
+            crate::automation::set_bounds(window, id, bounds);
+        };
+        // Window-sized and holding a page of 54 000: the spine, as the body of a document is.
+        past(2, 54000.0);
+        assert!(scroller(true).too_big(2) && !scroller(true).holds(2));
+        // A few pixels of text past a fixed box is no reason: still a root.
+        past(3, 6.0);
+        assert!(scroller(true).holds(3) && !scroller(true).too_big(3));
+        // The rows of a list are not judged by what they hold past them.
+        assert!(scroller(false).holds(2));
+        // A box that has not painted has no figure: neither.
+        assert!(!scroller(true).holds(4) && !scroller(true).too_big(4));
+    }
+
+    #[test]
     fn the_content_under_a_scroller_first_found_in_a_painted_frame_is_still_recorded_to_be_moved() {
         let window = gpui::WindowId::from(2);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, movable: true, key: 0 };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         assert!(page_in(&mut page, false, Some(list)).is_none());
@@ -7177,7 +7208,7 @@ mod tests {
     #[test]
     fn a_record_made_to_be_moved_is_built_again_where_its_scroller_moves_nothing_now() {
         let window = gpui::WindowId::from(3);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, movable: true, key: 0 };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let mut page = Units::new();
         assert!(page_in(&mut page, false, Some(list)).is_none());
@@ -8294,7 +8325,7 @@ mod tests {
     #[test]
     fn a_row_root_is_relocatable_whatever_is_lifted_inside_its_context_and_whether_it_lifts_itself() {
         let window = gpui::WindowId::from(4);
-        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, movable: true, key: 0 };
+        let list = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 3, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         // `None` is what the renderer decides for the root of a row: the list's lift barrier takes its own
         // position. A row is a stacking context, so the absolute children of a mailbox row stay in it.
@@ -8310,7 +8341,7 @@ mod tests {
     #[test]
     fn a_root_is_relocatable_unless_it_is_watched_and_lifts_itself() {
         let window = gpui::WindowId::from(5);
-        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, movable: true, key: 0 };
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         // `watched`: 0 nothing, 1 the root carries the relevance watch, 2 an element two levels below it does.
         let root_skip = |lift_z: Option<i32>, forms_context: bool, child_lifted: bool, watched: u8| {
@@ -8415,7 +8446,7 @@ mod tests {
     #[test]
     fn a_root_that_hands_a_retained_root_of_its_own_to_the_context_is_not_moved_unless_a_context_is_between() {
         let window = gpui::WindowId::from(6);
-        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, movable: true, key: 0 };
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(900.0), gpui::px(780.0)), overscan: gpui::px(390.0), div: false, key: 0 };
         crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
         let overscan = Some(gpui::px(390.0));
         // A lifted element that is a root of its own is a hole in the recording of the root, and one that is
