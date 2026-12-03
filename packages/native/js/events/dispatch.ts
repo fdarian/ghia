@@ -73,6 +73,15 @@ export function isEnterLeaveType(eventType: string): boolean {
   return ENTER_LEAVE_TYPES.has(eventType)
 }
 
+/**
+ * Whether native is told the capture listeners of `eventType` apart from the bubble ones: the enter and leave
+ * types, and `scroll`, which does not bubble either, so a scroller below only reports for a capture listener
+ * above it (its own listener of either phase makes it report).
+ */
+export function listensApartByPhase(eventType: string): boolean {
+  return isEnterLeaveType(eventType) || eventType === "scroll"
+}
+
 /** Types that do not bubble. Everything else bubbles. `invalid` is cancelable. */
 const NON_BUBBLING_TYPES: ReadonlySet<string> = new Set([...PLAIN_NOTIFICATIONS, "invalid"])
 

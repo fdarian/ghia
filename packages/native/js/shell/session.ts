@@ -1,4 +1,5 @@
 import { namedError } from "../named-error.js"
+import { EntryScroll, type ScrollRestorationMode } from "./scroll-restoration.js"
 import { dispatchWindowEvent } from "./window-events.js"
 
 /** An http origin, so that `new URL(link.href).origin === location.origin` holds for a link a router builds. */
@@ -12,10 +13,11 @@ interface Entry {
   readonly url: URL
   readonly stored: unknown
   live: { readonly value: unknown } | undefined
+  readonly scroll: EntryScroll
 }
 
-function entryOf(url: URL, stored: unknown): Entry {
-  return { url, stored, live: undefined }
+function entryOf(url: URL, stored: unknown, scroll: EntryScroll): Entry {
+  return { url, stored, live: undefined, scroll }
 }
 
 function liveState(entry: Entry): unknown {
@@ -42,9 +44,16 @@ function queueTask(task: () => void): void {
  * Nothing leaves the process, so it lives as long as the app does.
  */
 class SessionHistory {
-  private entries: Entry[] = [entryOf(new URL(INITIAL_HREF), null)]
+  private entries: Entry[] = [entryOf(new URL(INITIAL_HREF), null, new EntryScroll("auto"))]
   private index = 0
-  scrollRestoration: "auto" | "manual" = "auto"
+
+  get scrollRestoration(): ScrollRestorationMode {
+    return this.current.scroll.mode
+  }
+
+  set scrollRestoration(mode: ScrollRestorationMode) {
+    this.current.scroll.mode = mode
+  }
 
   get length(): number {
     return this.entries.length
@@ -65,12 +74,14 @@ class SessionHistory {
 
   /** `state` is already a structured clone that nothing else holds. */
   pushState(state: unknown, url: URL): void {
-    this.entries.splice(this.index + 1, this.entries.length, entryOf(url, state))
+    this.current.scroll.leave()
+    this.entries.splice(this.index + 1, this.entries.length, entryOf(url, state, this.current.scroll.forNewEntry()))
     this.index += 1
   }
 
   replaceState(state: unknown, url: URL): void {
-    this.entries[this.index] = entryOf(url, state)
+    this.current.scroll.save()
+    this.entries[this.index] = entryOf(url, state, this.current.scroll)
   }
 
   /**
@@ -102,9 +113,12 @@ class SessionHistory {
     const target = this.index + delta
     if (target < 0 || target >= this.entries.length) return
     const from = this.current.url
+    this.current.scroll.leave()
     this.index = target
     const to = this.current
     to.live = undefined
+    // Asked before popstate so that a handler which replaces or leaves the entry finds the restoration pending; it runs in a frame, after the handlers.
+    to.scroll.restore()
     dispatchWindowEvent("popstate", { state: liveState(to) })
     if (fragmentOf(from) !== fragmentOf(to.url)) {
       dispatchWindowEvent("hashchange", { oldURL: from.href, newURL: to.url.href })

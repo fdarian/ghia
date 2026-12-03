@@ -15,6 +15,11 @@ a zed commit makes `VisualTestPlatform` forward `set_window_appearance` to the r
 no-op), so a headless window follows the override and delivers the change. Conflicts live in
 `packages/native/js/host.ts`, `src/renderer.rs` and `src/test_renderer.rs`.
 
+## Window state GPUI is told not to read or keep
+
+- **The native tab bar state is not read.** `to_gpui_window_options` sets `WindowOptions::skips_tab_bar_state` on every window: Ghia has no native window tabs, and asking AppKit for the tab group builds it (about 11 ms for the first window of a process). `Window::tab_bar_visible()` answers `false` for such a window. An app that shows native tabs would have to unset it ([syncing-upstream.md](syncing-upstream.md#engine-patches-we-carry)).
+- **Idle drawables are released.** Every window Ghia opens calls `Window::set_release_idle_drawables(true)` (`window_set::release_idle_drawables`): one second after its last present the window's `CAMetalLayer` gives back the spare drawables of its pool (3 at the window's size, 1 kept), and the next frame takes one again. It saves about 7 MiB of footprint at 1280x800 on a window that is idle after a burst, and the first frame after a gap costs about 0.4 ms of CPU more. macOS only; the overlay layers of native views are not trimmed.
+
 ## The window title
 
 `setWindowTitle()` and the `title` option write the view's `window_title`, and `GpuixView::render` gives it to the platform

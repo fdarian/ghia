@@ -9,6 +9,16 @@ import type { TestRenderer } from "../testing.js"
 
 export const isCI = !!process.env.CI
 
+/**
+ * Makes the window's `<html>` clip, as the document of these pages did before it scrolled: a page whose content is below the window
+ * (or whose first frame counts what it builds) is about what is below, not about the root, which a document that scrolls builds in
+ * every frame as it does any scroller. A window takes the root's style when it is made; call the result when the test is over.
+ */
+export function clipDocument(): () => void {
+  document.documentElement.style.overflow = "hidden"
+  return () => document.documentElement.style.removeProperty("overflow")
+}
+
 /** Where visual tests write their PNGs. Kept in the repo (gitignored) rather
  *  than /tmp so the output can actually be looked at after a run, and because
  *  `/tmp` does not exist on Windows: native `save()` there fails the whole

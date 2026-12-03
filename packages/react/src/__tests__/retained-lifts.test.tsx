@@ -152,7 +152,8 @@ describeNative("positioned boxes inside replayed subtrees", () => {
       kit.renderer.flush()
       kit.renderer.flush()
       expect(kit.counters().replays).toBeGreaterThan(before.replays)
-      expect(kit.built() - builtBefore, "an idle page builds nothing").toBe(0)
+      // Two frames, each building the window's <html> is excluded as a scroller, so it is the one element each idle frame builds (the body below it is a replayed root).
+      expect(kit.built() - builtBefore, "an idle frame builds the root alone").toBe(2)
       expect(JSON.parse(kit.counters().nonReusable).Lift ?? 0).toBe(0)
       const idle = kit.counters()
       kit.renderer.nativeSimulateMouseMove(...kit.center("pill-6"))
@@ -315,7 +316,8 @@ describeNative("positioned boxes inside replayed subtrees", () => {
       kit.renderer.flush()
       const idle = kit.built()
       kit.renderer.flush()
-      expect(kit.built() - idle).toBe(0)
+      // One frame: the window's <html> is excluded as a scroller, so it is the one element each idle frame builds (the body below it is a replayed root).
+      expect(kit.built() - idle).toBe(1)
       const replays = kit.counters().replays
       const builtBefore = kit.built()
       for (let index = 0; index < ROWS; index++) {

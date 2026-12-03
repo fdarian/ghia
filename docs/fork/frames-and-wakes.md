@@ -121,7 +121,7 @@ AppKit events are only drained inside `tick()`, and a 100 ms fallback timer tick
   callback passes `None`. A wake that arrives while one is still pending, or while `tick()` runs, is dropped. `tick()`
   stays non-blocking: it clears `pending` and calls `run_loop_pumped()` on every path. `startFrameLoop`
   (`packages/native/js/runtime.ts`) schedules `tick()` from the callback and arms no fallback timer on the wake path
-  (an idle window arms no timer and gets no wakes). `frameMs` opts into the timer loop, and Windows and Linux use it,
+  (an idle window arms no timer and gets no wakes but one: see [below](#the-idle-drawable-wake)). `frameMs` opts into the timer loop, and Windows and Linux use it,
   because only macOS has a display link in GPUI's path.
 - **The display link runs on frame demand.** `MacWindow` implements `schedule_frame` and `frame_waker`, which start the
   link for a visible window; it stops after `IDLE_STEPS_BEFORE_STOP` = 2 steps in which nobody asked for a frame (about
@@ -195,6 +195,23 @@ about 9.5% on a fresh profile, which is not frame production).
 - Apple's app-launch measurement (`libapp_launch_measurement`) polls the main queue every 3 ms, for up to about 500 polls
   after the first present when the startup frames are slow. Each poll is main-queue work and wakes JS, so a few seconds
   after launch cost extra ticks (it still wakes JS about 2.5 s and 5.3 s after start).
+
+### The idle-drawable wake
+
+An idle window wakes once, 1 s after its last present, and never again until the next frame. A window sets
+`Window::set_release_idle_drawables(true)` (`window_set::release_idle_drawables`), and gpui then arms one check on the
+main queue a second after a presented frame if none is queued; if a frame was presented since, the check queues itself
+again for a second after that frame, otherwise it trims the `CAMetalLayer`'s spare drawables (about 8 MiB at 1280 x 800,
+1x, [syncing-upstream.md](syncing-upstream.md#engine-patches-we-carry)) and is not armed again. That main-queue block is
+a run-loop wake like any other, so `tick()` runs once for it and the loop goes quiet. There is no timer: a window that
+presents nothing costs one wake after a burst. The #77 rule ("an idle window gets no wakes") holds from then on, and the
+"frame of a key for an idle window" tests in `packages/react/src/__tests__/events.test.tsx` count it: one or two wakes in
+the 2 s after the last key (the check a burst armed earlier fires once more, about 0.46 s after the last present, and arms
+itself again, then the trim's at 1.02 s; the first can fall before the count starts) and at most one over 3 s more (none in a quiet run; one came in a run on a machine loaded by other builds, not explained, a repeating check would make about three). The idle
+windows of those tests are quiet for 1.2 s before a wake is counted, more than the 1 s delay of the trim. The one other wake
+an idle process makes is CoreFoundation's: about 30 s after launch a main-queue block of its run loop takes an App Nap
+assertion from RunningBoardServices (a synchronous XPC call; seen in a `sample` of the main thread, and at the same uptime
+in every run). The tests skip when a run lasts past 29 s of uptime.
 
 ### Input to an idle window (#93)
 
@@ -272,7 +289,7 @@ hook is the platform's, one per process. Both are shared:
   one's iteration is already queued shares it instead of ticking twice, and one that joins an idle loop is ticked although
   nothing wakes an idle platform for it; `frameMs` is the first renderer's, and the loop is the wake loop or the timer loop for all.
 - **One wake.** `setFrameWakeCallback` is installed on one renderer at a time, and the loop moves it to the next renderer when
-  that one leaves, so an idle app still gets no timer and no wakes. In Rust the hook is the entry list of `shared_wake.rs`:
+  that one leaves, so an idle app still gets no timer and no wakes beyond [the one](#the-idle-drawable-wake) each window makes after its last present. In Rust the hook is the entry list of `shared_wake.rs`:
   `FrameWake::install` adds the renderer's callback and never replaces another's, `clear` removes its own, the watch stops with
   the last entry, and `pending` is one flag, ended by any renderer's `tick()`. (`GpuixRenderer`'s drop used to clear the hook for
   the whole process.)
@@ -740,6 +757,10 @@ drew.
 
 Nothing slow goes before the window on the main thread. The `<img>` HTTP client (`custom_elements::img::init`) is a `LazyHttpClient` that builds its `ReqwestClient` inside the first http(s) fetch, on GPUI's background executor: `reqwest` loads the macOS trust store when it builds a client (about 150 `SecTrustSettings` calls, ~76 ms), which used to run in the did-finish-launching callback before the window existed. An app with no http(s) image never builds it. Its user agent (`gpuix`) and proxy handling are those of `ReqwestClient::user_agent`.
 
+The default font is resolved off the main thread. A draw resolves the family it draws in at each weight (CoreText loads the family and matches a face), and for `.SystemUIFont`, what a page without `font-family` draws in, that was about 6.5 ms of the first content draw on the main thread. `text::prewarm::start` (called in `init_macos` right after `Application::with_platform`, before AppKit launches) resolves it at weights 400, 500, 600 and 700, normal style, on a thread through `TextSystem::prewarm_fonts`, so the entries land in the cache the draw reads. The family is `TextStyle::default()`'s, not a constant here. It rasterises nothing (glyphs cost atlas memory), and always runs. On the Mailbox scratch app (n=10 interleaved launches, loaded machine) the first content draw (`displayLayer:` to `nextDrawable`) went from 21.6 ms to 15.3 ms median (every pair but one 4-11 ms faster), `[NSApplication sharedApplication]`, which the thread overlaps, took about 2-3 ms longer, and the idle footprint did not move (102.9 vs 103.0 MiB). A page whose `font-family` names other families still resolves those in its first draw.
+
+The window is made without asking AppKit for its tab group (`skips_tab_bar_state`, about 11 ms of the first window's creation), and a scroll container resolves its line height in the wheel handler, not at paint, so the root `<html>`, a scroller whose default `.SystemUIFont` nothing else loads when the app sets its own font, no longer loads that font in the first frame (about 1.5 ms live, 37M instructions of the first frame on the perf-gate mount). Both are zed changes in [syncing-upstream.md](syncing-upstream.md#engine-patches-we-carry).
+
 ## API
 
 - `FrameLoopOptions` is exported from `@ghia/native/runtime`.
@@ -749,6 +770,7 @@ Nothing slow goes before the window on the main thread. The `<img>` HTTP client 
 
 ## Tests
 
+- `text::prewarm` (cargo test, macOS): a fresh platform text system has resolved nothing, and after the prewarm thread has run the default font is in its cache at each of the four weights.
 - gpuix `packages/native/js/__tests__/frame-loop.test.ts` runs the loop against a fake renderer: the first tick as its own
   task (after the code that follows `startFrameLoop` and the microtasks queued before it, in the same frame as a mutation
   made right after the call) and a tick on every wake, teardown, termination, tick errors, and timer polling. An idle wake

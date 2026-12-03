@@ -34,6 +34,7 @@ import {
 import { mountImportedStyles, unmountImportedStyles, type StyleDocument } from "../css/imported-styles.js"
 import { createTreeWalker, type NodeFilterLike, type TreeWalker } from "../dom/tree-walker.js"
 import {
+  captureHandlerKey,
   createDomEvent,
   EVENT_PHASE_AT_TARGET,
   EVENT_PHASE_BUBBLING,
@@ -51,6 +52,7 @@ import {
   walkDomEvent,
 } from "./dispatch.js"
 import { dispatchStateOf, type DispatchState } from "./event-state.js"
+import { newHandlerSlot, setEventHandler, type EventHandlerProperty } from "./handler-property.js"
 import { GpuixEventTarget, type AddEventListenerOptions, type WindowEventListener } from "./event-target.js"
 import { GpuixWindow } from "./window-targets.js"
 
@@ -321,6 +323,11 @@ export class GpuixDocument<Element = unknown> extends Document {
     return this.target.hasListeners(type)
   }
 
+  /** Whether any listener is registered for `type` in the capture phase. */
+  hasCaptureListeners(type: string): boolean {
+    return this.target.hasCaptureListeners(type)
+  }
+
   /** @internal The types with a listener in either phase. */
   listenedTypes(): string[] {
     return this.target.listenedTypes()
@@ -335,6 +342,17 @@ export class GpuixDocument<Element = unknown> extends Document {
     fail: (error: unknown) => void
   ): void {
     this.target.run(event, state, capture, phase, fail)
+  }
+
+  readonly #onscroll = newHandlerSlot()
+
+  /** The `onscroll` property: see `setEventHandler`. */
+  get onscroll(): EventHandlerProperty {
+    return this.#onscroll.handler
+  }
+
+  set onscroll(value: unknown) {
+    setEventHandler(this.#onscroll, value, "scroll", this, () => this)
   }
 
   /** @internal Whether anything listens for `selectionchange` on this document or its window. */
@@ -863,9 +881,10 @@ export function trackFocusedElement(owner: object, eventType: "focusin" | "focus
 export function syncWindowEventListeners(renderer: NativeRenderer): () => void {
   const owner = windowOf(renderer)
   const send = () => {
-    renderer.setWindowEventListeners?.([
-      ...new Set([...owner.events.listenedTypes(), ...owner.document.listenedTypes()]),
-    ])
+    const types = new Set([...owner.events.listenedTypes(), ...owner.document.listenedTypes()])
+    // A capture listener of the window or the document hears the `scroll` of every element, which native reports for it alone: see `Reporting`.
+    if (owner.listensForScrollCapture) types.add(captureHandlerKey("scroll"))
+    renderer.setWindowEventListeners?.([...types])
   }
   send()
   typeSubscribers.add(send)
@@ -957,12 +976,29 @@ export function dispatchPropagating(
     return { ...result, event: seen }
   }
 
-  const { event, state } = createDomEvent(
-    root,
-    payload,
-    [],
-    isDocumentEvent(payload.eventType) ? top.document : null
-  )
+  return walkPathless(root, payload, top, hooks, isDocumentEvent(payload.eventType) ? top.document : null, undefined)
+}
+
+/**
+ * Sends an event to `top`'s `document` that bubbles to its window, as the DOM does for the `scroll`
+ * of the viewport: the window's capture, the document's listeners at the target, then the window's
+ * bubble listeners, with `target` the document. `payload` has no element path.
+ */
+export function dispatchAtDocument(root: DomEventRoot, payload: EventPayload, top: GpuixWindow): PropagationResult {
+  return walkPathless(root, payload, top, propagationHooks(top), top.document, true)
+}
+
+function walkPathless(
+  root: DomEventRoot,
+  payload: EventPayload,
+  top: GpuixWindow,
+  hooks: Required<DomDispatchHooks>,
+  target: object | null,
+  bubbles: boolean | undefined
+): PropagationResult {
+  const { event, state } = createDomEvent(root, payload, [], target)
+  // The type is delivered the way an element's is, which for `scroll` is not bubbling.
+  if (bubbles !== undefined) (event as { bubbles: boolean }).bubbles = bubbles
   const errors: unknown[] = []
   walkAtTop(event, state, hooks, (error) => errors.push(error), top.document)
   reportHandlerErrors(root, errors)

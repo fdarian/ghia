@@ -21,7 +21,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { animate, defineKeyframes, motion, useMotionValue, useSpring } from "../index"
 import { createTestRoot, hasNativeTestRenderer } from "../testing"
 import { verifying } from "./retained-harness.js"
-import { readLogicalPixels, SHOTS_DIR } from "./test-utils.js"
+import { clipDocument, readLogicalPixels, SHOTS_DIR } from "./test-utils.js"
 
 const describeNative = hasNativeTestRenderer ? describe : describe.skip
 const retained = process.env.GPUIX_RETAIN_OFF === undefined
@@ -396,6 +396,7 @@ describeNative("a loop that is culled", { timeout: TIMEOUT }, () => {
     const run = async (shown: boolean) => {
       const reported: Array<[number, string]> = []
       let step = 0
+      const unclip = clipDocument()
       const root = createTestRoot({ width: SIZE.width, height: SIZE.height })
       const renderer = root.renderer
       try {
@@ -417,6 +418,7 @@ describeNative("a loop that is culled", { timeout: TIMEOUT }, () => {
         return { reported, offset }
       } finally {
         root.unmount()
+        unclip()
       }
     }
     const culled = await run(false)
@@ -428,6 +430,7 @@ describeNative("a loop that is culled", { timeout: TIMEOUT }, () => {
   }
 
   it.skipIf(!retained || verifying)("builds the loops again when their keyframes are redefined to move a box, and leaves them be when they paint again", async () => {
+    const unclip = clipDocument()
     const page = await mount({ cards: 40, kind: "colour", place: "hidden" })
     try {
       const renderer = page.renderer
@@ -444,6 +447,7 @@ describeNative("a loop that is culled", { timeout: TIMEOUT }, () => {
     } finally {
       defineKeyframes("offscreen-pulse", PULSE)
       page.root.unmount()
+      unclip()
     }
   })
 

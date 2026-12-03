@@ -1122,7 +1122,7 @@ the patcher turns it on with `Window::set_contained_patches`.
   when nothing else is excluded in it (no nested scroller, virtual list, custom element, `layout` animation, highlight, ...),
   nothing runs in it, nothing in it is lifted out or placed against a block outside it, it is not itself absolute or lifted,
   and it holds at most `ANCHOR_MAX_ELEMENTS` (1024). An anchor is tried before a patch root for a scroller: a scroller is never
-  recorded as a root.
+  recorded as a root. The window's root `<html>` is never an anchor, a patch root or a box root while it scrolls the document ([the viewport scroller](scroll.md#the-viewport-scroller)): a patch of an anchor builds and paints all of it, which for the root is the whole page, and a root that is excluded as a scroller is recorded by nothing while it keeps the elements below it from being entered as roots (a hover that only paints was `Unpatchable::Hover` on a page whose elements were all fit to be roots). The box roots and patch roots in it are what a small page's edit is held by (a layout commit on a 17-element page built all 22 elements and declined its patch, against 5 elements, `viewport-scroll.test.ts`).
 - **Box roots.** A layout edit in a box whose border box what is in it cannot change is patched at that *box root*, whether a scroller
   anchor holds it or none does: a plain `div` whose own border box what is in it cannot change (`layout/box_root.rs`: a definite height,
   a length or `min-height` equal to `max-height`; a width that is a length, or auto and stretched across a block or a column flex

@@ -1006,6 +1006,8 @@ pub struct RetainedTree {
     pub root_id: Option<u64>,
     /// Dim other focusables while a control has keyboard focus. Set per root.
     keyboard_focus_dim: bool,
+    /// Which scrollers report `scroll` because of what `window` and `document` listen for.
+    scroll_reporting: crate::frame_steps::Reporting,
     /// The selection of nodes JS holds in this root, see [`crate::editing::node_selection`].
     pub(crate) node_selection: crate::editing::node_selection::NodeSelection,
     /// The text an input method has marked in an editing host, see [`crate::editing::composition`].
@@ -1108,6 +1110,7 @@ impl RetainedTree {
             universal: None,
             root_id: None,
             keyboard_focus_dim: true,
+            scroll_reporting: Default::default(),
             node_selection: Default::default(),
             composition: Default::default(),
             next_revision: 1,
@@ -1501,6 +1504,45 @@ impl RetainedTree {
 
     pub fn keyboard_focus_dim(&self) -> bool {
         self.keyboard_focus_dim
+    }
+
+    pub(crate) fn scroll_reporting(&self) -> crate::frame_steps::Reporting {
+        self.scroll_reporting
+    }
+
+    /// `setWindowEventListeners`: the scrollers whose reporting it changes are built again, as
+    /// they are for a listener of their own (`set_event_listener`): for the paint that registers
+    /// or drops their reporter, since a report moves no box. True if it changed.
+    pub(crate) fn set_scroll_reporting(&mut self, reporting: crate::frame_steps::Reporting) -> bool {
+        let before = self.scroll_reporting;
+        if before == reporting {
+            return false;
+        }
+        self.scroll_reporting = reporting;
+        let affected: Vec<u64> = self
+            .elements
+            .values()
+            .filter(|element| crate::scroll::may_scroll(self, element) && before.changes_for(reporting, self, element))
+            .map(|element| element.id)
+            .collect();
+        for id in affected {
+            self.mark_paint_changed(id, false);
+        }
+        true
+    }
+
+    /// `id` and the scrollers below it, which report `scroll` while `id` or an ancestor has a capture listener of it.
+    fn mark_scrollers_under(&mut self, id: u64) {
+        let mut pending = vec![id];
+        while let Some(next) = pending.pop() {
+            let Some(element) = self.elements.get(&next) else {
+                continue;
+            };
+            pending.extend(element.children.iter().copied());
+            if next == id || crate::scroll::may_scroll(self, element) {
+                self.mark_paint_changed(next, false);
+            }
+        }
     }
 
     pub fn set_keyboard_focus_dim(&mut self, enabled: bool) {
@@ -2294,7 +2336,8 @@ impl RetainedTree {
         }
         let focusability_changed =
             visibility_changed || was_contents != crate::layout::contents::is_display_contents(element);
-        let strict = old_for_patch.is_some_and(|old| {
+        // A patch repaints the element it names, and the canvas is painted by the other of `<html>` and `<body>`.
+        let strict = old_for_patch.filter(|_| !crate::viewport::takes_part(self, id)).is_some_and(|old| {
             let new = self.elements.get(&id).and_then(|element| element.style.clone());
             new.is_some_and(|new| {
                 self.styles.restyles.of_two(&old, &new, crate::events::hover_paint::restyle_paints_of)
@@ -2322,6 +2365,16 @@ impl RetainedTree {
         }
         if change.list_style {
             self.list_style_changed(id);
+        }
+        if change.changed {
+            // `<body>` is built from what `<html>` declares, and a retained build of it would not see this change.
+            if let Some(body) = crate::viewport::body_that_reads(self, id) {
+                if change.layout {
+                    self.mark_render_changed(body);
+                } else {
+                    self.mark_paint_changed(body, false);
+                }
+            }
         }
         if change.text_reprocessed {
             // `white-space` is inherited and decides what text is left of a
@@ -2364,6 +2417,8 @@ impl RetainedTree {
 
     pub fn set_event_listener(&mut self, id: u64, event_type: String, has_handler: bool) {
         let geometry = crate::observers::reports_geometry(&event_type);
+        let scroll_listener = event_type == "scroll";
+        let scroll_capture_listener = event_type == "scrollCapture";
         if let Some(element) = self.elements.get_mut(&id) {
             let changed = if has_handler {
                 element.extras_mut().events.insert(event_type)
@@ -2388,7 +2443,14 @@ impl RetainedTree {
                         self.geometry_ids.remove(&id);
                     }
                 }
-                self.mark_render_changed(id);
+                // A `scroll` listener changes which scrollers paint a reporter, which is no box.
+                if scroll_listener {
+                    self.mark_paint_changed(id, false);
+                } else if scroll_capture_listener {
+                    self.mark_scrollers_under(id);
+                } else {
+                    self.mark_render_changed(id);
+                }
             }
         }
     }

@@ -95,6 +95,22 @@ describe.skipIf(!hasNativeTestRenderer)("the document written before the first r
     expect([...html.children]).toEqual([head, body])
   })
 
+  it("reflects the window's handlers on the pre-render <body>, before and after the root mounts", () => {
+    const handler = () => {}
+    try {
+      expect(document.body.onscroll).toBeNull()
+      document.body.onscroll = handler
+      expect(window.onscroll).toBe(handler)
+      expect(document.body.onscroll).toBe(handler)
+      expect("onscroll" in document.documentElement).toBe(false)
+      mount()
+      expect(window.onscroll).toBe(handler)
+      expect(document.body.onscroll).toBe(handler)
+    } finally {
+      window.onscroll = null
+    }
+  })
+
   it("applies the sheet of a <style> appended to head before render", () => {
     const style = document.createElement("style")
     style.textContent = "body { opacity: 0.5 } .card { opacity: 0.25 }"

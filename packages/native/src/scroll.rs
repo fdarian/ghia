@@ -99,6 +99,13 @@ impl Axes {
     }
 }
 
+/// Whether `element` has a scroll offset as it was last built: the overflow it is painted with, which has its `var()`s,
+/// pointer states and `@container` blocks resolved and the viewport's propagation applied, and for an element that was
+/// never built the declared one (`RetainedTree::overflow_of`). A scroller that has no range still counts: it has a handle.
+pub(crate) fn may_scroll(tree: &crate::retained_tree::RetainedTree, element: &crate::retained_tree::RetainedElement) -> bool {
+    tree.overflow_of(element).scrolls()
+}
+
 fn overscroll(value: Option<&str>) -> gpui::OverscrollBehavior {
     match value {
         Some("contain") => gpui::OverscrollBehavior::Contain,
@@ -294,7 +301,7 @@ fn round_half_up(value: f64) -> f64 {
     (value + 0.5).floor()
 }
 
-fn clamp_offset(
+pub(crate) fn clamp_offset(
     offset: gpui::Point<gpui::Pixels>,
     max: gpui::Point<gpui::Pixels>,
 ) -> gpui::Point<gpui::Pixels> {
