@@ -3513,6 +3513,10 @@
         "frameWork.paintedPrimitives": 3705,
         "frameWork.replayedPrimitives": 2701
       },
+      "scroll-div": {
+        "frameWork.paintedPrimitives": 6207,
+        "frameWork.replayedPrimitives": 0
+      },
       "hover": {
         "frameWork.paintedPrimitives": 4310,
         "frameWork.replayedPrimitives": 0
@@ -3526,12 +3530,12 @@
         "frameWork.replayedPrimitives": 0
       },
       "hover-positioned-child": {
-        "frameWork.paintedPrimitives": 205,
-        "frameWork.replayedPrimitives": 232
+        "frameWork.paintedPrimitives": 81,
+        "frameWork.replayedPrimitives": 356
       },
       "hover-positioned-child-static-row": {
-        "frameWork.paintedPrimitives": 2580,
-        "frameWork.replayedPrimitives": 4640
+        "frameWork.paintedPrimitives": 100,
+        "frameWork.replayedPrimitives": 7120
       },
       "hover-transition-default": {
         "frameWork.paintedPrimitives": 480,
@@ -3546,8 +3550,8 @@
         "frameWork.replayedPrimitives": 0
       },
       "hover-table-row": {
-        "frameWork.paintedPrimitives": 2500,
-        "frameWork.replayedPrimitives": 4720
+        "frameWork.paintedPrimitives": 2480,
+        "frameWork.replayedPrimitives": 0
       },
       "hover-row-transition-child": {
         "frameWork.paintedPrimitives": 480,
@@ -3562,16 +3566,16 @@
         "frameWork.replayedPrimitives": 0
       },
       "hover-state-variants": {
-        "frameWork.paintedPrimitives": 717,
-        "frameWork.replayedPrimitives": 1148
+        "frameWork.paintedPrimitives": 97,
+        "frameWork.replayedPrimitives": 1768
       },
       "scroll-feed": {
         "frameWork.paintedPrimitives": 7257,
         "frameWork.replayedPrimitives": 18692
       },
       "scroll-chat": {
-        "frameWork.paintedPrimitives": 26647,
-        "frameWork.replayedPrimitives": 185661
+        "frameWork.paintedPrimitives": 26643,
+        "frameWork.replayedPrimitives": 183451
       },
       "idle": {
         "frameWork.paintedPrimitives": 0,
