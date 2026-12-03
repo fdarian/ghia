@@ -2,7 +2,8 @@ import type { EventPayload } from "../index.js"
 import { reportUncaught, type DomDispatchResult } from "./events/dispatch.js"
 import { createDragDispatcher } from "./events/drag.js"
 import { focusElementById, placeCaretOnFocusIn } from "./focus.js"
-import type { Element } from "./dom/nodes.js"
+import type { Document, Element } from "./dom/nodes.js"
+import { releaseClaimedPreRenderDocumentElements } from "./dom/pre-render-document.js"
 import { CLIPBOARD_COMMAND_EVENT, isClipboardCommand, runClipboardCommand } from "./editing/clipboard-commands.js"
 import { EDIT_INPUT_EVENT, endCompositionOnBlur, runNativeEditInput } from "./editing/native-input.js"
 import { EDIT_POINTER_EVENT, runEditingPointer } from "./editing/pointer-selection.js"
@@ -356,6 +357,7 @@ export function createRendererState(renderer: NativeRenderer): RendererState {
           removeFrameSource?.()
           removeFrameSource = undefined
           binding.window.attached = false
+          releaseClaimedPreRenderDocumentElements(binding.window.document as unknown as Document)
           binding.window.syncResize()
           return true
         },

@@ -23,32 +23,9 @@ function textImports(): Plugin {
   }
 }
 
-// StyleX collects the CSS of the files that import it (and only those: the plugin skips every other file). A build needs nothing
-// more: the plugin appends that CSS to a CSS asset the app's bare `import "./x.css"` produced (the web's rule too), and `ghia build`
-// turns CSS assets into code. `ghia dev` serves StyleX's dev origin (its runtime, the CSS route and its update event), but the runtime
-// writes its `<style>` into `document.head`, which cannot be written before the first `render()`, so an entry that awaits before
-// rendering would lose StyleX's CSS until an edit. This bridge stays until the document can be written before the first render: the
-// CSS the plugin collected is handed over as a module, `import css from "virtual:stylex-css"` in the file that renders it.
-// `ghia dev`'s module runner loads modules in import order, so a file that imports the StyleX files before the virtual module reads
-// the CSS whole at load time. A build exports an empty string, since the stylesheet already comes from the CSS asset.
-const stylexPlugin = stylex.vite({ useCSSLayers: true })
-const STYLEX_CSS_ID = "virtual:stylex-css"
-const STYLEX_CSS_MODULE_ID = `\0${STYLEX_CSS_ID}`
-function stylexCss(): Plugin {
-  return {
-    name: "examples:stylex-css",
-    resolveId(source) {
-      if (source === STYLEX_CSS_ID) return STYLEX_CSS_MODULE_ID
-    },
-    load(id) {
-      if (id !== STYLEX_CSS_MODULE_ID) return
-      if (this.environment.mode === "build") return `export default ""`
-      const css: string = stylexPlugin.__stylexCollectCss()
-      if (css === "") throw new Error(`${STYLEX_CSS_ID} was imported before any StyleX file was transformed`)
-      return `export default ${JSON.stringify(css)}`
-    },
-  }
-}
+// StyleX collects the CSS of the files that import it (and only those: the plugin skips every other file). A build appends it to a
+// CSS asset the app's bare `import "./x.css"` produced (the web's rule too), and `ghia build` turns CSS assets into code. `ghia dev`
+// runs StyleX's dev runtime as a page would: it fetches `/virtual:stylex.css` and writes a `<style>` into the head.
 
 // The entry comes from the command line: `ghia dev chat.main.tsx`, `ghia dev solid/main.tsx`.
 export default defineConfig({
@@ -65,8 +42,7 @@ export default defineConfig({
   plugins: [
     ghia(),
     textImports(),
-    stylexPlugin,
-    stylexCss(),
+    stylex.vite({ useCSSLayers: true }),
     react({ exclude: [/\/node_modules\//, ...solidFiles] }),
     solid({ include: solidFiles }),
   ],

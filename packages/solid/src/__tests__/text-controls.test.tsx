@@ -101,6 +101,26 @@ describe.skipIf(!hasNativeTestRenderer)("Solid text controls", () => {
     expect(() => box.select()).toThrow("only valid on <input> and <textarea>")
   })
 
+  it("takes writes to selectionStart, selectionEnd and selectionDirection on a mounted input", () => {
+    let field!: HostElement
+    const app = createTestRoot()
+    app.render(() => <input ref={field} value="hello" style={{ width: 300, height: 40 }} />)
+
+    field.setSelectionRange(1, 3, "backward")
+    field.selectionStart = 2
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([2, 3, "backward"])
+    field.selectionStart = 4
+    expect([field.selectionStart, field.selectionEnd]).toEqual([4, 4])
+    field.setSelectionRange(3, 4, "backward")
+    field.selectionEnd = 5
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([3, 5, "backward"])
+    field.selectionEnd = 1
+    expect([field.selectionStart, field.selectionEnd]).toEqual([1, 1])
+    field.setSelectionRange(1, 3)
+    field.selectionDirection = "forward"
+    expect(field.selectionDirection).toBe("forward")
+  })
+
   it("keeps a disabled input out of focus and editing", () => {
     let field!: HostElement
     const [disabled, setDisabled] = createSignal(true)

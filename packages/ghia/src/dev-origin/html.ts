@@ -3,7 +3,7 @@ import { join, posix } from "node:path"
 import type { Plugin } from "vite"
 import type { DefaultTreeAdapterMap } from "parse5"
 import { updateStyle } from "@ghia/native/imported-styles"
-import { APP_ID_MODULE, DOM_GLOBALS_MODULE, ENVIRONMENT_NAME } from "../plugin.js"
+import { ENVIRONMENT_NAME, PRELUDE_MODULE } from "../plugin.js"
 
 type Element = DefaultTreeAdapterMap["element"]
 type ParentNode = DefaultTreeAdapterMap["parentNode"]
@@ -90,8 +90,9 @@ export function createHtmlStart(): HtmlStart {
         return
       }
       // What the entry gets in front of its own code, when the HTML has something to run: a script and a relative `fetch` need `window` and `location`, and the app id comes first.
-      await options.runner().import(APP_ID_MODULE)
-      await options.runner().import(DOM_GLOBALS_MODULE)
+      // A virtual module, not `runner.import("@ghia/native/dom-globals")`: a direct import has no importer, so Vite does not externalize
+      // the bare id, inlines the whole @ghia/native graph into the runner, and the entry's own externalized imports load it a second time.
+      await options.runner().import(PRELUDE_MODULE)
       const base = options.server.config.base
       await applySheets(steps)
       let inlineScripts = 0

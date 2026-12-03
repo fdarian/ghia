@@ -13,6 +13,7 @@ import type {
 } from "./host.js"
 import type { KeyframesInput } from "./animate-keyframes.js"
 import { invalidateComputedStyles } from "./computed-style.js"
+import { PointerEvent } from "./events/classes.js"
 import { animateElement, getElementAnimations, type AnimateOptions, type Animation, type GetAnimationsOptions } from "./web-animations.js"
 
 /**
@@ -40,7 +41,8 @@ export interface PointerCaptureMethods {
  *
  * `click()` delivers a `click` that no pointer made: `detail` 0, `pointerId`
  * -1, `pointerType` `""`, no position, and it bubbles along the element's path.
- * Throws for an element that is not in the tree.
+ * An element with no native element (made by code and not placed in a window, or taken out of one)
+ * delivers it to its JS listeners alone, as a browser's detached element does.
  *
  * `requestPointerLock()` hides the cursor and freezes it, and from then on
  * every pointer and mouse event goes to this element with a frozen
@@ -117,6 +119,17 @@ export function createElementMethods(
       return animateElement(renderer, elementId, this, keyframes, options)
     },
   }
+}
+
+/**
+ * `click()` of an element with no native element (made by code and not placed in a window, or taken out
+ * of one): the DOM's own steps, a `click` that no pointer made and that bubbles along the element's path,
+ * so the JS listeners hear it and a detached element has no activation behaviour to run.
+ */
+export function clickWithoutNativeElement(element: { dispatchEvent(event: Event): boolean }): void {
+  element.dispatchEvent(
+    new PointerEvent("click", { bubbles: true, cancelable: true, composed: true, pointerId: -1, pointerType: "" })
+  )
 }
 
 export interface WindowSize {
