@@ -168,7 +168,7 @@ impl GpuixView {
             // take the place of the ones it wrote. A row repainted wrote the same, but its text layouts are the
             // new ones, which gpui moves with the recording it rewrote and the frames that move the row move.
             let window_id = window.window_handle().window_id();
-            let rows: Vec<u64> = captured.iter().map(|(id, _)| *id).filter(|id| view.read(app).is_virtual_row(*id)).collect();
+            let rows: Vec<u64> = captured.iter().map(|(id, _)| *id).filter(|id| view.read(app).is_scrolled_root(*id)).collect();
             for (id, tape) in &captured {
                 let moved = view.read(app).moved_since_built(*id);
                 if anchors.contains(id) {
@@ -470,9 +470,10 @@ impl GpuixView {
         self.tapes.moved(id)
     }
 
-    fn is_virtual_row(&self, id: u64) -> bool {
+    /// Whether a frame that scrolls moves the root `id` without building it: a row of a list or a root of a `div` scroller.
+    fn is_scrolled_root(&self, id: u64) -> bool {
         let tree = self.tree.lock().unwrap();
-        tree.elements.get(&id).is_some_and(|element| crate::layout::stacking::is_virtual_row(&tree, element))
+        tree.elements.get(&id).is_some_and(|element| crate::layout::stacking::is_virtual_row(&tree, element)) || self.retain.scroll_root(id).is_some()
     }
 
     /// How far from where the root `id` was last built the frame shown has it: the distance of the row that holds it, if a scroll
