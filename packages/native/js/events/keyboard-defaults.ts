@@ -15,6 +15,7 @@ import {
   type PublicEventFields,
   type RootEvent,
 } from "./dispatch.js"
+import { dispatchViewportScroll, isViewportScroll } from "../dom/viewport-scroll.js"
 import { paintedSelectionTookOver } from "../dom/selection.js"
 import { focusedEditingHost, runEditingInput } from "../editing/input.js"
 import { runKeyBinding } from "../editing/key-moves.js"
@@ -145,6 +146,10 @@ export function runRootEvent(
   }
   if (isDocumentEvent(event.eventType)) {
     dispatchPropagating(root, event, root.window, root.scoped)
+    return notHandled
+  }
+  if (isViewportScroll(root, event)) {
+    dispatchViewportScroll(root, event)
     return notHandled
   }
   if (isDragEvent(event)) {

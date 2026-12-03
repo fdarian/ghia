@@ -35,10 +35,12 @@ describe("dom globals of the native build", () => {
     expect(document.defaultView).toBe(globalThis)
   })
 
-  it("turns scrolling the viewport into a no-op", () => {
+  it("scrolls the document through its scrolling element, which has nothing to scroll while no root is mounted", () => {
     expect(window.scrollTo(0, 100)).toBeUndefined()
     expect(window.scroll({ top: 10 })).toBeUndefined()
     expect(window.scrollBy(0, 10)).toBeUndefined()
+    expect([window.scrollX, window.scrollY, window.pageXOffset, window.pageYOffset]).toEqual([0, 0, 0, 0])
+    expect(document.scrollingElement).toBe(document.documentElement)
   })
 
   it("registers a global listener with Ghia's window, until it is removed", () => {

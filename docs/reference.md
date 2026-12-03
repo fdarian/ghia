@@ -1700,8 +1700,9 @@ work, instead of polling every 8 ms: a block on the main queue (which includes a
 display-link frame step), a run-loop timer or an input event (AppKit's event
 thread posts to the main queue, because nothing else wakes a main run loop that
 JavaScript's event loop owns). The display link
-runs only while a window asks for frames, so an idle window gets no wakes and
-arms no timer. Each tick drains only ready AppKit events and Core Foundation
+runs only while a window asks for frames, so an idle window arms no timer and
+gets one wake, a second after its last frame, to release spare drawables, and no
+more until it draws again. Each tick drains only ready AppKit events and Core Foundation
 sources, then returns without blocking JavaScript I/O. Wakes coalesce while
 JavaScript is busy, and work that arrived meanwhile wakes the next tick. Input
 wakes JavaScript as it arrives, once per batch of events, not at the next vsync.
@@ -3134,13 +3135,25 @@ Flex items shrink as in CSS, so a row of items in a flex scroller needs `flexShr
 
 `onWheel` is the DOM `wheel`: every tick over the element or a descendant, before any scroller applies it, with `deltaX`, `deltaY`, `deltaMode`, `clientX`, `clientY`, `offsetX`, `offsetY`, `buttons` and `modifiers`. `deltaY` is positive for down, and `deltaMode` is always `0`: a mouse wheel's lines are converted to pixels at 20 px a line. `touchPhase` and `precise` say how the tick arrived.
 
-`onScroll` is the DOM `scroll` (so is `element.addEventListener('scroll', ...)`, see [Listeners and DOM members](#listeners-and-dom-members-on-an-element)): it fires whenever the scroll offset changes, whatever moved it: the wheel, a scrollbar drag, the keyboard, `scrollTo`, `scrollIntoView`, a smooth animation, or content that shrank under the offset. The payload is `{ scrollTop, scrollLeft }` of the target, and it does not bubble. The position at the first paint is not reported, only movement after it. The event runs before the frame that paints the new offset, and what its handler changes (a signal, state, a mutation) is in that frame, so a list that renders the rows of the offset it is scrolled to has them in the first frame that shows the offset, as in a browser, where `scroll` runs in the rendering steps before the frame. A write (`scrollTo`, `scrollTop = n`) is reported by the next frame; an offset that layout moved (anchoring, a clamp) by the frame after the one that painted it. It does not fire for `<virtual-list>`; use `onVisibleRange`.
+`onScroll` is the DOM `scroll` (so is `element.addEventListener('scroll', ...)`, see [Listeners and DOM members](#listeners-and-dom-members-on-an-element)): it fires whenever the scroll offset changes, whatever moved it: the wheel, a scrollbar drag, the keyboard, `scrollTo`, `scrollIntoView`, a smooth animation, or content that shrank under the offset. The payload is `{ scrollTop, scrollLeft }` of the target, and it does not bubble. The position at the first paint is not reported, only movement after it. The event runs before the frame that paints the new offset, and what its handler changes (a signal, state, a mutation) is in that frame, so a list that renders the rows of the offset it is scrolled to has them in the first frame that shows the offset, as in a browser, where `scroll` runs in the rendering steps before the frame. A write (`scrollTo`, `scrollTop = n`) is reported by the next frame; an offset that layout moved (anchoring, a clamp) by the frame after the one that painted it. It does not fire for `<virtual-list>`; use `onVisibleRange`. A capture-phase listener hears the `scroll` of every scroller below it, as in the DOM: `window.addEventListener('scroll', f, true)`, `document.addEventListener('scroll', f, true)` or an ancestor's `onScrollCapture` is called with the scroller as `target` (`eventPhase` 1), though `scroll` does not bubble. A scroller reports its offset when it has a `scroll` listener, or an ancestor has a capture-phase one, or `window` or `document` has a capture listener (then every scroller of the window does), and not otherwise: a capture listener on one element makes only the scrollers below it report, and a bubble listener (`onScroll`) of an ancestor makes none. The first paint after a listener is added is a baseline, as for a listener of the scroller itself. A scroller that is removed, or that nothing hears any more, before its event is sent in the frame is not reported; one moved in that frame is heard by its new ancestors.
 
 ### Keyboard
 
 Scrolling keys are a default action, like Tab: they run after every `onKeyDown` handler and do nothing if one called `event.preventDefault()`. The arrow keys scroll 40 px, PageUp, PageDown and Space (Shift+Space goes back) 90% of the client size, and Home and End go to the ends. They scroll the innermost scrollable ancestor of the focused element that can move that way, then the one around it. With nothing focused they scroll the scroller under the pointer. Ctrl, Alt and Cmd turn them off.
 
 A focused `<input>` or `<textarea>` keeps its keys, and Space on a focused element with `onClick` activates it instead of scrolling. A handler that wants an arrow key for itself, like a listbox moving a highlight, must call `preventDefault()`, as in the DOM.
+
+### Document scrolling
+
+The document scrolls through `<html>`, as in a browser, so a page needs no scroller of its own. `<html>` and `<body>` are as big as the window, so an app that sizes its top element to them (`height: 100%`, `h-screen`) never scrolls, and content taller than the window overflows `<body>` and scrolls the viewport, with a bar, the wheel, the keys and `scrollIntoView`. `position: fixed` boxes stay where they are. `document.scrollingElement` is `<html>`. The box of `<html>` is the window and does not move with the scroll (see [deviations](fork/deviations.md#events-and-input)). 
+
+`window.scrollTo`, `scroll` and `scrollBy` move `<html>`, with `(x, y)` or `{ left, top, behavior }`, as `element.scrollTo` and `scrollBy` do, and `window.scrollX`, `scrollY`, `pageXOffset` and `pageYOffset` read `document.scrollingElement`'s `scrollLeft` and `scrollTop`, after a wheel, a key, a bar or code scrolled it (like `scrollTop`, a read lays out what is pending). Each window's own `window` object does the same for its own document. A viewport scroll fires one `scroll` at `document` (`target` is the document, `bubbles` is true), which its window hears next, and `window.onscroll` and `document.onscroll` are handlers of that (a function sets one, anything else, `null` included, removes it; `this` is the object the property is on); a listener on `<html>` itself does not hear the viewport's scroll, as in Chrome. Native reports `<html>`'s offset only while `window` or `document` has a `scroll` listener, and every scroller's while one of them has a capture listener (see Events under Scrolling). `document.body.onscroll` is `window.onscroll`, as in HTML: the same holds for the other window handler properties on `<body>` (and `<frameset>`), which get and set the window's (`this` is the window) and read `null` while there is none; they are no property of any other element, and the body of a parsed document (`DOMParser`) has no window to reflect. There is no `scrollend`.
+
+A traversal restores the scroll of the document, as in Chrome ([`history.scrollRestoration`](#location-history-and-storage)): each session history entry keeps where `<html>` was scrolled to when the document left it by `pushState`, a traversal or a fragment navigation, and `back()`, `forward()` and `go()` put it back when the entry is `auto`, in the first frame after `popstate` (and `hashchange`) was heard, so the content the handlers of `popstate` render is there to scroll, and a position the content no longer reaches is clamped as `scrollTo` clamps it. `replaceState` keeps the entry's position. Saving a position reads `<html>`'s offset once and draws nothing, so `pushState` does not cost a layout.
+
+`overflow` of `<html>` and `<body>` is propagated as CSS says: the viewport takes the overflow of `<html>`, or the one of `<body>` when `<html>`'s is `visible`, with `visible` becoming `auto` and `clip` becoming `hidden`, and the element it came from is then `visible`. So `body { overflow: hidden }` stops the user scrolling the page (no wheel, no keys, no bar) and `scrollTo` still moves it, and `html { overflow: hidden }` does the same and leaves the body's own overflow to the body. `getComputedStyle` answers with what was declared.
+
+The `background` of `<html>` is the canvas behind the whole window. When it paints nothing (as it is, a transition of it that has not ended included), the canvas is `<body>`'s background (colour, gradient and image, with its `:hover`) and `<body>` paints none; when it paints something, the two paint their own. A colour fills the window wherever the page is scrolled to, and a gradient or an image is positioned against the window as it is at the top of the page and scrolls with the page, repeating as `background-repeat` says. `background-attachment` is not supported, so nothing stays fixed.
 
 ### Reading and moving a scroller
 
@@ -5500,8 +5513,8 @@ so code written for the web runs unchanged: `window` is the global object,
 `globalThis.addEventListener`. A listener added there is registered with Ghia's
 `window` (so `keydown`, pointer and focus events reach it) and with the runtime's
 own target, so `error`, `unhandledrejection` and `message` listeners keep
-working. `scrollTo`, `scroll` and `scrollBy` exist and do nothing, and `scrollX` and `scrollY` are 0: an app window
-has no document to scroll, as with a page that does not overflow. Libraries that
+working. `scrollTo`, `scroll` and `scrollBy` scroll the document and `scrollX`, `scrollY`, `pageXOffset` and `pageYOffset` read where it is
+([Document scrolling](#document-scrolling)); with no root mounted there is nothing to scroll and they read 0. Libraries that
 check `typeof window` for a browser, such as TanStack Query, see a client.
 `getComputedStyle`, `matchMedia` and `IntersectionObserver` are globals too, and
 so is a handful of members of `window`: `innerWidth` and `innerHeight` (the window's
@@ -5509,7 +5522,7 @@ content size in CSS pixels, read live from the global window, the first one that
 error before any root is mounted, as for `matchMedia`; another window's size is `windowOf(renderer).innerWidth`), `visualViewport`,
 `frameElement` (`null`) and `parent`, `top` and `self` (the global object, unless the
 runtime defines them). `visualViewport` has `width` and `height` equal to the inner size,
-`offsetLeft`, `offsetTop`, `pageLeft` and `pageTop` of 0 (the document cannot scroll),
+`offsetLeft` and `offsetTop` of 0, `pageLeft` and `pageTop` the document's `scrollX` and `scrollY`,
 `scale` of 1, and `addEventListener` and `removeEventListener` for `resize` (a listener
 added before any root is mounted is accepted, though `width` and `height` throw until one is). `window` gets
 a `resize` event too: both are sent when the size of their own window changes
@@ -5603,7 +5616,7 @@ its own `<html>`, `<head>` and `<body>`, `activeElement` and `hasFocus()`, `getS
 `caretPositionFromPoint`, `execCommand`, `adoptedStyleSheets`, node makers, `readyState`, `visibilityState` and `hidden`
 (`"visible"` while its root is mounted and the window open, as native does not report an occluded or minimized window), and
 for its window target `innerWidth`, `innerHeight`, `visualViewport`, `resize`, `matchMedia`, `requestAnimationFrame` and
-`cancelAnimationFrame`, `getComputedStyle` and the no-op `scrollTo`, `scroll` and `scrollBy`. Two windows of one app are two
+`cancelAnimationFrame`, `getComputedStyle`, and `scrollTo`, `scroll`, `scrollBy`, `scrollX`, `scrollY`, `pageXOffset` and `pageYOffset` of its own document. Two windows of one app are two
 renderers, each with its own root (`createRoot(renderer)`), and `documentOf(renderer)` and `windowOf(renderer)` from
 `@ghia/native/host` (and `@ghia/native/testing`, where a `TestRenderer` also has `.document` and `.windowTarget`) are how code
 reaches them. The window target of a second window is its public `Window` object: `documentOf(renderer).defaultView` is it,
@@ -5709,7 +5722,7 @@ global object. `window instanceof Window` holds for both. A window has:
   is not unmounted under itself. `focus()` brings it forward and makes it the key window. `blur()` does nothing: nothing resigns the key
   window to another window of the app. `resizeTo(width, height)` and `resizeBy` set the size of its content. `moveTo` and
   `moveBy` do nothing: GPUI places a window when it opens and cannot move it after.
-- **Events.** `addEventListener`, `removeEventListener`, `dispatchEvent` and the handler properties `onresize`, `onfocus`,
+- **Events.** `addEventListener`, `removeEventListener`, `dispatchEvent` and the handler properties `onresize`, `onscroll`, `onfocus`,
   `onblur`, `onbeforeunload`, `onpagehide`, `onpageshow`, `onunload` and `onmessage`. An event of the window's own tree
   bubbles to that window and no other. The global object has the same members (`onmessage` where the runtime has none).
 - **`postMessage(message, targetOrigin = "/", transfer)`** (also `postMessage(message, { targetOrigin, transfer })`) clones the
@@ -5761,11 +5774,17 @@ browser (`@solidjs/router`, TanStack Router, React Router) runs unchanged on the
   A click on an `<a href>` follows the same rules ([the `<a>` tag](#the-a-tag)): a fragment link navigates, a link to another
   origin opens in the system, and any other link only warns.
 - **`history`** is a session history in memory: a list of entries of `{ url, state }`, kept for the life of the process.
-  `length`, `state`, `scrollRestoration` (`'auto'` or `'manual'`, stored; other values are ignored) and
+  `length`, `state`, `scrollRestoration` (`'auto'` or `'manual'`; other values are ignored) and
   `pushState(state, unused, url?)` and `replaceState(state, unused, url?)`, which fire no event. `state` is cloned with
   `structuredClone` (a value it cannot clone throws `DataCloneError`), and `history.state` is that clone. The `url` is
   resolved against the current URL; one of another origin throws `SecurityError`. A push discards the entries after the
   current one.
+- **`history.scrollRestoration`** is the mode of the current entry: setting it changes that entry only, and an entry `pushState` makes
+  starts with the mode of the one before it. Each entry also keeps the scroll position of the document (`<html>`'s `scrollLeft` and
+  `scrollTop`, see [Document scrolling](#document-scrolling)) it was left at, saved when `pushState`, a traversal or a fragment
+  navigation leaves it and when `replaceState` replaces it. A traversal to an `auto` entry scrolls the document there in the next frame, after
+  `popstate` and the mutations its handlers made; a `manual` entry is not scrolled, and the mode is read in that frame, so a `popstate` handler that sets `manual` takes the restoration back and one that sets `auto` gives it. The history is the first
+  window's, so it is that window's document that is saved and restored.
 - **`back()`, `forward()` and `go(n)` traverse in a later task**, not synchronously, and `n` counts from the entry that is
   current when the task runs. Past either end they do nothing. A traversal fires `popstate` with the entry's `state`,
   and then `hashchange` (`oldURL`, `newURL`) when the fragment of the URL changed; each traversal makes a new copy of the state, so `history.state` after it is not the object an earlier read returned. `go(0)`, `go(NaN)` and `go(Infinity)` do nothing, where a browser reloads.
@@ -9230,7 +9249,7 @@ layers, `position / size`, repeat, origin and clip boxes, and a final colour.
 
 A longhand written after the shorthand wins over it. `image-set()` layers are skipped, an interpolation space other than `srgb` and
 `oklab` skips the layer, `backgroundOrigin` and `backgroundClip` move the layers only (the background colour
-fills the border box, or the glyphs under `text`), and `backgroundAttachment` is ignored in the shorthand:
+fills the border box, or the glyphs under `text`), and `backgroundAttachment` is ignored in the shorthand, so a layer scrolls with its box (the canvas of the document with the document):
 [deviations](./fork/deviations.md#paint-and-transforms).
 
 #### Image backgrounds

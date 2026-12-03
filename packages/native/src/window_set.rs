@@ -25,6 +25,13 @@ thread_local! {
     static ENDED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Opts a window that Ghia opens into giving back the spare drawables of its Metal layer a second
+/// after its last frame (memory), which GPUI leaves off unless a window asks. Call it when the
+/// window opens, before any frame. Metal on macOS only; other platforms ignore it.
+pub(crate) fn release_idle_drawables(window: &mut gpui::Window) {
+    window.set_release_idle_drawables(true);
+}
+
 pub(crate) fn opened(window: WindowId) {
     OPEN.with(|open| open.borrow_mut().insert(window));
 }

@@ -67,7 +67,7 @@ impl Kind for Background {
     }
 
     fn is_ignored_keyword(token: &str) -> bool {
-        // Attachment has no meaning without a scrolling document.
+        // Attachment is not supported: every layer is positioned against its own box, which is what `scroll` says.
         matches!(token, "scroll" | "fixed" | "local")
     }
 

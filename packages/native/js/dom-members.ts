@@ -29,6 +29,7 @@ import { hidePopover, showPopover, togglePopover, writePopoverAttribute } from "
 import type { StyleDesc } from "./host.js"
 import { defineInputMembers } from "./dom/input-members.js"
 import { defineBoxMembers } from "./dom/box-members.js"
+export { defineWindowHandlerMembers } from "./dom/window-handler-members.js"
 import type { DOMRectList } from "./dom/dom-rect.js"
 
 /** The DOM members every host element has beside the scroll ones. */

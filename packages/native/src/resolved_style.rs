@@ -174,6 +174,8 @@ pub(crate) struct ResolvedStyles {
     pub(crate) collapsed: crate::layout::table::Collapsed,
     /// How many entries are `absolute` or `fixed`: a clip above them may not reach them.
     escaping: usize,
+    /// What `<html>` paints as the canvas, see [`crate::viewport`].
+    canvas: crate::viewport::Canvas,
 }
 
 impl ResolvedStyles {
@@ -226,6 +228,14 @@ impl ResolvedStyles {
         }
     }
 
+    pub(crate) fn canvas_mut(&mut self) -> &mut crate::viewport::Canvas {
+        &mut self.canvas
+    }
+
+    pub(crate) fn canvas(&self) -> &crate::viewport::Canvas {
+        &self.canvas
+    }
+
     fn get(&self, id: u64) -> Option<Resolved> {
         self.by_element.get(&id).copied()
     }
@@ -245,11 +255,10 @@ impl RetainedTree {
         colors: &ColorContext,
         lengths: &LengthContext,
     ) -> Resolved {
-        let resolved = self
-            .resolved
-            .borrow()
-            .get(element.id)
-            .unwrap_or_else(|| Resolved::declared(element, colors, lengths));
+        let resolved = self.resolved.borrow().get(element.id).unwrap_or_else(|| {
+            let declared = Resolved::declared(element, colors, lengths);
+            Resolved { overflow: crate::viewport::declared_axes(self, element, declared.overflow), ..declared }
+        });
         Resolved { transformed: resolved.transformed && !crate::text::inline::is_part_of_paragraph(self, element), ..resolved }
     }
 
@@ -302,7 +311,8 @@ impl RetainedTree {
             None => {
                 let declared = element.style.as_deref();
                 let contained = declared.and_then(crate::layout::content_visibility::contained);
-                contained.as_ref().or(declared).map_or(Resolved::UNSTYLED.overflow, Axes::of)
+                let own = contained.as_ref().or(declared).map_or(Resolved::UNSTYLED.overflow, Axes::of);
+                crate::viewport::declared_axes(self, element, own)
             }
         }
     }

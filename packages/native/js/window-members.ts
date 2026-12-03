@@ -5,6 +5,7 @@ import { globalWindow } from "./events/window-target.js"
 import { installWindowHooks, WINDOW_HANDLER_TYPES, type GpuixWindow } from "./events/window-targets.js"
 import type { NativeRenderer } from "./host.js"
 import { matchMediaFor } from "./match-media.js"
+import { viewport } from "./dom/viewport-scroll.js"
 import { createRendererState } from "./renderer-state.js"
 import {
   closeWindowObject,
@@ -78,6 +79,7 @@ export function installWindowMembers(): void {
     syncResize,
     matchMedia: (renderer, query) => matchMediaFor(renderer)(query),
     getComputedStyle,
+    viewport,
     lifecycle: {
       open: openWindow,
       close: closeWindowObject,
@@ -98,9 +100,6 @@ export function installWindowMembers(): void {
       configurable: true,
       get: () => globalWindow().innerHeight,
     },
-    // The document cannot scroll (Ghia has no scrolling element for the viewport), so the window is always at its origin.
-    scrollX: { value: 0, configurable: true, writable: true },
-    scrollY: { value: 0, configurable: true, writable: true },
     visualViewport: { configurable: true, get: () => globalWindow().visualViewport },
     frameElement: { value: null, configurable: true, writable: true },
   })
@@ -115,7 +114,10 @@ export function installWindowMembers(): void {
 /** The members of a window that the global object carries for the first window: each forwards to `globalWindow()`. */
 function installGlobalWindowMembers(): void {
   const first = (): GpuixWindow => globalWindow()
-  const readable = ["closed", "devicePixelRatio", "outerWidth", "outerHeight", "screenX", "screenY", "screenLeft", "screenTop", "length"] as const
+  const readable = [
+    "closed", "devicePixelRatio", "outerWidth", "outerHeight", "screenX", "screenY", "screenLeft", "screenTop", "length",
+    "scrollX", "scrollY", "pageXOffset", "pageYOffset",
+  ] as const
   for (const name of readable) {
     Object.defineProperty(globalThis, name, { configurable: true, get: () => first()[name] })
   }
@@ -134,7 +136,7 @@ function installGlobalWindowMembers(): void {
       first().name = String(value)
     },
   })
-  const methods = ["open", "close", "focus", "blur", "postMessage", "resizeTo", "resizeBy", "moveTo", "moveBy"] as const
+  const methods = ["open", "close", "focus", "blur", "postMessage", "scrollTo", "scroll", "scrollBy", "resizeTo", "resizeBy", "moveTo", "moveBy"] as const
   for (const name of methods) {
     Object.defineProperty(globalThis, name, {
       configurable: true,

@@ -4,7 +4,8 @@
 //! is not changed once it is shared, so the address of the `Arc` names its content. The questions
 //! that are put to a style on every restyle and every build (does a hover of it only paint, does a
 //! restyle from this to that only paint) parse its borders and fold its pointer-state refinements
-//! each time, and the page asks them of a handful of distinct styles.
+//! each time, and the page asks them of a handful of distinct styles. An answer that is a style (the one the viewport
+//! paints `<html>` and `<body>` with, see `viewport`) is kept the same way.
 
 use std::sync::{Arc, Weak};
 
@@ -43,16 +44,22 @@ impl<V> Default for StyleMemo<V> {
     }
 }
 
-impl<V: Copy> StyleMemo<V> {
+impl<V: Clone> StyleMemo<V> {
     /// What `compute` says of `style`, computed once for the allocation `style` is.
     pub(crate) fn of_one(&mut self, style: &Arc<StyleDesc>, compute: impl FnOnce(&StyleDesc) -> V) -> V {
-        let key = (Arc::as_ptr(style) as usize, 0);
+        self.of_one_tagged(style, 0, compute)
+    }
+
+    /// [`Self::of_one`] for a question that also depends on a `tag` the caller derives from something else than
+    /// the style: one answer per allocation and tag.
+    pub(crate) fn of_one_tagged(&mut self, style: &Arc<StyleDesc>, tag: usize, compute: impl FnOnce(&StyleDesc) -> V) -> V {
+        let key = (Arc::as_ptr(style) as usize, tag);
         if let Some(entry) = self.entries.get(&key) {
             self.hits += 1;
-            return entry.value;
+            return entry.value.clone();
         }
         let value = compute(style);
-        self.insert(key, Entry { first: Arc::downgrade(style), second: None, value });
+        self.insert(key, Entry { first: Arc::downgrade(style), second: None, value: value.clone() });
         value
     }
 
@@ -61,10 +68,10 @@ impl<V: Copy> StyleMemo<V> {
         let key = (Arc::as_ptr(first) as usize, Arc::as_ptr(second) as usize);
         if let Some(entry) = self.entries.get(&key) {
             self.hits += 1;
-            return entry.value;
+            return entry.value.clone();
         }
         let value = compute(first, second);
-        self.insert(key, Entry { first: Arc::downgrade(first), second: Some(Arc::downgrade(second)), value });
+        self.insert(key, Entry { first: Arc::downgrade(first), second: Some(Arc::downgrade(second)), value: value.clone() });
         value
     }
 
@@ -104,6 +111,15 @@ mod tests {
         assert_eq!(memo.of_two(&a, &b, |_, _| panic!("kept")), 3);
         assert_eq!(memo.of_two(&b, &a, |_, _| 4), 4, "a pair is ordered");
         assert_eq!(memo.counts(), (2, 4));
+    }
+
+    #[test]
+    fn a_tag_makes_a_second_answer_for_the_same_style() {
+        let mut memo = StyleMemo::<Arc<str>>::default();
+        let a = style(r#"{"width":1}"#);
+        let first = memo.of_one_tagged(&a, 1, |_| "one".into());
+        assert_eq!(memo.of_one_tagged(&a, 2, |_| "two".into()).as_ref(), "two");
+        assert!(Arc::ptr_eq(&memo.of_one_tagged(&a, 1, |_| panic!("kept")), &first), "an answer that is not Copy is the one kept");
     }
 
     #[test]

@@ -2,6 +2,8 @@ import { FrameList } from "../animation-frame.js"
 import type { getComputedStyle } from "../computed-style.js"
 import type { NativeRenderer } from "../host.js"
 import type { MediaQueryList } from "../match-media.js"
+import type { ScrollToOptions } from "../scroll.js"
+import { newHandlerSlot, setEventHandler, type EventHandlerProperty, type HandlerSlot } from "./handler-property.js"
 import { GpuixEventTarget, type AddEventListenerOptions, type WindowEventListener } from "./event-target.js"
 import type { GpuixDocument } from "./window-target.js"
 
@@ -15,6 +17,17 @@ type WindowHooks = {
   matchMedia(renderer: NativeRenderer, query: string): MediaQueryList
   getComputedStyle: typeof getComputedStyle
   lifecycle: WindowLifecycle
+  viewport: WindowViewport
+}
+
+/** What a window does to its document's scrolling element (`dom/viewport-scroll.ts`). */
+export type WindowViewport = {
+  scrollTo(window: GpuixWindow, xOrOptions: number | ScrollToOptions | undefined, y: number | undefined): void
+  scrollBy(window: GpuixWindow, xOrOptions: number | ScrollToOptions | undefined, y: number | undefined): void
+  scrollX(window: GpuixWindow): number
+  scrollY(window: GpuixWindow): number
+  /** Both axes of where the viewport is scrolled to, from native's handle without a layout: what `window.scrollX` and `scrollY` read after a forced one. */
+  scrollOffset(window: GpuixWindow): { left: number; top: number } | null
 }
 
 /** What a window does that reaches outside it (opens, closes, asks the platform): `window-lifecycle.ts` and `window-open.ts`. */
@@ -68,21 +81,27 @@ export class Window {
 Object.setPrototypeOf(Window.prototype, Object.create(globalThis))
 
 /** The event handler properties of a window object: `onresize` and the rest. */
-const HANDLER_TYPES = ["resize", "focus", "blur", "beforeunload", "pagehide", "pageshow", "unload", "message"] as const
-type HandlerType = (typeof HANDLER_TYPES)[number]
-export type WindowEventHandler = ((this: object, event: Event) => unknown) | null
+const HANDLER_TYPES = ["resize", "scroll", "focus", "blur", "beforeunload", "pagehide", "pageshow", "unload", "message"] as const
+export type WindowHandlerType = (typeof HANDLER_TYPES)[number]
+type HandlerType = WindowHandlerType
+export type WindowEventHandler = EventHandlerProperty
 
 /**
  * The window's visual viewport. Ghia has no pinch zoom or on-screen keyboard that moves it, so
- * it is the window's content box at scale 1, and the document cannot scroll.
+ * it is the window's content box at scale 1, and its page offset is the document's scroll offset.
  */
 class VisualViewport {
   readonly listeners = new GpuixEventTarget(undefined, this)
 
   readonly offsetLeft = 0
   readonly offsetTop = 0
-  readonly pageLeft = 0
-  readonly pageTop = 0
+  get pageLeft(): number {
+    return this.window.scrollX
+  }
+
+  get pageTop(): number {
+    return this.window.scrollY
+  }
   readonly scale = 1
 
   constructor(private readonly window: GpuixWindow) {}
@@ -319,32 +338,62 @@ export class GpuixWindow extends Window {
     Reflect.set(globalThis, "location", String(value))
   }
 
-  readonly #handlers = new Map<HandlerType, { handler: WindowEventHandler; listening: boolean }>()
+  readonly #handlers = new Map<HandlerType, HandlerSlot>()
 
-  /** @internal The `on<type>` property of a window: one listener, added when a handler is first set, calls the current one. */
+  /**
+   * @internal The `on<type>` property of a window: see `setEventHandler`.
+   */
   handlerOf(type: HandlerType): WindowEventHandler {
     return this.#handlers.get(type)?.handler ?? null
   }
 
   /** @internal */
   setHandler(type: HandlerType, value: unknown): void {
-    const slot = this.#handlers.get(type) ?? { handler: null, listening: false }
+    const slot = this.#handlers.get(type) ?? newHandlerSlot()
     this.#handlers.set(type, slot)
-    slot.handler = typeof value === "function" ? (value as WindowEventHandler) : null
-    if (slot.handler === null || slot.listening) return
-    slot.listening = true
-    this.events.addEventListener(type, (event) => {
-      slot.handler?.call(this.view, event as unknown as Event)
-    })
+    setEventHandler(slot, value, type, this.events, () => this.view)
   }
 
-  readonly scrollX = 0
-  readonly scrollY = 0
+  /** Where the document's scrolling element is scrolled to: `<html>`'s `scrollLeft`, 0 while no root is mounted. */
+  get scrollX(): number {
+    return hooks().viewport.scrollX(this)
+  }
 
-  /** The document cannot scroll (Ghia has no scrolling element for the viewport), so these do nothing. */
-  scrollTo(): void {}
-  scroll(): void {}
-  scrollBy(): void {}
+  get scrollY(): number {
+    return hooks().viewport.scrollY(this)
+  }
+
+  /** @internal Where the viewport is scrolled to, both axes in one read that draws nothing: for the history entry that saves it. `null` while the viewport has no scroller to ask. */
+  get scrollOffset(): { left: number; top: number } | null {
+    return hooks().viewport.scrollOffset(this)
+  }
+
+  get pageXOffset(): number {
+    return this.scrollX
+  }
+
+  get pageYOffset(): number {
+    return this.scrollY
+  }
+
+  /** Scrolls the document's scrolling element, `<html>`: to `(x, y)` or to the `left` and `top` of the options. */
+  scrollTo(options?: ScrollToOptions): void
+  scrollTo(x: number, y: number): void
+  scrollTo(xOrOptions?: number | ScrollToOptions, y?: number): void {
+    hooks().viewport.scrollTo(this, xOrOptions, y)
+  }
+
+  scroll(options?: ScrollToOptions): void
+  scroll(x: number, y: number): void
+  scroll(xOrOptions?: number | ScrollToOptions, y?: number): void {
+    hooks().viewport.scrollTo(this, xOrOptions, y)
+  }
+
+  scrollBy(options?: ScrollToOptions): void
+  scrollBy(x: number, y: number): void
+  scrollBy(xOrOptions?: number | ScrollToOptions, y?: number): void {
+    hooks().viewport.scrollBy(this, xOrOptions, y)
+  }
 
   matchMedia(query: string): MediaQueryList {
     return hooks().matchMedia(this.requireRenderer("matchMedia"), String(query))
@@ -398,6 +447,14 @@ export class GpuixWindow extends Window {
   get isMounted(): boolean {
     return this.mounted()
   }
+
+  /**
+   * @internal Whether the window or its document has a capture-phase `scroll` listener. It hears the scroll of
+   * every element, so native reports every scroller's. An element's own listener is told to native as any other.
+   */
+  get listensForScrollCapture(): boolean {
+    return this.events.hasCaptureListeners("scroll") || this.document.hasCaptureListeners("scroll")
+  }
 }
 
 export interface GpuixWindow extends Record<`on${HandlerType}`, WindowEventHandler> {}
@@ -416,4 +473,4 @@ for (const type of HANDLER_TYPES) {
 }
 
 /** The `on<type>` handler properties, for the global object to carry as the first window's. */
-export const WINDOW_HANDLER_TYPES: readonly string[] = HANDLER_TYPES
+export const WINDOW_HANDLER_TYPES: readonly WindowHandlerType[] = HANDLER_TYPES

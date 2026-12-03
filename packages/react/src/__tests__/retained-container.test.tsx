@@ -9,7 +9,7 @@
 
 import React from "react"
 import { expect, it } from "vitest"
-import { Card, CARD_BG, describeNative, GREEN, Page, setup } from "./retained-harness.js"
+import { Card, CARD_BG, CARDS, describeNative, GREEN, Page, setup, verifying } from "./retained-harness.js"
 
 /**
  * One display-link frame of a change: the window draws once, as a live one does, and not for each
@@ -163,5 +163,44 @@ describeNative("a page of retained cards and query containers", () => {
     } finally {
       unmount()
     }
+  })
+
+  // The height of a container that follows its content is no size its queries or units read: a frame that
+  // finds it other is no reason to build what the container holds again (`ContainerStore::record`).
+  const builtAfterGrowing = (containerType: "inline-size" | "size") => {
+    const render = (grown: number) => (
+      <div testId="container" style={{ containerType, width: 640, ...(containerType === "size" ? { height: 400 + grown } : {}) }}>
+        <Page />
+        <div style={{ height: containerType === "size" ? 0 : grown, width: 10 }} />
+      </div>
+    )
+    const { renderer, built, render: rerender, settle, finish, unmount } = setup(render(0))
+    try {
+      settle()
+      const height = () => renderer.getElementBounds(renderer.findByTestId("container").id).height
+      const before = built()
+      const heightBefore = height()
+      renderer.setInlineDraws(false)
+      try {
+        rerender(render(60))
+        renderer.drawFrame()
+      } finally {
+        renderer.setInlineDraws(true)
+      }
+      settle()
+      expect(height()).toBe(heightBefore + 60)
+      finish()
+      return built() - before
+    } finally {
+      unmount()
+    }
+  }
+
+  it("keeps the cards of an inline-size container whose content grows in height, and builds those of a size container that does", () => {
+    const inline = builtAfterGrowing("inline-size")
+    const size = builtAfterGrowing("size")
+    if (verifying) return
+    expect(inline, "the container and what changed, not the cards").toBeLessThan(CARDS)
+    expect(size, "a size container is a source for its height: its cards are built again").toBeGreaterThan(CARDS * 3)
   })
 })

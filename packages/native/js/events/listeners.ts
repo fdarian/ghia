@@ -1,18 +1,18 @@
 import type { EventHandlerMap, HostEventHandler, MutationRenderer } from "../host.js"
 import { registerEventHandler, unregisterEventHandler } from "../renderer-state.js"
-import { captureHandlerKey, isEnterLeaveType } from "./dispatch.js"
+import { captureHandlerKey, listensApartByPhase } from "./dispatch.js"
 
 const CAPTURE_SUFFIX = "Capture"
 
 /**
  * The type native listens for: a capture handler key without its `Capture`
  * suffix, so native hears of a type once while either phase has a handler.
- * Enter and leave keep the suffix: an ancestor hears them in the capture phase
- * only, and native has to tell its capture listener from its bubble one.
+ * Enter, leave and `scroll` keep the suffix: an ancestor hears them in the
+ * capture phase only, and native has to tell its capture listener from its bubble one.
  */
 export function nativeEventType(handlerKey: string): string {
   const eventType = withoutCaptureSuffix(handlerKey)
-  return isEnterLeaveType(eventType) ? handlerKey : eventType
+  return listensApartByPhase(eventType) ? handlerKey : eventType
 }
 
 function withoutCaptureSuffix(handlerKey: string): string {
@@ -26,7 +26,7 @@ function listening(handlers: Map<string, HostEventHandler> | undefined, nativeTy
   if (!handlers) return false
   if (handlers.has(nativeType)) return true
   return (
-    !isEnterLeaveType(withoutCaptureSuffix(nativeType)) &&
+    !listensApartByPhase(withoutCaptureSuffix(nativeType)) &&
     handlers.has(captureHandlerKey(nativeType))
   )
 }

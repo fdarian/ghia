@@ -913,7 +913,9 @@ impl HoverChange {
             if style.hover.is_some() {
                 restyles = true;
                 let hovered = PointerStates { hovered: true, ..Default::default() };
-                paints_only &= hover_paint::hover_paints_only(tree, *id, style)
+                // `<html>` paints the background of `<body>`: a patch of the one would leave the other as it was.
+                paints_only &= !crate::viewport::takes_part(tree, *id)
+                    && hover_paint::hover_paints_only(tree, *id, style)
                     && !hover_paint::hover_restyles_collapsed_borders(tree, *id, style, hovered);
             }
 
@@ -932,7 +934,8 @@ impl HoverChange {
             };
             if style.has_hover.is_some() {
                 let has_hovered = PointerStates { has_hovered: true, ..Default::default() };
-                paints_only &= hover_paint::has_hover_paints_only(tree, id, style)
+                paints_only &= !crate::viewport::takes_part(tree, id)
+                    && hover_paint::has_hover_paints_only(tree, id, style)
                     && !hover_paint::hover_restyles_collapsed_borders(tree, id, style, has_hovered);
                 restyled.push(id);
             }

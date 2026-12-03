@@ -484,6 +484,7 @@ pub(crate) fn open_gpuix_window(
                 view.observe_media_features(window, cx);
                 view.set_frameless(request.window_options.frameless());
                 crate::events::enable_dom_hit_testing(window);
+                crate::window_set::release_idle_drawables(window);
                 crate::layout::container::allow_redraw_passes(window);
                 view.install_key_interception(window, cx);
                 view
@@ -2339,6 +2340,8 @@ impl GpuixRenderer {
         // Last window close quits AppKit; tick() returns false and JS exits.
         let app = gpui::Application::with_platform(platform.clone())
             .with_quit_mode(gpui::QuitMode::LastWindowClosed);
+        // Before AppKit launches, so the thread overlaps its main-thread work: docs/fork/frames-and-wakes.md#startup-order.
+        crate::text::prewarm::start(app.text_system());
         let app_handle = app.run_embedded(move |cx: &mut gpui::App| {
             crate::custom_elements::input::init(cx);
             crate::custom_elements::img::init(cx);
@@ -2512,6 +2515,7 @@ impl GpuixRenderer {
                                         view.observe_media_features(window, cx);
                                         view.set_frameless(window_options.frameless());
                                         crate::events::enable_dom_hit_testing(window);
+                                        crate::window_set::release_idle_drawables(window);
                                         crate::layout::container::allow_redraw_passes(window);
                                         view.install_key_interception(window, cx);
                                         view
@@ -4547,8 +4551,15 @@ impl GpuixRenderer {
 
     /// The event types `window` or `document` listens for. Replaces the set.
     #[napi]
-    pub fn set_window_event_listeners(&self, types: Vec<String>) {
+    pub fn set_window_event_listeners(&self, types: Vec<String>) -> Result<()> {
+        let reporting = crate::frame_steps::Reporting::of_window_types(&types);
         self.pointer_requests.set_window_events(types);
+        let changed = self.tree.lock().unwrap().set_scroll_reporting(reporting);
+        // Before the window opens, its first build reads the tree as it is. A reporter moves no box.
+        if changed && *self.initialized.lock().unwrap() {
+            self.request_invalidate_for(Dirty::Paint)?;
+        }
+        Ok(())
     }
 
     /// `requestAnimationFrame`: asks the window for its next frame's steps, which send JS the
@@ -8597,7 +8608,7 @@ pub(crate) struct BuildCtx<'a> {
     /// Persistent `highlight` caches, keyed by the declaring element.
     highlights: &'a mut HashMap<u64, HighlightCacheEntry>,
     paint_reports: &'a SharedPaintReports,
-    containers: &'a crate::layout::container::ContainerStore,
+    pub(crate) containers: &'a crate::layout::container::ContainerStore,
     /// `onHighlight` payloads queued during the build.
     ///
     /// Never emitted inline: a handler that calls `setState` repaints, which
@@ -9029,7 +9040,7 @@ impl Inherited {
 
     /// The containers a query of the element being built is evaluated against. The element this is
     /// the context of is their parent, so `style()` with no name asks what it computes to.
-    fn chain(&self) -> crate::layout::container::Chain<'_> {
+    pub(crate) fn chain(&self) -> crate::layout::container::Chain<'_> {
         crate::layout::container::Chain {
             scopes: self.container_chain(),
             parent_custom: &self.custom,
@@ -10517,7 +10528,7 @@ impl GpuixView {
             focus: &focus_styles,
             focusable: &self.focus_handles,
             scrolls: &self.scroll_handles,
-            measured: self.measurements.peek_changed(),
+            measured: self.measurements.peek_changed().into_iter().chain(self.containers.peek_resized()).collect(),
             links: crate::accessibility::links::peek_changed(tree.id()),
             commanded,
             stacking_runs: self.stacking_runs(),
@@ -10845,6 +10856,7 @@ impl GpuixView {
     fn frame_steps(&self) -> crate::frame_steps::FrameSteps {
         crate::frame_steps::FrameSteps::new(
             self.paint_reports.clone(),
+            self.tree.clone(),
             self.event_callback.clone(),
             self.clock.clone(),
         )
@@ -11023,7 +11035,7 @@ impl gpui::Render for GpuixView {
             reports.scrolls.retain(|id| {
                 tree.elements
                     .get(&id)
-                    .is_some_and(|element| element.events().contains("scroll"))
+                    .is_some_and(|element| tree.scroll_reporting().wants(&tree, element))
             });
             crate::observers::prune(
                 &mut reports.observers,
@@ -11141,11 +11153,11 @@ impl gpui::Render for GpuixView {
             focus: &focus_styles,
             focusable: &self.focus_handles,
             scrolls: &self.scroll_handles,
-            measured: self.measurements.take_changed(),
+            measured: self.measurements.take_changed().into_iter().chain(self.containers.take_resized()).collect(),
             links: crate::accessibility::links::take_changed(tree.id()),
             commanded,
             stacking_runs: self.stacking_runs(),
-            relevance: tree.relevance.pending(),
+            relevance: tree.relevance.take_pending(),
             customs: self.custom_registry.retain_states(),
             motion: running_motion(&tree, &self.motion_states, None, (&self.css_animations, &self.css_transitions), &self.keyframes, now),
             dormant: &|id| dormancy.holds(id),
@@ -11488,11 +11500,17 @@ fn build_element_in(
             forced: false,
         });
         if unit.is_none() {
-            let scrolls = known.style.as_deref().is_some_and(|style| crate::scroll::Axes::of(style).scrolls_for_user());
+            let own = known.style.as_deref().map_or(crate::viewport::VISIBLE, crate::scroll::Axes::of);
+            let axes = crate::viewport::declared_axes(ctx.tree, known, own);
+            let scrolls = axes.scrolls_for_user();
+            // The root that scrolls the document is no root of any kind: an anchor of it would lay out and repaint the whole page
+            // for an edit that a box in it holds, and a patch root or box root is a root that is excluded as a scroller and
+            // would be recorded by nothing, while it keeps the elements below it from being tried (`viewport` module docs).
+            let scrolls_document = scrolls && crate::viewport::role_of(ctx.tree, known) == Some(crate::viewport::Role::Root);
             // A scroller is never recorded as a root (it is excluded), so what a patch root would make of it is
             // only that nothing in it is recorded: an anchor is tried first, and keeps what is in it. A table part is
             // never one: the table algorithm decides its box, so an anchor's patch would lay it out on its own.
-            if scrolls && crate::layout::table::part(known).is_none() {
+            if scrolls && !scrolls_document && crate::layout::table::part(known).is_none() {
                 anchor_env = ctx.retain.begin_anchor(plain && boxed && prekeyed.is_none()).map(|enter| FrameEnv {
                     start: shared_start(ctx),
                     enter,
@@ -11500,7 +11518,7 @@ fn build_element_in(
                     forced: false,
                 });
             }
-            if anchor_env.is_none() {
+            if anchor_env.is_none() && !scrolls_document {
                 patch_root_env = ctx.retain.begin_patch_root().map(|enter| FrameEnv {
                     start: shared_start(ctx),
                     enter,
@@ -12646,6 +12664,8 @@ fn build_element_unpumped(
     let style = offset_style.as_ref().or(style);
     let contained_style = style.and_then(crate::layout::content_visibility::contained);
     let style = contained_style.as_ref().or(style);
+    let viewport_style = crate::viewport::used_style(ctx, element, style, &own_custom);
+    let style = viewport_style.as_deref().or(style);
 
     if style.is_some_and(StyleDesc::lays_out_unstably) {
         ctx.retain.exclude(crate::retain::Exclusion::UnstableLayout);
@@ -12763,25 +12783,8 @@ fn build_element_unpumped(
 
     // An element with a `containerType` or a `containerName` is a query container for what is built
     // below it. Its children see it, its own style does not (`Inherited::enter_children`).
-    if let (Some(declaration), Some(sized)) = (
-        style.and_then(crate::layout::container::declared),
-        crate::layout::container::can_be_sized(element),
-    ) {
-        let parent_lengths = ctx.inherited.lengths;
-        let custom = ctx.inherited.custom.clone();
-        let above = ctx.inherited.containers.clone();
-        ctx.inherited.self_container = Some(Arc::new(if sized {
-            crate::layout::container::ContainerScope::new(
-                id,
-                declaration,
-                ctx.containers.get(id),
-                parent_lengths,
-                custom,
-                above,
-            )
-        } else {
-            crate::layout::container::ContainerScope::without_size(id, declaration, parent_lengths, custom, above)
-        }));
+    if let Some(scope) = crate::layout::container::query_container(ctx.containers, &ctx.inherited, element, style) {
+        ctx.inherited.self_container = Some(scope);
     }
 
     // A `highlight` here replaces any ancestor's: the nearest declaration wins,
@@ -13057,7 +13060,7 @@ fn build_element_unpumped(
         None => built,
     };
     #[cfg(feature = "test-support")]
-    ctx.retain.check_declared(element, style);
+    ctx.retain.check_declared(ctx.tree, element, style);
     let below = std::mem::replace(&mut ctx.subtree, enclosing);
     ctx.retain.subtree(below);
     ctx.subtree.merge(below);
@@ -13288,7 +13291,8 @@ fn virtual_row_ancestor(tree: &RetainedTree, list_id: u64, element_id: u64) -> O
 
 /// What the build of `element` reads of the layout and the frames before that its key has to
 /// carry: the size layout gave it as a query container, and whether its `content-visibility`
-/// skips. Nothing above the element has them.
+/// skips, and what the viewport decided that a body replayed would not know (`viewport::entry_word`). Nothing above the
+/// element has them.
 fn container_key(element: &crate::retained_tree::RetainedElement, ctx: &BuildCtx) -> Option<u64> {
     let container = element
         .style
@@ -13297,9 +13301,13 @@ fn container_key(element: &crate::retained_tree::RetainedElement, ctx: &BuildCtx
         .map(|_| ctx.containers.key(element.id));
     let declared = element.style.as_deref().and_then(|style| style.content_visibility).unwrap_or_default();
     let visibility = ctx.tree.relevance.key(element.id, declared);
-    match (container, visibility) {
+    let word = match (container, visibility) {
         (Some(container), Some(visibility)) => Some(container ^ visibility.rotate_left(32)),
         (container, visibility) => container.or(visibility),
+    };
+    match (word, crate::viewport::entry_word(ctx.tree, element)) {
+        (Some(word), Some(canvas)) => Some(word ^ canvas),
+        (word, canvas) => word.or(canvas),
     }
 }
 
@@ -13437,12 +13445,13 @@ pub(crate) fn build_host_container(
             gpui::point(false, false),
             |axes| gpui::point(axes.x.scrolls_for_user(), axes.y.scrolls_for_user()),
         );
+        let document = crate::viewport::role_of(ctx.tree, element) == Some(crate::viewport::Role::Root);
+        let moves = crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared)
+            .map(|scroller| if document { scroller.unmovable() } else { scroller });
         if declared.x || declared.y {
             ctx.retain.exclude(crate::retain::Exclusion::Scroller);
         }
-        ctx.scroller =
-            crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared)
-                .or(ctx.scroller);
+        ctx.scroller = moves.or(ctx.scroller);
     }
 
     // If a FocusHandle was pre-created for this element (by sync_focus_handles),
@@ -13461,7 +13470,7 @@ pub(crate) fn build_host_container(
     } else {
         selection_start_flag(style)
     };
-    let scroll_report = scroll_reporter(element.id, element.events(), ctx);
+    let scroll_report = scroll_reporter(element, ctx);
     if scroll_report.is_some() {
         ctx.retain.exclude(crate::retain::Exclusion::PaintReporter);
     }
@@ -13569,6 +13578,7 @@ pub(crate) fn build_host_container(
         build_content(element, planned.as_ref().map_or(&[], |planned| &planned.children), ctx, window, cx)
     };
     ctx.inside_marker = outer_inside_marker;
+    el = crate::viewport::paint_canvas(el, ctx.tree, element, ctx.scroll_handles.get(&element.id));
     if collapsed_table {
         let key = crate::layout::table_grid::BoxKey::Element(element.id);
         crate::layout::collapsed_build::settle(ctx, CollapsedTable::Element(element, style), used_from, window);
@@ -13894,7 +13904,7 @@ fn build_plan(
                         Some("absolute" | "fixed")
                     )
                 });
-                if out_of_flow && ctx.placed_by_parent && ctx.scroller.is_some_and(|scroller| scroller.div) && ctx.retain.wants_entry_start(element.id) {
+                if out_of_flow && ctx.placed_by_parent && ctx.scroller.is_some_and(|scroller| scroller.div && scroller.movable) && ctx.retain.wants_entry_start(element.id) {
                     // What a frame that moves the content of the scroller builds a child that comes in from.
                     let shape = ctx.retain.current_shape();
                     let start = BuildStart::of(ctx);
@@ -14918,20 +14928,21 @@ pub(crate) fn mouse_button_to_u32(button: gpui::MouseButton) -> u32 {
 
 /// `onScroll`: registers the scroller at paint, for the frame steps to report (`frame_steps`). An
 /// offset that this paint shows and the steps did not report (layout clamped it, anchoring moved
-/// it) asks for a frame whose steps do. `None` for an element that listens for nothing or has no
-/// scroll handle.
+/// it) asks for a frame whose steps do. `None` for an element nobody hears (`Reporting::wants`) or
+/// that has no scroll handle.
 ///
 /// `onLayout` and the observers are not here: they are read from the published boxes after
 /// the draw, see `observers::frame_sweep`.
 fn scroll_reporter(
-    id: u64,
-    events: &HashSet<String>,
+    element: &crate::retained_tree::RetainedElement,
     ctx: &BuildCtx,
 ) -> Option<crate::automation::PaintReporter> {
-    if !events.contains("scroll") {
+    let id = element.id;
+    // The handle first: `wants` walks the ancestors, and most elements have no scroller.
+    let handle = ctx.scroll_handles.get(&id)?.clone();
+    if !ctx.tree.scroll_reporting().wants(ctx.tree, element) {
         return None;
     }
-    let handle = ctx.scroll_handles.get(&id)?.clone();
     let reports = ctx.paint_reports.clone();
     Some(Rc::new(move |_, _, window, _| {
         // A layout-only pass paints nothing, and the event of the offset it left is the next
@@ -16172,6 +16183,9 @@ pub(crate) fn to_gpui_window_options(
         focus: options.focus.unwrap_or(true),
         show: options.show.unwrap_or(true),
         app_id: options.app_id.clone(),
+        // Ghia never reads the native tab bar state; asking builds the window's tab group in
+        // AppKit, about 11 ms for the first window of a process.
+        skips_tab_bar_state: true,
         ..Default::default()
     };
 
@@ -16950,6 +16964,12 @@ mod window_options_tests {
         let gpui_options = mapped(WindowOptions::default());
         assert!(gpui_options.focus);
         assert!(gpui_options.show);
+    }
+
+    #[test]
+    fn every_window_skips_reading_the_native_tab_bar_state() {
+        assert!(mapped(WindowOptions::default()).skips_tab_bar_state);
+        assert!(mapped(crate::test_renderer::unset_window_options()).skips_tab_bar_state);
     }
 
     #[test]

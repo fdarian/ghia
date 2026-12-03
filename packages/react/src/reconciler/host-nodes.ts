@@ -8,6 +8,7 @@ import {
   clickWithoutNativeElement,
   createElementMethods,
   defineDomMembers,
+  defineWindowHandlerMembers,
   copyPrototypeMembers,
   defineScrollMembers,
   DocumentFragment,
@@ -212,6 +213,7 @@ class ReactHostElement extends HTMLElement implements Instance {
     public props: Props
   ) {
     super()
+    defineWindowHandlerMembers(this, elementType)
   }
 
   [DOM_BINDING](): ElementBinding {

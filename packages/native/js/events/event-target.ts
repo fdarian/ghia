@@ -27,7 +27,8 @@ export class GpuixEventTarget {
   private readonly registrations = new Map<string, Registration[]>()
 
   /**
-   * @param onTypesChange Called when a type gains its first listener or loses its last.
+   * @param onTypesChange Called when a type gains its first listener or loses its last in a phase
+   * (the capture listeners of a type are what `hasCaptureListeners` answers for).
    * @param owner What `event.currentTarget` is while this target runs its listeners, when it
    * stands in for another object (a `document` that holds its target by composition).
    */
@@ -48,9 +49,10 @@ export class GpuixEventTarget {
     if (registrations.some((entry) => entry.listener === listener && entry.capture === capture)) {
       return
     }
+    const firstOfPhase = !registrations.some((entry) => entry.capture === capture)
     registrations.push({ listener, capture, once })
     this.registrations.set(key, registrations)
-    if (registrations.length === 1) this.onTypesChange?.()
+    if (firstOfPhase) this.onTypesChange?.()
   }
 
   removeEventListener(
@@ -67,15 +69,18 @@ export class GpuixEventTarget {
     )
     if (index < 0) return
     registrations.splice(index, 1)
-    if (registrations.length === 0) {
-      this.registrations.delete(key)
-      this.onTypesChange?.()
-    }
+    if (registrations.length === 0) this.registrations.delete(key)
+    if (!registrations.some((entry) => entry.capture === capture)) this.onTypesChange?.()
   }
 
   /** Whether any listener is registered for `type` in either phase. */
   hasListeners(type: string): boolean {
     return this.registrations.has(type.toLowerCase())
+  }
+
+  /** Whether any listener is registered for `type` in the capture phase. */
+  hasCaptureListeners(type: string): boolean {
+    return this.registrations.get(type.toLowerCase())?.some((entry) => entry.capture) === true
   }
 
   /** @internal The types with a listener in either phase. */

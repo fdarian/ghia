@@ -1,4 +1,5 @@
-import { defineDomMembers } from "../../dom-members.js"
+import { defineDomMembers, defineWindowHandlerMembers } from "../../dom-members.js"
+import { defineScrollMembers } from "../../scroll.js"
 import { DOM_BINDING, HTMLElement, Text, type ElementBinding, type Node, type NodeRoot, type TextBinding } from "../../dom/nodes.js"
 import { crossRootError } from "../../dom/tree-mutation.js"
 import { ElementListeners } from "../../events/element-listeners.js"
@@ -18,6 +19,7 @@ export class Piece extends HTMLElement {
 
   constructor(readonly type: string) {
     super()
+    defineWindowHandlerMembers(this, type)
   }
 
   [DOM_BINDING](): ElementBinding {
@@ -153,3 +155,6 @@ export function mountEmptyRoot(renderer: TestRenderer): () => void {
     binding.detach()
   }
 }
+
+/** A mounted piece has scroll members like a host element's, though no native element stands behind it: they read zero. */
+defineScrollMembers(Piece.prototype, (element: Piece) => ({ renderer: element.root?.nativeRenderer as never, id: 0 }))

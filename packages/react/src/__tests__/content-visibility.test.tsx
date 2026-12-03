@@ -19,7 +19,7 @@ import { verifying } from "./retained-harness.js"
 import { defineAnimationEventTests } from "./skipped-animation-events-fixture.js"
 import { defineAnimationScopeTests } from "./skipped-animation-scope-fixture.js"
 import { AnimatedCard, elapse, Filler, hovered, shotOf, Sidebar, spent, VisibleLoop } from "./skipped-animations-fixture.js"
-import { readLogicalPixels, SHOTS_DIR } from "./test-utils.js"
+import { clipDocument, readLogicalPixels, SHOTS_DIR } from "./test-utils.js"
 
 const describeNative = hasNativeTestRenderer ? describe : describe.skip
 
@@ -262,6 +262,7 @@ describeNative("a skipped subtree", { timeout: 120_000 }, () => {
   )
 
   it("lays out, shapes and creates nothing for 200 rows", async () => {
+    const unclip = clipDocument()
     const root = createTestRoot({ width: 500, height: 600 })
     const renderer = root.renderer
     const skipperBox = () => renderer.getElementBounds(renderer.findByTestId("skipper")!.id)!
@@ -289,6 +290,7 @@ describeNative("a skipped subtree", { timeout: 120_000 }, () => {
       if (verifying) expect(renderer.getRetainedCounters().mismatches, renderer.getRetentionMismatches().join("\n")).toBe(0)
     } finally {
       root.unmount()
+      unclip()
     }
   })
 
@@ -336,6 +338,7 @@ describeNative("animations in a skipped subtree", { timeout: 120_000 }, () => {
   for (const below of [false, true]) {
     it(`do not tick or fire events while skipped, and go on from the timeline when shown${below ? ", out of the window" : ""}`, () => {
       const events: string[] = []
+      const unclip = clipDocument()
       const root = createTestRoot({ width: 400, height: 300 })
       const renderer = root.renderer
       const show = (value: "hidden" | "visible") => root.render(scene(value, below, (kind) => events.push(kind)))
@@ -380,6 +383,7 @@ describeNative("animations in a skipped subtree", { timeout: 120_000 }, () => {
         if (verifying) expect(renderer.getRetainedCounters().mismatches, renderer.getRetentionMismatches().join("\n")).toBe(0)
       } finally {
         root.unmount()
+        unclip()
       }
     })
   }

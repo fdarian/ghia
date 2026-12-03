@@ -77,6 +77,23 @@ impl ContainerType {
             Self::Size => Axes::BOTH,
         }
     }
+
+    /// Adds the axes of `size` this type contains: the others are not part of what a build below reads.
+    fn fingerprint_size(self, fp: &mut crate::retain::Fingerprint, size: Size) {
+        let axes = self.axes();
+        fp.bits(&[axes.width, axes.height]);
+        if axes.width {
+            fp.f64(size.width);
+        }
+        if axes.height {
+            fp.f64(size.height);
+        }
+    }
+
+    fn same_contained(self, a: Size, b: Size) -> bool {
+        let axes = self.axes();
+        (!axes.width || a.width == b.width) && (!axes.height || a.height == b.height)
+    }
 }
 
 impl<'de> Deserialize<'de> for ContainerType {
@@ -210,6 +227,25 @@ pub(crate) fn can_be_sized(element: &RetainedElement) -> Option<bool> {
         ),
         _ => None,
     }
+}
+
+/// The scope of the query container `element` is for what is built below it, if its `style` declares one. `inherited` is
+/// the context of its parent.
+pub(crate) fn query_container(
+    containers: &ContainerStore,
+    inherited: &crate::renderer::Inherited,
+    element: &RetainedElement,
+    style: Option<&StyleDesc>,
+) -> Option<Arc<ContainerScope>> {
+    let (declaration, sized) = (style.and_then(declared)?, can_be_sized(element)?);
+    let parent_lengths = inherited.lengths;
+    let custom = inherited.custom.clone();
+    let above = inherited.containers.clone();
+    Some(Arc::new(if sized {
+        ContainerScope::new(element.id, declaration, containers.get(element.id), parent_lengths, custom, above)
+    } else {
+        ContainerScope::without_size(element.id, declaration, parent_lengths, custom, above)
+    }))
 }
 
 // ── Rules ─────────────────────────────────────────────────────────────────
@@ -378,42 +414,70 @@ pub(crate) struct Size {
 /// What the last layout produced for each container, by element id. Shared by the
 /// view, which reads it while it builds, and the prepaint listeners, which write it.
 #[derive(Clone, Default)]
-pub(crate) struct ContainerStore(Rc<RefCell<rustc_hash::FxHashMap<u64, Size>>>);
+pub(crate) struct ContainerStore(Rc<RefCell<Sizes>>);
+
+#[derive(Default)]
+struct Sizes {
+    known: rustc_hash::FxHashMap<u64, (ContainerType, Size)>,
+    /// The containers whose size layout changed (or gave for the first time) since a frame took them.
+    resized: Vec<u64>,
+}
 
 impl ContainerStore {
     pub(crate) fn get(&self, id: u64) -> Option<Size> {
-        self.0.borrow().get(&id).copied()
+        self.0.borrow().known.get(&id).map(|(_, size)| *size)
     }
 
     /// What the size of container `id` adds to the key of the element, which builds the scope
     /// its children are in from it.
     pub(crate) fn key(&self, id: u64) -> u64 {
         let mut fp = crate::retain::Fingerprint::new();
-        match self.get(id) {
-            Some(size) => {
-                fp.f64(size.width);
-                fp.f64(size.height);
-            }
+        match self.0.borrow().known.get(&id) {
+            Some((kind, size)) => kind.fingerprint_size(&mut fp, *size),
             None => fp.word(u64::MAX),
         }
         fp.finish()
     }
 
-    fn record(&self, id: u64, size: Size) {
-        self.0.borrow_mut().insert(id, size);
+    /// Only the axes `kind` contains count as a change: the other axis follows the content, which
+    /// no query or `cq` unit of this container reads, so a rebuild for it would find nothing different.
+    fn record(&self, id: u64, kind: ContainerType, size: Size) {
+        let mut sizes = self.0.borrow_mut();
+        let changed = match sizes.known.insert(id, (kind, size)) {
+            Some((before, was)) => before != kind || !kind.same_contained(was, size),
+            None => true,
+        };
+        if changed && !sizes.resized.contains(&id) {
+            sizes.resized.push(id);
+        }
+    }
+
+    /// The containers `key` says another size for than the frame before built them with, which that frame
+    /// found in the layout after it: a source of the next frame, like a measurement. The key of a container
+    /// and of what it holds is made of that size, and a root that holds them is replayed by a frame that finds
+    /// no source, with the keys of its elements moved under it: a build of the same page (the verifier's reference)
+    /// then makes other roots of them than the replay holds.
+    pub(crate) fn peek_resized(&self) -> Vec<u64> {
+        self.0.borrow().resized.clone()
+    }
+
+    /// [`Self::peek_resized`], for the frame that is built.
+    pub(crate) fn take_resized(&self) -> Vec<u64> {
+        std::mem::take(&mut self.0.borrow_mut().resized)
     }
 
     /// Drops the containers `keep` no longer names.
     pub(crate) fn retain(&self, mut keep: impl FnMut(u64) -> bool) {
         let mut sizes = self.0.borrow_mut();
-        if !sizes.is_empty() {
-            sizes.retain(|id, _| keep(*id));
+        if !sizes.known.is_empty() {
+            sizes.known.retain(|id, _| keep(*id));
+            sizes.resized.retain(|id| keep(*id));
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn set(&self, id: u64, width: f64, height: f64) {
-        self.record(id, Size { width, height });
+    pub(crate) fn set(&self, id: u64, kind: ContainerType, width: f64, height: f64) {
+        self.record(id, kind, Size { width, height });
     }
 }
 
@@ -457,10 +521,7 @@ impl ContainerScope {
             }
             fp.word(u64::MAX);
             match container.size {
-                Some(size) => {
-                    fp.f64(size.width);
-                    fp.f64(size.height);
-                }
+                Some(size) => container.kind.fingerprint_size(fp, size),
                 None => fp.word(u64::MAX),
             }
             fp.bits(&[container.sized]);
@@ -719,7 +780,7 @@ pub(crate) fn contain<E: gpui::InteractiveElement + gpui::Styled>(
     element = contain_size(element, scope.kind);
     element.on_prepainted_layout(move |bounds, layout_id, window, _| {
         let observed = content_box(bounds, layout_id, window);
-        store.record(scope.id, observed);
+        store.record(scope.id, scope.kind, observed);
         if scope.assumption_failed(observed) {
             window.request_redraw_before_present();
         }
@@ -979,5 +1040,36 @@ mod tests {
         let folded = fold(&own, &chain_of(None)).unwrap();
         assert_eq!(folded.color.as_deref(), Some("#000001"), "with no container at all the parent still answers");
         assert_eq!(folded.opacity, None, "and a size feature has no container");
+    }
+
+    #[test]
+    fn a_size_that_layout_gives_or_changes_is_taken_once_by_the_next_frame() {
+        let store = ContainerStore::default();
+        store.set(1, ContainerType::Size, 10.0, 20.0);
+        store.set(1, ContainerType::Size, 10.0, 20.0);
+        store.set(2, ContainerType::Size, 5.0, 5.0);
+        assert_eq!(store.peek_resized(), vec![1, 2], "the first size, once");
+        assert_eq!(store.take_resized(), vec![1, 2]);
+        assert!(store.take_resized().is_empty());
+        store.set(1, ContainerType::Size, 10.0, 20.0);
+        assert!(store.peek_resized().is_empty(), "the same size is no change");
+        store.set(1, ContainerType::Size, 11.0, 20.0);
+        assert_eq!(store.take_resized(), vec![1]);
+        store.set(1, ContainerType::Size, 11.0, 30.0);
+        assert_eq!(store.take_resized(), vec![1], "a size container is a source for its height");
+    }
+
+    #[test]
+    fn an_inline_size_container_is_no_source_for_its_height() {
+        let store = ContainerStore::default();
+        store.set(1, ContainerType::InlineSize, 10.0, 20.0);
+        assert_eq!(store.take_resized(), vec![1]);
+        let key = store.key(1);
+        store.set(1, ContainerType::InlineSize, 10.0, 90.0);
+        assert!(store.peek_resized().is_empty(), "content that grows in height is no resize of it");
+        assert_eq!(store.key(1), key, "and no other key for what it holds");
+        store.set(1, ContainerType::InlineSize, 12.0, 90.0);
+        assert_eq!(store.take_resized(), vec![1]);
+        assert_ne!(store.key(1), key);
     }
 }

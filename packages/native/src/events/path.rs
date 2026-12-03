@@ -30,6 +30,7 @@ fn capture_twin(event_type: &str) -> Option<&'static str> {
         "mouseleave" => Some("mouseleaveCapture"),
         "pointerenter" => Some("pointerenterCapture"),
         "pointerleave" => Some("pointerleaveCapture"),
+        "scroll" => Some("scrollCapture"),
         _ => None,
     }
 }

@@ -10,7 +10,7 @@
 //! a sign.
 
 use super::Exclusion;
-use crate::retained_tree::RetainedElement;
+use crate::retained_tree::{RetainedElement, RetainedTree};
 use crate::style::StyleDesc;
 
 /// A set of [`Exclusion`]s.
@@ -74,12 +74,12 @@ impl Exclusion {
     /// Where the build decides from a style that motion or a focus variant folded (`position`, `lays_out_unstably`: a
     /// natural width a motion asks for), this reads the style the element declares. A scroller is only excluded where the
     /// build has a scroll handle for it, which is a host element that is not `display: contents`.
-    pub(crate) fn declared(element: &RetainedElement) -> Option<Self> {
-        Self::declared_in(element, element.style.as_deref()).first()
+    pub(crate) fn declared(tree: &RetainedTree, element: &RetainedElement) -> Option<Self> {
+        Self::declared_in(tree, element, element.style.as_deref()).first()
     }
 
     /// [`Exclusion::declared`] for all of them, and for the style the element is built in.
-    pub(crate) fn declared_in(element: &RetainedElement, style: Option<&StyleDesc>) -> Reasons {
+    pub(crate) fn declared_in(tree: &RetainedTree, element: &RetainedElement, style: Option<&StyleDesc>) -> Reasons {
         let mut reasons = Reasons::default();
         let props = element.custom_props();
         if props.contains_key("highlight") {
@@ -108,11 +108,18 @@ impl Exclusion {
             reasons.insert(Self::UnstableLayout);
         }
         if host && !contents {
-            let axes = crate::scroll::Axes::of(style);
+            // The root and the body are built with the overflow that the document scrolls by (`viewport`), not their own: a
+            // style the build rewrote for that already says it, and one that is the declared style is rewritten here.
+            let own = crate::scroll::Axes::of(style);
+            let axes = if element.style.as_deref().is_some_and(|declared| std::ptr::eq(declared, style)) {
+                crate::viewport::declared_axes(tree, element, own)
+            } else {
+                own
+            };
             if axes.scrolls_for_user() {
                 reasons.insert(Self::Scroller);
             }
-            if axes.scrolls() && element.events().contains("scroll") {
+            if axes.scrolls() && tree.scroll_reporting().wants(tree, element) {
                 reasons.insert(Self::PaintReporter);
             }
         }
@@ -130,7 +137,7 @@ impl super::Retain {
     /// Compared on the style the element was built in, so a motion or a focus variant that folds a style does not count. The
     /// reasons that need what a build makes (a custom element, an `<svg>`) are not compared, and a
     /// virtual list's `onVisibleRange` reporter is not declared.
-    pub(crate) fn check_declared(&mut self, element: &RetainedElement, style: Option<&StyleDesc>) {
+    pub(crate) fn check_declared(&mut self, tree: &RetainedTree, element: &RetainedElement, style: Option<&StyleDesc>) {
         if !self.declared_guard {
             return;
         }
@@ -141,7 +148,7 @@ impl super::Retain {
         if element.element_type == "virtual-list" {
             built.remove(Exclusion::PaintReporter);
         }
-        let declared = Exclusion::declared_in(element, style).covered();
+        let declared = Exclusion::declared_in(tree, element, style).covered();
         if built != declared {
             crate::perf_counters::declared_mismatch();
             eprintln!("[retain] element {} was excluded for {built:?} and is declared to be for {declared:?}", element.id);
