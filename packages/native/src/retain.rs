@@ -454,6 +454,10 @@ struct Record {
     holes: u64,
     /// Elements in the subtree.
     size: u32,
+    /// The element is a root that a hover or a virtual row makes and a patch repaints, registered as one (`Node::hover_root`).
+    hover_root: bool,
+    /// The element held such a root below it and is the spine of it when a scroller records it to move (`Retain::spine_of_hover_roots`).
+    spine_over_hover: bool,
     /// The element is a patch root: something in it declares a hover that only
     /// paints (`Node::patch_root`), it is small enough to be a unit, lifts nothing out of it, and nothing
     /// runs on it. A scroller in it is no reason: its offset is a source, and a tick that finds it
@@ -738,6 +742,14 @@ struct Node {
     costly: bool,
     /// See [`Entry::patch_root`].
     patch_root: bool,
+    /// A hover or a virtual row makes the element a patch root (not a quiet window), and it was entered as the root that a patch repaints
+    /// (`Retain::begin_patch_root`): what [`Self::hover_root`] is judged from once it is built.
+    hover_candidate: bool,
+    /// The element is registered as a patch root that a hover or a virtual row made (`Recording::patch_root`), built or skipped.
+    hover_root: bool,
+    /// The element paints a clip of its own (`overflow` other than `visible` on an axis), which a scroll patch cannot move what is
+    /// under it through (`NotRelocatable.nested`).
+    clips: bool,
     /// The element was entered as a candidate patch anchor (`Retain::begin_anchor`).
     anchor: bool,
     /// The element is a candidate box root, see [`Entry::box_root`], and nothing above it is one.
@@ -809,6 +821,13 @@ impl Node {
     /// Whether a loop that only ends with the element runs on it (`Dynamic::RUNS_ON`).
     fn runs_on(&self) -> bool {
         self.vol.dynamic & Dynamic::RUNS_ON != 0
+    }
+
+    /// Whether the element paints a layer of its own that a scroll patch cannot move what is in it through: a clip (`NotRelocatable.nested`), a lift
+    /// into a stacking context (an effect, a transform, a position) or a context it forms (`NotRelocatable.layered`, `unrooted`). A box that
+    /// paints none is part of the flow of its scroller, which the translate moves as it moves a plain box.
+    fn layered(&self) -> bool {
+        self.clips || self.lift_z.is_some() || self.forms_context
     }
 
     /// Whether the element lifts itself and carries the relevance watch, or has one below it. A replay that
@@ -977,6 +996,9 @@ struct Below {
     /// Something below has more than a transition that only paints running on it ([`runs_a_paint_transition`]): a root that a
     /// patch repaints holds the transitions a hover or a commit starts in it, and nothing else that runs.
     busy: bool,
+    /// Something below is a patch root that a hover or a virtual row made, in boxes that are no clip, context or lift of their own: the
+    /// boxes between it and here are the spine of it if a scroller records them to move ([`Retain::spine_of_hover_roots`]).
+    hover_roots: bool,
     digest: u64,
     size: u32,
 }
@@ -3040,6 +3062,7 @@ impl Retain {
         }
         let enter = EnterKey(node.enter);
         self.patch_root_unit = Some(at);
+        self.nodes[at as usize].hover_candidate = !self.quiet_only_roots.contains(&self.nodes[at as usize].id);
         // A pass that only lays out builds the root as the frames do, but is no frame to patch.
         (!self.layout_only).then_some(enter)
     }
@@ -3777,6 +3800,9 @@ impl Retain {
             scroller: entry.scroller,
             costly: false,
             patch_root: entry.patch_root,
+            hover_candidate: false,
+            hover_root: false,
+            clips: false,
             anchor: false,
             box_root: false,
             box_candidate: false,
@@ -3880,6 +3906,21 @@ impl Retain {
         None
     }
 
+    /// Whether the element, which holds a patch root that a hover or a virtual row made (`own.hover_roots`), is the spine of it and not a root
+    /// itself. A scroller records a box that fits to be moved (with overscan), and gpui records no root inside a recording that is moved
+    /// ("a relocation does not nest"): the patch root would register no unit, and its hover would build the whole frame
+    /// (`Hover.UnknownUnit`). The box is built and the roots in it are the roots the scroller moves, as for a box too big to move. Only for
+    /// a box that paints no layer of its own ([`Node::layered`]): spine is a box the translate moves with its siblings, and a clip or a context
+    /// would hold the translate (`NotRelocatable.nested`, `layered`), so such a box stays the root it is and the hover declines as before.
+    fn spine_of_hover_roots(&self, node: &Node, own: &Below, blocks_move: bool) -> bool {
+        own.hover_roots
+            && !blocks_move
+            && !own.animated
+            && !node.runs_on()
+            && !node.layered()
+            && node.scroller.is_some_and(|scroller| scroller.fits(node.id) != Some(false))
+    }
+
     /// Whether a move of the element by its scroller is not a reason to build it: it is recorded
     /// to be moved, and frames are not resting from planning on it.
     fn relocates(&self, node: &Node, record: Option<&Record>) -> bool {
@@ -3925,6 +3966,7 @@ impl Retain {
             || (node.scroller.is_some_and(|scroller| scroller.too_big(node.id))
                 && !self.records.get(&node.id).is_some_and(|record| record.patch_root || record.box_root))
             || (node.moved && !self.relocates(node, self.records.get(&node.id)))
+            || self.records.get(&node.id).is_some_and(|record| record.spine_over_hover && node.scroller.is_some_and(|scroller| scroller.fits(node.id) != Some(false)))
         {
             return Err(Kept::Moved);
         }
@@ -4064,6 +4106,9 @@ impl Retain {
         if !(patch_root || box_root) && node.scroller.is_some_and(|scroller| scroller.too_big(node.id)) {
             return None;
         }
+        if self.spine_of_hover_roots(node, own, blocks_move) {
+            return None;
+        }
         let animated = own.animated || node.runs_on();
         let overscan = node
             .scroller
@@ -4156,6 +4201,12 @@ impl Retain {
         own.digest = digest;
         own.size = size;
         self.below[at] = own;
+        let hover_root = match (&node.skipped, self.records.get(&node.id)) {
+            (Some(_), Some(record)) => record.hover_root,
+            _ => node.hover_candidate && self.recording_as(at, node.box_root, false).is_some_and(|recording| recording.patch_root),
+        };
+        self.nodes[at].hover_root = hover_root;
+        let node = &self.nodes[at];
         if node.parent == NO_PARENT {
             return;
         }
@@ -4165,6 +4216,7 @@ impl Retain {
         parent.lifted_roots |= lifted_root || (!node.forms_context && own.lifted_roots);
         parent.changed_below |= own.changed.is_some() || own.changed_below;
         parent.lifts |= escapes;
+        parent.hover_roots |= hover_root || (own.hover_roots && !node.layered());
         parent.watched |= watches;
         if node.lift_z.is_some() {
             parent.holes = parent.holes.rotate_left(7) ^ token;
@@ -4482,6 +4534,13 @@ impl Retain {
         }
     }
 
+    /// Whether the element clips what is in it: `overflow` other than `visible` on an axis, which gpui paints under a content mask of its own.
+    pub(crate) fn clips(&mut self, clips: bool) {
+        if let Some(node) = self.top() {
+            node.clips = clips;
+        }
+    }
+
     /// Whether an animation of the element's opacity or transform is current in this build.
     pub(crate) fn lift_run(&mut self, runs: bool) {
         if let Some(node) = self.top() {
@@ -4657,10 +4716,12 @@ impl Retain {
                 && !rootable
                 && node.skipped.is_none()
                 && node.scroller.is_some_and(|scroller| scroller.too_big(node.id));
-            let oversized = clean && too_big;
+            // A box that is the spine of the patch roots it holds is not a root either, though it is small enough to move.
+            let spine_of_roots = eligible && node.skipped.is_none() && self.spine_of_hover_roots(node, &own, blocks_move);
+            let oversized = clean && (too_big || spine_of_roots);
             // What a scroller that only appeared moves is not a loss: the frame after it finds the rows still.
             let carried = (node.moved || self.moved[at]) && self.deltas.scrolling && !relocates;
-            candidates |= node.skipped.is_some() || (eligible && self.worth(own.size, node.costly) && !carried && !too_big);
+            candidates |= node.skipped.is_some() || (eligible && self.worth(own.size, node.costly) && !carried && !too_big && !spine_of_roots);
 
             let slot = if parent.is_some_and(|parent| self.retained[parent]) {
                 self.retained[at] = true;
@@ -4753,6 +4814,8 @@ impl Retain {
                     watches: node.watches_relevance || own.watched,
                     holes,
                     size: own.size,
+                    hover_root: node.hover_root,
+                    spine_over_hover: own.hover_roots && !node.layered() && !blocks_move && !own.animated && !node.runs_on(),
                     patch_root: node.patch_root
                         && eligible
                         && !node.hands_lifts_out(&own)
@@ -7281,6 +7344,54 @@ mod tests {
         page.scrolls[&1].set_offset(gpui::point(gpui::px(0.0), gpui::px(-40.0)));
         page.edit(1);
         assert!(page_in(&mut page, false, Some(scroller)).is_none(), "built where the scroller moved it");
+    }
+
+    /// The skip a few frames of `1 > 2 > (3, 4)` leave of 2, in `scroller`, when 3 is a patch root that a hover makes and 2 is built as
+    /// `layer` says: whether 2 clips, forms a stacking context or lifts itself, or paints no layer of its own.
+    fn skip_of_box_over_hover_root(layer: &str, scroller: Option<Scroller>) -> Option<Skip> {
+        let mut page = Units::new();
+        page.patch_roots.insert(3);
+        let mut skip = None;
+        for _ in 0..3 {
+            page.edit(1);
+            page.frame(&[], false, |page| {
+                page.element(1, None, |page| {
+                    skip = page.enter_in(2, scroller);
+                    if skip.is_none() {
+                        match layer {
+                            "clip" => {
+                                page.retain.stacking(|| (None, false));
+                                page.retain.clips(true);
+                            }
+                            "context" => page.retain.stacking(|| (None, true)),
+                            "lift" => page.retain.stacking(|| (Some(0), false)),
+                            _ => page.retain.stacking(|| (None, false)),
+                        }
+                        page.patch_root(3, |_| {});
+                        page.leaf(4);
+                        page.retain.exit();
+                    }
+                });
+            });
+        }
+        skip
+    }
+
+    #[test]
+    fn a_box_of_a_scroller_that_holds_a_hover_patch_root_is_its_spine_unless_it_paints_a_layer_of_its_own() {
+        let window = gpui::WindowId::from(9);
+        let scroller = Scroller { window, viewport: gpui::size(gpui::px(800.0), gpui::px(600.0)), overscan: gpui::px(1800.0), div: true, key: 0 };
+        crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 100.0));
+        // gpui records no root in a recording that a scroller moves, so a plain box around the patch root is built, and the root is the one that moves.
+        assert!(skip_of_box_over_hover_root("none", Some(scroller)).is_none(), "the spine of the patch root is built");
+        for layer in ["clip", "context", "lift"] {
+            assert!(skip_of_box_over_hover_root(layer, Some(scroller)).is_some(), "a box that paints a {layer} stays the root it is");
+        }
+        // Where no scroller moves it, a root can hold roots.
+        assert!(skip_of_box_over_hover_root("none", None).is_some());
+        // Too big to be moved it is the spine as any plain box is, and where it is a root that moves it is not built.
+        crate::automation::set_bounds(window, 2, crate::automation::ElementBounds::plain(0.0, 0.0, 100.0, 5000.0));
+        assert!(skip_of_box_over_hover_root("none", Some(scroller)).is_none());
     }
 
     /// A frame of the page in which 3, inside the root 2 of the scroller, runs a loop that paints, and `culled` says whether

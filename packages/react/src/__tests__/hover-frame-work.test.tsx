@@ -154,6 +154,8 @@ async function mountSidebar(props: { cards: number; place: Place; ghost: boolean
 }
 
 const MOVES = 6
+const SPINE = 4
+const SPINE_KEYS = ["elementsBuilt", "prepainted", "painted"]
 
 async function hoverFrames(props, a11y: boolean) {
   const page = await mountSidebar(props, a11y)
@@ -189,7 +191,9 @@ describeNative("a hover frame on a page with unchanged content that is not shown
         if (place === "below") {
           // The cards are one box of the document that scrolls, too tall for it to move: a root that is replayed in place, as the cards of a
           // scroller are. The full page builds and paints what the empty one does less its main area, which is too small to be a root.
-          for (const key of WORK_KEYS) expect(full[move][key], `move ${move}: ${key}`).toBeLessThanOrEqual(empty[move][key])
+          // The page and the sidebar that hold the rows are the spine of them while the document scrolls (`Retain::spine_of_hover_roots`): a few
+          // elements more are built and painted, and nothing else.
+          for (const key of WORK_KEYS) expect(full[move][key], `move ${move}: ${key}`).toBeLessThanOrEqual(empty[move][key] + (SPINE_KEYS.includes(key) ? SPINE : 0))
           continue
         }
         expect(anchored(full[move]), `move ${move}`).toEqual(anchored(empty[move]))

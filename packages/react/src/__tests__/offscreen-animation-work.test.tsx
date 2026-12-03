@@ -90,6 +90,22 @@ function work(renderer, change: () => void): Work {
 
 const pick = (done: Work) => Object.fromEntries(WORK_KEYS.map((key) => [key, done[key]]))
 
+/**
+ * The boxes of a document that scrolls (or whose scroller moves its roots) that hold a root the frame builds again are the spine of it and are
+ * built and painted by every frame (`Retain::spine_of_hover_roots`: the page, the shell, the sidebar), and the scroller of cards that is
+ * an anchor is a retained root more. That is at most this many of each; any other work of the page with the cards is that of the page without.
+ */
+const SPINE = 4
+const SPINE_KEYS = ["elementsBuilt", "prepainted", "painted", "builds"]
+
+/** The work of `full` is the work of `empty`, and at most `SPINE` more elements built, painted and recorded for the spine. */
+function expectWorkOf(full: Work, empty: Work, message: string) {
+  const own = (done: Work, keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, done[key]]))
+  const others = WORK_KEYS.filter((key) => !SPINE_KEYS.includes(key))
+  expect(own(full, others), message).toEqual(own(empty, others))
+  for (const key of SPINE_KEYS) expect(full[key], `${message}: ${key}`).toBeLessThanOrEqual(empty[key] + SPINE)
+}
+
 async function settle(renderer, frames = 20) {
   for (let frame = 0; frame < frames; frame++) {
     renderer.flush()
@@ -251,7 +267,7 @@ describeNative("a frame on a page with animations nobody sees", { timeout: TIMEO
       const empty = await frames({ cards: 0, kind, place }, tick)
       const full = await frames({ cards: 200, kind, place }, tick)
       if (verifying) return
-      for (let frame = 0; frame < TICKS; frame++) expect(pick(full[frame]), `tick ${frame}`).toEqual(pick(empty[frame]))
+      for (let frame = 0; frame < TICKS; frame++) expectWorkOf(full[frame], empty[frame], `tick ${frame}`)
       console.info(
         `[offscreen-animation-work] tick, ${name}: replays ${mean(empty, "replays")} -> ${mean(full, "replays")}, ` +
           `built ${mean(empty, "elementsBuilt")} -> ${mean(full, "elementsBuilt")}, ` +
@@ -282,7 +298,7 @@ describeNative("a frame on a page with animations nobody sees", { timeout: TIMEO
       const empty = await hover(0)
       const full = await hover(200)
       if (verifying) return
-      for (let frame = 0; frame < TICKS; frame++) expect(pick(full[frame]), `hover ${frame}`).toEqual(pick(empty[frame]))
+      for (let frame = 0; frame < TICKS; frame++) expectWorkOf(full[frame], empty[frame], `hover ${frame}`)
     })
   }
 

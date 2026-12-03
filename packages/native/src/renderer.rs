@@ -12767,6 +12767,7 @@ fn build_element_unpumped(
                     .is_some_and(|style| crate::layout::stacking::creates_context(&resolved, style.flex_or_grid_item)),
         )
     });
+    ctx.retain.clips(resolved.overflow.x != crate::scroll::Overflow::Visible || resolved.overflow.y != crate::scroll::Overflow::Visible);
     // The table this is a part of reads these to share the edges of its grid, and it was built first.
     crate::layout::collapsed_build::record_part(ctx, element, focus_folded.as_deref());
     // After the fold above: a group is its descendants' to follow, so the
