@@ -2339,7 +2339,10 @@ impl RetainedTree {
         // A patch repaints the element it names, and the canvas is painted by the other of `<html>` and `<body>`.
         let strict = old_for_patch.filter(|_| !crate::viewport::takes_part(self, id)).is_some_and(|old| {
             let new = self.elements.get(&id).and_then(|element| element.style.clone());
-            new.is_some_and(|new| self.styles.restyles.of_two(&old, &new, crate::events::hover_paint::restyle_paints_of))
+            new.is_some_and(|new| {
+                self.styles.restyles.of_two(&old, &new, crate::events::hover_paint::restyle_paints_of)
+                    && !crate::events::hover_paint::restyle_changes_collapsed_borders(self, id, &old, &new)
+            })
         });
         StyleChange {
             changed: true,

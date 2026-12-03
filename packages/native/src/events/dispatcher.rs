@@ -32,6 +32,7 @@ use std::path::PathBuf;
 use gpui::{Bounds, Pixels, WindowId};
 
 use crate::element_tree::{DroppedFile, EventModifiers, EventPayload};
+use crate::events::state_styles::PointerStates;
 use crate::retained_tree::RetainedTree;
 use crate::style::StyleDesc;
 
@@ -911,8 +912,11 @@ impl HoverChange {
             let mut restyles = false;
             if style.hover.is_some() {
                 restyles = true;
+                let hovered = PointerStates { hovered: true, ..Default::default() };
                 // `<html>` paints the background of `<body>`: a patch of the one would leave the other as it was.
-                paints_only &= !crate::viewport::takes_part(tree, *id) && hover_paint::hover_paints_only(tree, *id, style);
+                paints_only &= !crate::viewport::takes_part(tree, *id)
+                    && hover_paint::hover_paints_only(tree, *id, style)
+                    && !hover_paint::hover_restyles_collapsed_borders(tree, *id, style, hovered);
             }
 
             // A group's followers restyle with it, and a group is a frame built whole.
@@ -929,7 +933,10 @@ impl HoverChange {
                 continue;
             };
             if style.has_hover.is_some() {
-                paints_only &= !crate::viewport::takes_part(tree, id) && hover_paint::has_hover_paints_only(tree, id, style);
+                let has_hovered = PointerStates { has_hovered: true, ..Default::default() };
+                paints_only &= !crate::viewport::takes_part(tree, id)
+                    && hover_paint::has_hover_paints_only(tree, id, style)
+                    && !hover_paint::hover_restyles_collapsed_borders(tree, id, style, has_hovered);
                 restyled.push(id);
             }
         }

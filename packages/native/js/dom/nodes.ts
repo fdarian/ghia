@@ -128,6 +128,7 @@ function illegalConstructor(): never {
  * The document of a node that no window owns: the global `document`, the first window's. `ownerOf`
  * answers for any other node, from the window of its root or the document that made it.
  */
+// Read through `shared.state`, never directly: a second copy of this module registers into the first copy's slot.
 const documentState: {
   document: DocumentClass | null
   ownerOf: ((node: Node) => DocumentClass) | null
@@ -153,14 +154,14 @@ function orderOfTree(top: Node): number {
 
 /** @internal The global `document` (the first window's); throws before the runtime created it. */
 export function runtimeDocument(): Document {
-  const document = documentState.document
+  const document = shared.state.document
   if (document === null) throw new Error("The document has not been created yet")
   return document
 }
 
 /** @internal The document that made `node` or adopted it, for a node that no window's tree holds: `undefined` for a node nothing claimed. */
 export function makerDocumentOf(node: Node): Document | undefined {
-  return documentState.makers.get(node)
+  return shared.state.makers.get(node)
 }
 
 /**
@@ -168,7 +169,7 @@ export function makerDocumentOf(node: Node): Document | undefined {
  * holds: a node `document.createElement` made, or one `adoptNode` or an insertion adopted.
  */
 export function adoptSubtree(node: Node, document: Document): void {
-  documentState.makers.set(node, document as DocumentClass)
+  shared.state.makers.set(node, document as DocumentClass)
   for (const child of node[DOM_BINDING]().children) adoptSubtree(child, document)
 }
 
@@ -177,7 +178,7 @@ export function adoptSubtree(node: Node, document: Document): void {
  * factory made it, else the global `document`.
  */
 export function ownerDocumentOf(node: Node): Document {
-  const ownerOf = documentState.ownerOf
+  const ownerOf = shared.state.ownerOf
   if (ownerOf === null) throw new Error("The document has not been created yet")
   return ownerOf(node)
 }
@@ -317,7 +318,7 @@ abstract class NodeClass {
   /** The document for a mounted node, else the top of the tree it is in. */
   getRootNode(): Node {
     if (this.nodeType === DOCUMENT_NODE) return this as unknown as Node
-    if (this[DOM_BINDING]().connected && documentState.ownerOf !== null) return documentState.ownerOf(this as unknown as Node)
+    if (this[DOM_BINDING]().connected && shared.state.ownerOf !== null) return shared.state.ownerOf(this as unknown as Node)
     let top = this as unknown as Node
     for (let parent = top.parentNode; parent !== null; parent = top.parentNode) top = parent
     return top

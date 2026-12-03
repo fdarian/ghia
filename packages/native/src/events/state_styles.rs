@@ -542,6 +542,12 @@ pub(crate) fn overlay(base: &StyleDesc, over: &StyleDesc) -> StyleDesc {
 /// painting: the style holds the text. A transform property with a `var()` is valid until the
 /// element's custom properties substitute it.
 pub(crate) fn without_invalid_values(over: &StyleDesc) -> Cow<'_, StyleDesc> {
+    // The root context's colour is no colour of the element being built, which this runs inside of: a `currentColor` here is no
+    // read of what is above it. What wins is resolved, and read, when the element is painted.
+    crate::color::unread(|| without_invalid_values_unmuted(over))
+}
+
+fn without_invalid_values_unmuted(over: &StyleDesc) -> Cow<'_, StyleDesc> {
     let colors = ColorContext::root(Scheme::Light);
     let lengths = LengthContext::initial(0.0, 0.0);
     let mut cleaned: Option<StyleDesc> = None;
@@ -581,7 +587,7 @@ pub(crate) fn without_invalid_values(over: &StyleDesc) -> Cow<'_, StyleDesc> {
         mask_border_outset: |value| mask_border::is_valid_outset(value, &lengths),
         mask_border_repeat: |value| mask_border::is_valid_repeat(value),
         mask_border_mode: |value| mask_border::is_valid_mode(value),
-        background_color: |value| colors.resolve(value).is_some(),
+        background_color: |value| colors.is_valid(value),
         background_image: |value| background::is_valid_image_list::<Background>(value, &colors, &lengths),
         background_size: |value| background::is_valid_list::<Background>(Property::Size, value, &lengths),
         background_position: |value| background::is_valid_list::<Background>(Property::Position, value, &lengths),
@@ -604,7 +610,7 @@ pub(crate) fn without_invalid_values(over: &StyleDesc) -> Cow<'_, StyleDesc> {
         let valid = match value {
             // A plain colour, or the shorthand with layers.
             BackgroundValue::Color(text) => {
-                colors.resolve(text).is_some() || background::is_valid_shorthand::<Background>(text, &colors, &lengths)
+                colors.is_valid(text) || background::is_valid_shorthand::<Background>(text, &colors, &lengths)
             }
             BackgroundValue::Gradient(_) => value.resolve(&colors).is_some(),
         };
@@ -725,6 +731,22 @@ mod tests {
                 "active": { "backgroundColor": "#333333", "opacity": 0.5 }
             }"##,
         )
+    }
+
+    #[test]
+    fn asking_whether_a_style_is_valid_reads_no_colour_of_the_element_being_built() {
+        let page = crate::color::reads::open();
+        for json in [
+            r#"{"borderColor":"currentColor"}"#,
+            r#"{"border":"1px solid currentColor"}"#,
+            r#"{"backgroundColor":"currentColor"}"#,
+            r#"{"background":"color-mix(in srgb, currentColor, red)"}"#,
+            r#"{"backgroundImage":"linear-gradient(currentColor, red)"}"#,
+            r#"{"filter":"drop-shadow(1px 1px currentColor)"}"#,
+        ] {
+            assert!(matches!(without_invalid_values(&style(json)), Cow::Borrowed(_)), "{json} is valid");
+        }
+        assert!(!page.close());
     }
 
     #[test]

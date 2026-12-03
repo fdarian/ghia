@@ -383,6 +383,26 @@ describe.skipIf(!hasNativeTestRenderer)("Solid reports an error thrown while a f
     app.renderer.flush()
     expect(app.renderer.getRetainedElementCount()).toBe(0)
   })
+
+  it("releases the window listeners that follow a step that threw while the root detaches", () => {
+    const renderer = new TestRenderer({})
+    const root = createRoot(renderer)
+    root.render(() => <div>content</div>)
+    const setWindowKeyEvents = renderer.setWindowKeyEvents.bind(renderer)
+    renderer.setWindowKeyEvents = (enabled, ...rest) => {
+      if (!enabled) throw new Error("refused")
+      return setWindowKeyEvents(enabled, ...rest)
+    }
+    const appearance = vi.spyOn(renderer, "setWindowAppearanceChange")
+
+    expect(() => root.unmount()).toThrow("refused")
+    expect(appearance).toHaveBeenCalledWith(false, expect.any(Number))
+    // The binding was released: the window takes a root again.
+    renderer.setWindowKeyEvents = setWindowKeyEvents
+    const next = createRoot(renderer)
+    next.unmount()
+    renderer.dispose()
+  })
 })
 
 describe.skipIf(!hasNativeTestRenderer)("Solid keeps tearing down after a throw", () => {

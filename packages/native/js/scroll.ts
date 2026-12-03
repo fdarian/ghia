@@ -201,16 +201,16 @@ export function defineScrollMembers<This extends object>(
   target: object,
   bind: (self: This) => { renderer: NativeRenderer | undefined; id: number }
 ): void {
+  /** `undefined` for an element in no window (made by code and not placed, or released with its root): it has no scroll position and nothing to scroll, as a detached element in a browser. */
   const resolve = (self: This) => {
     const bound = bind(self)
-    if (!bound.renderer) throw new Error("This element is not attached to a renderer")
-    return { renderer: bound.renderer, id: bound.id }
+    return bound.renderer ? { renderer: bound.renderer, id: bound.id } : undefined
   }
   const metric = (field: keyof ScrollMetrics) => ({
     configurable: true,
     get(this: This) {
       const bound = resolve(this)
-      return readScrollMetrics(bound.renderer, bound.id)[field]
+      return bound === undefined ? 0 : readScrollMetrics(bound.renderer, bound.id)[field]
     },
   })
   Object.defineProperties(target, {
@@ -219,13 +219,14 @@ export function defineScrollMembers<This extends object>(
       writable: true,
       value(this: This) {
         const bound = resolve(this)
-        return readScrollOffset(bound.renderer, bound.id)
+        return bound === undefined ? null : readScrollOffset(bound.renderer, bound.id)
       },
     },
     scrollTop: {
       ...metric("scrollTop"),
       set(this: This, top: number) {
         const bound = resolve(this)
+        if (bound === undefined) return
         scrollTo(bound.renderer, bound.id, { top: finiteOffset(top), behavior: "instant" }, false)
       },
     },
@@ -233,6 +234,7 @@ export function defineScrollMembers<This extends object>(
       ...metric("scrollLeft"),
       set(this: This, left: number) {
         const bound = resolve(this)
+        if (bound === undefined) return
         scrollTo(bound.renderer, bound.id, { left: finiteOffset(left), behavior: "instant" }, false)
       },
     },
@@ -245,6 +247,7 @@ export function defineScrollMembers<This extends object>(
       writable: true,
       value(this: This, xOrOptions?: number | ScrollToOptions, y?: number) {
         const bound = resolve(this)
+        if (bound === undefined) return
         scrollTo(bound.renderer, bound.id, scrollToOptions(xOrOptions, y), false)
       },
     },
@@ -253,6 +256,7 @@ export function defineScrollMembers<This extends object>(
       writable: true,
       value(this: This, xOrOptions?: number | ScrollToOptions, y?: number) {
         const bound = resolve(this)
+        if (bound === undefined) return
         scrollTo(bound.renderer, bound.id, scrollToOptions(xOrOptions, y), true)
       },
     },
@@ -261,6 +265,7 @@ export function defineScrollMembers<This extends object>(
       writable: true,
       value(this: This, arg?: boolean | ScrollIntoViewOptions) {
         const bound = resolve(this)
+        if (bound === undefined) return
         if (!bound.renderer.scrollIntoView) throw new Error("This renderer cannot scroll")
         const options = intoViewOptions(arg)
         flushPendingMutations(bound.renderer)

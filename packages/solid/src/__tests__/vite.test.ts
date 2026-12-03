@@ -248,6 +248,17 @@ describe("solid() under ghia build", () => {
   )
 })
 
+describe("solid() resolved again with the same plugin objects", () => {
+  test(
+    "registers one candidate, so a second builder over the same plugins still chooses the adapter",
+    async () => {
+      const output = await runToExit(["bun", join(appDir, "resolve-twice.ts")])
+      expect(lines(output, "BUILT ")).toEqual(["1", "2"])
+    },
+    TIMEOUT_MS * 2
+  )
+})
+
 describe("solid() with a Solid library that publishes its JSX source", () => {
   const expected = {
     renders: ["true"],

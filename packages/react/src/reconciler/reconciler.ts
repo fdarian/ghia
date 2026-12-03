@@ -14,6 +14,7 @@ import {
   runSteps,
   syncWindowEventListeners,
   syncWindowSelectionChange,
+  throwThenAlways,
 } from "@ghia/native/host"
 import { GpuixContext, type GpuixContextValue } from "../hooks/use-gpuix.js"
 import type {
@@ -102,7 +103,7 @@ function createElementRoot(
   element: Instance,
   options: Pick<RootEventHandlers, "onUncaughtError">
 ): Root {
-  // A stand-in element (the body of a closed window) or another adapter's element is no host instance: it has no window to mount in.
+  // The body of a window with no root is a pre-render element (a JS-only stand-in when no adapter is loaded), and another adapter's element is no host instance: neither is mounted in a window.
   if (!isHostInstance(element) || !stateFor(element).mounted || !element.isConnected) {
     throw new TypeError("createRoot(container) needs an element in the tree of a window with a mounted root")
   }
@@ -199,6 +200,7 @@ function createWindowRoot(
     motionReleases: [],
     instances: new Map(),
     elementRoots: new Set(),
+    closed: false,
     windowKeyEventHandlers: rootEventHandlers,
     windowKeyEventId: 0,
     windowSelectionEventId: 0,
@@ -215,19 +217,22 @@ function createWindowRoot(
     (run) => flushSync(run),
     (event) => restoreControlledState(gpuixContainer, event)
   )
-  try {
-    gpuixContainer = installDocumentElements(documentless)
-  } catch (error) {
-    detachRoot(renderer, documentless as Container)
-    throw error
-  }
+  // Before the document's elements are mounted: they may hold a `<style>`, whose first mount opens the attribute gate
+  // and backfills the attributes of the elements mounted before it.
   batchedRenderer.setElementSource({
     forEachElement(visit) {
-      for (const instance of gpuixContainer.instances.values()) {
+      for (const instance of documentless.instances.values()) {
         visit(instance.nativeId, instance.elementType, livePropEntries(instance))
       }
     },
   })
+  try {
+    gpuixContainer = installDocumentElements(documentless)
+  } catch (error) {
+    return throwThenAlways(error, () => {
+      detachRoot(renderer, documentless as Container)
+    })
+  }
   // Sent on every root, so a remount without the option restores the default.
   batchedRenderer.setKeyboardFocusDim(rootEventHandlers.keyboardFocusDim !== false)
   const windowKeyEventId = gpuixContainer.windowKeyEventId
@@ -236,6 +241,16 @@ function createWindowRoot(
   let stopWindowEventListeners: (() => void) | undefined
   let stopSelectionChange: (() => void) | undefined
   let stopElementSource: (() => void) | undefined
+  const detachWindow = (): void => {
+    if (!detachRoot(renderer, gpuixContainer)) return
+    runSteps([
+      () => renderer.setWindowKeyEvents?.(false, false, windowKeyEventId),
+      () => stopWindowEventListeners?.(),
+      () => stopElementSource?.(),
+      () => stopSelectionChange?.(),
+      () => renderer.setWindowAppearanceChange?.(false, windowAppearanceEventId),
+    ], "Releasing the window listeners failed")
+  }
   try {
     renderer.setWindowKeyEvents?.(
       // Always on: the Tab and Escape defaults run on the key event, and
@@ -261,8 +276,8 @@ function createWindowRoot(
       createDomFactory(gpuixContainer)
     )
   } catch (error) {
-    detachRoot(renderer, gpuixContainer)
-    throw error
+    // The elements are bound to this root: the next root of the window starts from new ones, as after an unmount.
+    return throwThenAlways(error, () => runSteps([() => destroyDocumentElements(gpuixContainer), detachWindow], "Releasing a root that failed to start failed"))
   }
 
   const unregister = registerRoot(() => cleanup())
@@ -290,17 +305,9 @@ function createWindowRoot(
           reconciler.updateContainer(null, activeContainer, null, () => {})
         })
       },
+      () => releaseDetachedNodes(gpuixContainer, true),
       () => destroyDocumentElements(gpuixContainer),
-      () => {
-        if (!detachRoot(renderer, gpuixContainer)) return
-        runSteps([
-          () => renderer.setWindowKeyEvents?.(false, false, windowKeyEventId),
-          () => stopWindowEventListeners?.(),
-          () => stopElementSource?.(),
-          () => stopSelectionChange?.(),
-          () => renderer.setWindowAppearanceChange?.(false, windowAppearanceEventId),
-        ], "Releasing the window listeners failed")
-      },
+      detachWindow,
     ], "Unmounting failed")
   }
 

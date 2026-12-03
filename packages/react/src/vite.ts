@@ -11,6 +11,7 @@ const RESOLVED_REFRESH_SETUP_MODULE = `\0${REFRESH_SETUP_MODULE}`
 const REFRESH_RUNTIME_MODULE = "/@react-refresh"
 
 const JSX_IMPORT_SOURCE = "@ghia/react"
+const REGISTER_MODULE = "@ghia/react/register"
 
 /** What `react()` runs once per run of the entry, before any module that renders: plugin-react's preamble, for `globalThis`. */
 const REFRESH_SETUP = `import "@ghia/native/dom-globals"
@@ -79,6 +80,14 @@ export function react(options: ReactOptions = {}): Plugin[] {
       configResolved(resolved) {
         config = resolved
         hot = resolved.command === "serve" && !resolved.isProduction && resolved.mode !== "test"
+        const api = findPluginApi(resolved.plugins)
+        // The adapter registers before any script reads the document, an HTML script of `ghia dev` included. A config with `solid()` too
+        // splits the files by `include` and `exclude`; `ghia()` tells the two apart by the entry once it is final.
+        api.registerPreludeCandidate({
+          name: "react()",
+          imports: [REGISTER_MODULE],
+          compiles: filter,
+        })
       },
       resolveId: {
         order: "pre",

@@ -2057,6 +2057,17 @@ impl CssTransitions {
         }
     }
 
+    /// Whether a transition of a property that `is` names is running on `id`.
+    pub(super) fn animates(&self, id: u64, is: impl Fn(AnimProp) -> bool) -> bool {
+        self.states.get(&id).is_some_and(|state| {
+            state
+                .running
+                .keys()
+                .chain(state.disowned.iter().map(|(key, _)| key))
+                .any(|key| matches!(key, PropKey::Style(prop) if is(*prop)))
+        })
+    }
+
     /// Whether every transition running on `id` is on a property that only changes what it paints.
     pub(crate) fn paints_only(&self, id: u64) -> bool {
         self.states.get(&id).is_none_or(|state| {

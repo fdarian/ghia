@@ -2069,6 +2069,13 @@ impl CssAnimations {
         }
     }
 
+    /// Whether a run on `id` animates a property that `is` names.
+    pub(super) fn animates(&self, id: u64, is: impl Fn(AnimProp) -> bool) -> bool {
+        self.states.get(&id).is_some_and(|state| {
+            state.every_run().any(|run| run.properties.iter().any(|key| matches!(key, PropKey::Style(prop) if is(*prop))))
+        })
+    }
+
     /// Whether everything running on `id` only changes what it paints: every property its
     /// keyframes animate is one that moves no box and no line of text. A name whose keyframes are
     /// not defined, or were redefined since the run read them, may start or change what is

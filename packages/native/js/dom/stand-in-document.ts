@@ -186,6 +186,11 @@ export function standInDocumentElements(document: Node): DocumentElements {
   return made
 }
 
+/** Whether the stand-in elements of `document` were made. */
+export function hasStandInDocumentElements(document: Node): boolean {
+  return created.has(document)
+}
+
 /**
  * The first root mounted. What was written to the stand-ins goes through the ordinary paths of the
  * elements of that root (so a stylesheet and a `MutationObserver` see it), and the stand-ins are

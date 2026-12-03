@@ -33,7 +33,7 @@ impl Reasons {
     #[cfg(feature = "test-support")]
     pub(crate) fn covered(self) -> Self {
         let mut uncovered = Self::default();
-        for reason in [Exclusion::CustomElement, Exclusion::Svg, Exclusion::CollapsedTable] {
+        for reason in [Exclusion::CustomElement, Exclusion::Svg] {
             uncovered.insert(reason);
         }
         Self(self.0 & !uncovered.0)
@@ -69,10 +69,7 @@ impl Exclusion {
     /// Not here, because no declared fact gives it: an `<svg>` or a custom element (whether either is excluded is what its
     /// instance says after it is rendered, `CustomElement::retain_state`, an `<svg>` not yet rasterised), the part of a
     /// virtual list that reports `onVisibleRange` (a queued scroll), and what is inside an `anchored` element, a
-    /// `highlight` or a collapsed table (the build excludes those on entry, from what the element inherits). The parts of a
-    /// collapsed table are excluded from a root that holds the table but not the table itself, so it is the element that
-    /// declares `border-collapse: collapse` and has a child; a table inside one that does is excluded as a part, and the
-    /// root it is in is refused for that, as it was.
+    /// `highlight` (the build excludes it on entry, from what the element inherits).
     ///
     /// Where the build decides from a style that motion or a focus variant folded (`position`, `lays_out_unstably`: a
     /// natural width a motion asks for), this reads the style the element declares. A scroller is only excluded where the
@@ -126,10 +123,6 @@ impl Exclusion {
                 reasons.insert(Self::PaintReporter);
             }
         }
-        let collapses = style.border_collapse == Some(crate::css::table::BorderCollapse::Collapse);
-        if collapses && !crate::layout::generated::layout_children(tree, element).is_empty() {
-            reasons.insert(Self::CollapsedTable);
-        }
         reasons
     }
 }
@@ -142,7 +135,7 @@ impl super::Retain {
     /// the declared facts of every element built.
     ///
     /// Compared on the style the element was built in, so a motion or a focus variant that folds a style does not count. The
-    /// reasons that need what a build makes (a custom element, an `<svg>`, a collapsed table's parts) are not compared, and a
+    /// reasons that need what a build makes (a custom element, an `<svg>`) are not compared, and a
     /// virtual list's `onVisibleRange` reporter is not declared.
     pub(crate) fn check_declared(&mut self, tree: &RetainedTree, element: &RetainedElement, style: Option<&StyleDesc>) {
         if !self.declared_guard {

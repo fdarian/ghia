@@ -8,6 +8,7 @@ import {
   DocumentFragment,
   bumpTreeVersion,
   crossRootError,
+  documentOf,
   forwardsCustomProp,
   hasMutationObservers,
   queueCharacterDataMutation,
@@ -15,16 +16,19 @@ import {
   runAll,
   serializeCustomProp,
 } from "@ghia/native/host"
-import type { DomNodeFactory, StyleDesc, Text } from "@ghia/native/host"
+import type { Document, DomNodeFactory, StyleDesc, Text } from "@ghia/native/host"
 import type { Container, ElementType, Instance, TextInstance } from "../types/host.js"
-import { adopt, assertPlacement, markUnmounted, materialize, nextId, sendLiveStyle } from "./host-config.js"
+import { adopt, assertPlacement, attachHostMethods, markUnmounted, materialize, sendLiveStyle } from "./host-config.js"
+import { bindSubtree, idIn, unbindSubtree } from "./container-binding.js"
 import {
-  containerFor,
+  boundContainer,
   createHostElement,
   createHostFragment,
   createHostText,
   isInTree,
   linkChild,
+  liveContainerOf,
+  preRenderDocumentOf,
   propOf,
   stateFor,
   unlinkChild,
@@ -48,6 +52,7 @@ function detachedOf(container: Container): Set<HostNode> {
   return created
 }
 
+/** What makes the nodes of `document.createElement` for a root's window; before a root, the nodes are made with no window (`pre-render-document.ts`). */
 export function createDomFactory(container: Container): DomNodeFactory {
   return {
     createElement: (type) => createDomElement(container, type),
@@ -56,20 +61,44 @@ export function createDomFactory(container: Container): DomNodeFactory {
   }
 }
 
-export function createDomElement(container: Container, type: string): Instance {
-  return createHostElement(nextId(container), type as ElementType, {}, container)
+export function createDomElement(container: Container | null, type: string): Instance {
+  const instance = createHostElement(idIn(container), type as ElementType, {}, container)
+  // Code reaches this node with no ref to hand its members out.
+  attachHostMethods(instance)
+  return instance
 }
 
-export function createDomFragment(container: Container): HostFragment {
-  return createHostFragment(nextId(container), container)
+export function createDomFragment(container: Container | null): HostFragment {
+  return createHostFragment(idIn(container), container)
 }
 
-export function createDomText(container: Container, data: string): TextInstance {
-  return createHostText(nextId(container), data, container)
+export function createDomText(container: Container | null, data: string): TextInstance {
+  return createHostText(idIn(container), data, container)
 }
 
+/**
+ * A node that has no window yet fits any window: it belongs to the first one it is placed in. A parent in the
+ * pre-render tree of a document is already that window's: it refuses a node, or a node under it, of another.
+ */
 export function assertSameWindow(parent: HostParent, child: HostNode): void {
-  if (containerFor(child).nativeRenderer !== stateFor(parent).container.nativeRenderer) throw crossRootError()
+  const parentContainer = liveContainerOf(parent)
+  if (parentContainer === null) {
+    const document = preRenderDocumentOf(parent)
+    if (document !== null) assertInDocument(document, child)
+    return
+  }
+  const childContainer = liveContainerOf(child)
+  if (childContainer === null) return
+  if (childContainer.nativeRenderer !== parentContainer.nativeRenderer) throw crossRootError()
+}
+
+function assertInDocument(document: Document, node: HostNode): void {
+  const owner = liveContainerOf(node)
+  if (owner !== null) {
+    if (documentOf(owner.nativeRenderer) !== document) throw crossRootError()
+    return
+  }
+  for (const child of stateFor(node).children) assertInDocument(document, child)
 }
 
 /**
@@ -79,10 +108,11 @@ export function assertSameWindow(parent: HostParent, child: HostNode): void {
 export function insertDomNode(parent: HostParent, child: HostNode, before: HostNode | null): void {
   assertSameWindow(parent, child)
   const parentState = stateFor(parent)
-  const container = parentState.container
   // A fragment takes anything: the placement is checked where its children end up.
   const element = parent instanceof DocumentFragment ? undefined : parent
   if (element !== undefined) assertPlacement(element, child)
+  const parentContainer = liveContainerOf(parent)
+  if (parentContainer !== null) bindSubtree(parentContainer, child)
   adopt(element, child)
   linkChild(parent, child, before ?? undefined)
   if (!parentState.mounted) {
@@ -91,6 +121,7 @@ export function insertDomNode(parent: HostParent, child: HostNode, before: HostN
     retire(child)
     return
   }
+  const container = boundContainer(parentState)
   materialize(child)
   detachedOf(container).delete(child)
   if (before === null) container.renderer.appendChild(parent.nativeId, child.nativeId)
@@ -110,30 +141,42 @@ export function removeDomNode(parent: HostParent, child: HostNode): void {
 function retire(node: HostNode): void {
   const state = stateFor(node)
   if (!state.mounted) return
-  const container = state.container
+  const container = boundContainer(state)
   detachedOf(container).add(node)
   // Native is told now: a layout read before the flush must not lay out what the DOM took out.
   container.renderer.detachChild(node.nativeId)
   container.renderer.requestFlush()
 }
 
-/** Releases the native elements of the nodes code took out of the document and did not put back, each one even when another throws. */
-export function releaseDetachedNodes(container: Container): void {
+/**
+ * Releases the native elements of the nodes code took out of the document and did not put back, each one even when another throws.
+ * At the root's teardown the nodes go back to what a node no root mounted is as well, so a node code holds does not keep the closed window.
+ */
+export function releaseDetachedNodes(container: Container, tearingDown = false): void {
   const detached = detachedByWindow.get(container.html)
   if (detached === undefined || detached.size === 0) return
   const nodes = [...detached]
   detached.clear()
   runAll(nodes, (node) => {
-    const state = stateFor(node)
-    if (!state.mounted || isInTree(node)) return
-    // If markUnmounted throws partway, the descendants it did not reach keep `mounted = true` while
-    // their native element is destroyed: accepted, the alternative is leaking the native tree.
+    if (isInTree(node)) return
     try {
-      markUnmounted(node)
+      releaseNative(node)
     } finally {
-      state.container.renderer.destroyElement(node.nativeId)
+      if (tearingDown) unbindSubtree(node)
     }
   }, "Releasing detached nodes failed")
+}
+
+function releaseNative(node: HostNode): void {
+  const state = stateFor(node)
+  if (!state.mounted) return
+  // If markUnmounted throws partway, the descendants it did not reach keep `mounted = true` while
+  // their native element is destroyed: accepted, the alternative is leaking the native tree.
+  try {
+    markUnmounted(node)
+  } finally {
+    boundContainer(state).renderer.destroyElement(node.nativeId)
+  }
 }
 
 export function setDomTextData(text: TextInstance, data: string): void {
@@ -142,7 +185,7 @@ export function setDomTextData(text: TextInstance, data: string): void {
   text.text = data
   queueCharacterDataMutation(text, previous)
   const state = stateFor(text)
-  if (state.mounted) state.container.renderer.setText(text.nativeId, data)
+  if (state.mounted) boundContainer(state).renderer.setText(text.nativeId, data)
 }
 
 /**
@@ -162,7 +205,7 @@ export function setDomStyle(instance: Instance, next: StyleDesc): void {
   // A burst of writes (a drag writing the transform on every pointer move) is one `setStyle` for the next flush.
   // The element may have been released, or React may have sent this style, by the time the flush runs it.
   if (state.mounted) {
-    state.container.renderer.deferWrite(instance, () => {
+    boundContainer(state).renderer.deferWrite(instance, () => {
       if (state.mounted) sendLiveStyle(instance, state)
     })
   }
@@ -181,15 +224,15 @@ export function setDomProp(instance: Instance, name: string, value: string | num
     bumpTreeVersion()
   }
   if (state.mounted && forwardsCustomProp(instance.elementType, name)) {
-    state.container.renderer.setCustomProp(instance.nativeId, name, serializeCustomProp(name, value))
+    boundContainer(state).renderer.setCustomProp(instance.nativeId, name, serializeCustomProp(name, value))
   }
   if (state.mounted) {
     // The attribute store natively reads is the one a framework prop writes, so a code write goes there too.
     for (const [attribute, text] of attributesWritten(instance.elementType, name, value, (prop) => propOf(instance, prop))) {
-      state.container.renderer.setAttribute(instance.nativeId, attribute, text)
+      boundContainer(state).renderer.setAttribute(instance.nativeId, attribute, text)
     }
   }
   // A write from code is applied before the call returns: `setAttribute` reads the element's state at once.
-  if (state.mounted) state.container.renderer.flushMutations()
+  if (state.mounted) boundContainer(state).renderer.flushMutations()
 }
 
