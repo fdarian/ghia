@@ -10053,7 +10053,7 @@ impl GpuixView {
         // The parent that spliced the element out of its wrappers is not there to say what they hand down.
         let splice = crate::layout::contents::splice_parent(&tree, id);
         let element = {
-            let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), env.start);
+            let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), Rc::unwrap_or_clone(env.start));
             if let Some(parent) = splice {
                 splice_overlay(&mut ctx, window, parent, id);
             }
@@ -10096,7 +10096,7 @@ impl GpuixView {
 
         self.note_pass(window);
         let mut env = self.retain.unit(id)?.env.clone();
-        env.start.now = now;
+        Rc::make_mut(&mut env.start).now = now;
         let doc = env.start.doc_path();
         let effects = crate::tape::build_effects_len();
         let tree_arc = self.tree.clone();
@@ -10110,7 +10110,7 @@ impl GpuixView {
         let splice = crate::layout::contents::splice_parent(&tree, id);
         let colors = crate::color::reads::open();
         let element = {
-            let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), env.start);
+            let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), Rc::unwrap_or_clone(env.start));
             if let Some(parent) = splice {
                 splice_overlay(&mut ctx, window, parent, id);
             }
@@ -11427,6 +11427,9 @@ fn build_element_in(
     let mut box_root_env = None;
     let mut anchor_env = None;
     let mut scroll_env = None;
+    // The envs of one element are of one start: the roots a frame records for a patch, a box or a scroll share it.
+    let mut start = None;
+    let mut shared_start = |ctx: &BuildCtx| -> Rc<BuildStart> { start.get_or_insert_with(|| Rc::new(BuildStart::of(ctx))).clone() };
     if let Some(known) = ctx.tree.elements.get(&id) {
         let plain = ctx.baseline_probe.is_none()
             && ctx.inline_line.is_none()
@@ -11473,13 +11476,13 @@ fn build_element_in(
             return retained_root(id, skip, ctx, window, cx);
         }
         scroll_env = ctx.retain.scroll_root_entry().map(|enter| FrameEnv {
-            start: BuildStart::of(ctx),
+            start: shared_start(ctx),
             enter,
             relocatable: true,
             forced: ctx.retain.in_forced_content(),
         });
         unit = ctx.retain.begin_unit(plain && boxed && prekeyed.is_none()).map(|enter| FrameEnv {
-            start: BuildStart::of(ctx),
+            start: shared_start(ctx),
             enter,
             relocatable: false,
             forced: false,
@@ -11491,7 +11494,7 @@ fn build_element_in(
             // never one: the table algorithm decides its box, so an anchor's patch would lay it out on its own.
             if scrolls && crate::layout::table::part(known).is_none() {
                 anchor_env = ctx.retain.begin_anchor(plain && boxed && prekeyed.is_none()).map(|enter| FrameEnv {
-                    start: BuildStart::of(ctx),
+                    start: shared_start(ctx),
                     enter,
                     relocatable: false,
                     forced: false,
@@ -11499,14 +11502,14 @@ fn build_element_in(
             }
             if anchor_env.is_none() {
                 patch_root_env = ctx.retain.begin_patch_root().map(|enter| FrameEnv {
-                    start: BuildStart::of(ctx),
+                    start: shared_start(ctx),
                     enter,
                     relocatable: false,
                     forced: false,
                 });
                 if patch_root_env.is_none() {
                     box_root_env = ctx.retain.begin_box_root().map(|enter| FrameEnv {
-                        start: BuildStart::of(ctx),
+                        start: shared_start(ctx),
                         enter,
                         relocatable: false,
                         forced: false,
@@ -11607,7 +11610,7 @@ impl BuildStart {
 /// over by then.
 #[derive(Clone)]
 pub(crate) struct FrameEnv {
-    start: BuildStart,
+    start: Rc<BuildStart>,
     enter: crate::retain::EnterKey,
     /// Whether the subtree is recorded to be put elsewhere by its scroller.
     relocatable: bool,
@@ -11625,7 +11628,7 @@ impl FrameEnv {
         focus_styles: crate::focus::FocusStyles,
         viewport: gpui::Size<gpui::Pixels>,
     ) -> Self {
-        self.start = self.start.for_entering(index, now, focus_styles, viewport);
+        self.start = Rc::new(Rc::unwrap_or_clone(self.start).for_entering(index, now, focus_styles, viewport));
         self
     }
 
@@ -11638,7 +11641,7 @@ impl FrameEnv {
 impl FrameEnv {
     pub(crate) fn for_test(inherited: Inherited, enter: crate::retain::EnterKey, now: web_time::Instant) -> Self {
         Self {
-            start: BuildStart {
+            start: Rc::new(BuildStart {
                 inherited,
                 doc_path: Vec::new(),
                 doc_hosts: Arc::from([]),
@@ -11650,7 +11653,7 @@ impl FrameEnv {
                 focus_styles: Default::default(),
                 control_styles: Default::default(),
                 scroller: None,
-            },
+            }),
             enter,
             relocatable: false,
             forced: false,
@@ -11684,7 +11687,7 @@ fn retained_root(
     }
     crate::background_images::pump(window, cx);
     ctx.subtree.merge(skip.subtree);
-    let start = BuildStart::of(ctx);
+    let start = Rc::new(BuildStart::of(ctx));
     ctx.stacking_root = false;
     ctx.stacking_item = false;
     ctx.placed_by_parent = false;
