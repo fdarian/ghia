@@ -29,8 +29,8 @@ defineKeyframes("loop-hold-pulse", { "0%": { backgroundColor: "#ff0000" }, "100%
 
 type Where = "div" | "document"
 
-/** Cards of 40, the first a loop when `loop`, and, in a `div`, a scroller of 100 in a window of 200. */
-function Page(props: { where: Where; loop: boolean }) {
+/** Cards of 40, the one at `loop` a loop, and, in a `div`, a scroller of 100 in a window of 200. */
+function Page(props: { where: Where; loop: number | null }) {
   const cards = Array.from({ length: CARDS }, (_, index) => (
     <div
       key={index}
@@ -40,7 +40,7 @@ function Page(props: { where: Where; loop: boolean }) {
         height: CARD,
         flexShrink: 0,
         backgroundColor: index % 2 === 0 ? "#223344" : "#334455",
-        ...(props.loop && index === 0 ? { animation: "loop-hold-pulse 1s linear infinite" } : {}),
+        ...(index === props.loop ? { animation: "loop-hold-pulse 1s linear infinite" } : {}),
       }}
     >{`card ${index}`}</div>
   ))
@@ -53,7 +53,7 @@ function Page(props: { where: Where; loop: boolean }) {
   )
 }
 
-function open(where: Where, loop: boolean, translate: boolean) {
+function open(where: Where, loop: number | null, translate: boolean) {
   const root = createTestRoot({ width: 300, height: 200 })
   const renderer = root.renderer
   renderer.clockPause()
@@ -80,7 +80,7 @@ function picture(renderer): string {
   return bytes.toString("base64")
 }
 
-function run(where: Where, loop: boolean, translate: boolean, by: number) {
+function run(where: Where, loop: number | null, translate: boolean, by: number) {
   const opened = open(where, loop, translate)
   const renderer = opened.renderer
   try {
@@ -111,22 +111,28 @@ function run(where: Where, loop: boolean, translate: boolean, by: number) {
 describeNative.each([["div"], ["document"]] as const)("a loop that shows in a scroller, %s", { timeout: TIMEOUT }, (where) => {
   // A step of 1 stays in the loop's card: it is at the top of the window all along.
   unverified("holds every wheel step as a frame built whole (a follow-up), and draws what the translate off draws", () => {
-    const on = run(where, true, true, 1)
-    const off = run(where, true, false, 1)
+    const on = run(where, 0, true, 1)
+    const off = run(where, 0, false, 1)
     expect(on.patched, "no step is a translate").toBe(0)
     expect(on.held.Clock, "the loop holds each step").toBeGreaterThanOrEqual(STEPS)
     expect(on.pictures).toEqual(off.pictures)
   })
 
   unverified("translates every step of the page without the loop", () => {
-    const on = run(where, false, true, 1)
+    const on = run(where, null, true, 1)
+    expect(on.patched).toBe(STEPS)
+    expect(on.held.Clock ?? 0).toBe(0)
+  })
+
+  unverified("translates every step when the loop is a card that is out of the window", () => {
+    const on = run(where, CARDS - 1, true, 1)
     expect(on.patched).toBe(STEPS)
     expect(on.held.Clock ?? 0).toBe(0)
   })
 
   it("draws the same pictures as the build when the verifier compares every step", () => {
-    const on = run(where, true, true, 1)
-    const off = run(where, true, false, 1)
+    const on = run(where, 0, true, 1)
+    const off = run(where, 0, false, 1)
     expect(on.mismatches.join("\n")).toBe("")
     expect(on.pictures).toEqual(off.pictures)
   })
