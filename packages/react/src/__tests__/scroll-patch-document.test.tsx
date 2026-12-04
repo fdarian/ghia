@@ -14,6 +14,7 @@
 import fs from "fs"
 import React from "react"
 import { describe, expect, it } from "vitest"
+import { document } from "@ghia/native/host"
 import { createTestRoot, hasNativeTestRenderer } from "../testing"
 import { SHOTS_DIR } from "./test-utils.js"
 
@@ -145,6 +146,30 @@ function run(translate: boolean, sticky: boolean, steps: number[], points: Array
     opened.unmount()
   }
 }
+
+/**
+ * The canvas is painted by the root context (`viewport::root_context`), which a translate leaves where it is: a colour of the body fills the
+ * window wherever the document is scrolled to, so it is no reason to hold a wheel step (`Canvas::has_layers` holds one only for layers).
+ */
+describeNative("a document with a colour for a canvas", { timeout: TIMEOUT }, () => {
+  unverified("draws every wheel step as a translate, the same as the build", () => {
+    const steps = Array.from({ length: 20 }, () => 15)
+    // Set for each run: the colour does not survive the unmount of the window of the run before (the second run drew another canvas).
+    const colourful = (translate: boolean) => {
+      document.body.style.backgroundColor = "#552211"
+      try {
+        return run(translate, false, steps, [[20, 50]])
+      } finally {
+        document.body.style.backgroundColor = ""
+      }
+    }
+    const on = colourful(true)
+    const off = colourful(false)
+    expect(on.translated, "every step is a translate").toEqual(steps.map(() => true))
+    expect(Object.values(on.counters.applyDeclines).reduce((a, b) => a + b, 0)).toBe(0)
+    expect(on.frames).toEqual(off.frames)
+  })
+})
 
 describeNative.each([[false], [true]])("a document scrolled by a wheel, sticky headers: %s", { timeout: TIMEOUT }, (sticky) => {
   // The pointer at x = 20 is over the cards and, at the top, over the stuck header.
