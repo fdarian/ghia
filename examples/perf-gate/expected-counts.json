@@ -4088,12 +4088,12 @@
         "frameWork.replayedPrimitives": 1768
       },
       "scroll-feed": {
-        "frameWork.paintedPrimitives": 7257,
-        "frameWork.replayedPrimitives": 18692
+        "frameWork.paintedPrimitives": 7131,
+        "frameWork.replayedPrimitives": 9823
       },
       "scroll-chat": {
-        "frameWork.paintedPrimitives": 26643,
-        "frameWork.replayedPrimitives": 183451
+        "frameWork.paintedPrimitives": 17046,
+        "frameWork.replayedPrimitives": 0
       },
       "idle": {
         "frameWork.paintedPrimitives": 0,
@@ -4101,6 +4101,18 @@
       },
       "cold-mount": {
         "frameWork.paintedPrimitives": 1478,
+        "frameWork.replayedPrimitives": 0
+      },
+      "scroll-feed-sticky": {
+        "frameWork.paintedPrimitives": 7456,
+        "frameWork.replayedPrimitives": 199
+      },
+      "scroll-doc-feed": {
+        "frameWork.paintedPrimitives": 5159,
+        "frameWork.replayedPrimitives": 0
+      },
+      "scroll-doc-feed-sticky": {
+        "frameWork.paintedPrimitives": 8561,
         "frameWork.replayedPrimitives": 0
       }
     },
