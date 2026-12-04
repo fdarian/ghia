@@ -1,5 +1,82 @@
 # @ghia/react
 
+## 0.15.0
+
+### Minor Changes
+
+- 20166e7: The document can be written before the first `render()` in Solid and React, as in a browser: `document.createElement`, `document.head.appendChild(style)`, `el.textContent = css`, `document.getElementById(...)` and `document.body.appendChild(portalHost)` work with no root, and the first root of the window mounts those same objects (`document.documentElement`, `head`, `body`, everything in them, their attributes, style, listeners and observers), so a `<style>` added before `render()` applies its sheet and a `const body = document.body` held from before is the mounted one. An adapter registers its node factory with `registerNodeFactory(name, factory)` from `@ghia/native/host` (the factory also makes the document's pre-render `<html>`, `<head>` and `<body>`: `createDocumentElements(document)`) and takes them at the root's mount with `takePreRenderDocumentElements(renderer, name)`; with several adapters registered `document.createElement` throws and names them, and with none (native-only tests) the document keeps its JS-only stand-ins. Imported CSS is still appended to `head` at the mount, so it follows what was written to `head` before `render()`. StyleX's dev mode (`@stylexjs/unplugin`) works unchanged under `ghia dev`: its runtime writes `<style id="__stylex_virtual__">` into the head before or after the first `render()`. The adapter registers before any script reads the document, as a browser has its DOM before any script: `solid()` and `react()` declare a register module (`@ghia/solid/register`, `@ghia/react/register`, new exports that only register the factory) through the new `registerPreludeCandidate` of ghia's plugin API (the framework, the modules to import and whether it compiles an entry; a registration replaces an earlier one of the same name, as the same plugin objects resolve again), whatever the order of the plugins, and ghia chooses once the entry is final: its entry transform and the `virtual:ghia/prelude` of `ghia dev`'s HTML scripts import the register module right after `@ghia/native/dom-globals` (one framework registered loads its adapter whatever its `include` and `exclude` say; with several, the one that compiles the entry, and an entry that none or more than one compiles throws an error that names them). The elements an adapter's previous evaluation made (a `ghia dev` full reload) are dropped, and a root that fails to start before it binds the pre-render elements leaves them, with what was written, to the next root, and one that fails after it bound them tears them down as an unmount does, so nodes code holds are placed in the next root. A node code made or put in a window's tree survives the unmount of that window's root: it is released with the root (no window, no native element) and can be placed in the next root or in another window, in both adapters. A node in no window answers `getAnimations()` `[]` and `hasPointerCapture()` `false`, and `click()` on it delivers the `click` to its JS listeners and ancestors, as a browser's detached element does. In React the rest of its members answer as Solid's do with no root: `setPointerCapture`, `releasePointerCapture`, `requestPointerLock`, `animate`, `requestSubmit` and a webview's methods throw, `setImage` and `setImagePixels` do nothing, and a text control keeps its selection in JS. A React node in a window's pre-render tree refuses a node of another window at insertion, as Solid does. A React node made by `document.createElement` has the members of its type (`select()`, `selectionStart`, `setImage()`, `requestSubmit()`) without a ref handing it out. A root that fails to start and whose release fails too throws one flat `AggregateError` with the start's message.
+  
+  Assigning `selectionStart`, `selectionEnd` or `selectionDirection` on an `<input>` or `<textarea>` works as in the DOM (one `setSelectionRange` that keeps the other two), mounted or in no window, in both adapters.
+- 734d830: An app has several windows. Each `GpuixRenderer` that calls `init()` opens a window on the one app (macOS), and one shared frame loop serves them all: a window closed alone leaves the others running, and the app ends with its last window or on a quit, running `onTerminated` once. Every window has its own `document` and `window` (`documentOf(renderer)`, `windowOf(renderer)`), with its own `<html>`, `<head>` and `<body>`, `activeElement`, selection, `matchMedia`, size and `resize`, and an event is heard by the window it happened in; the global `document` and `window` are the first window's. The test renderer opens several test windows at once.
+  
+  `window.open('', name, 'width=..,height=..,left=..,top=..')` opens a new native window and returns a `Window` object (`document`, `opener`, `name`, `closed`, `close()`, `focus()`, `resizeTo()`, `innerWidth`, `devicePixelRatio`, `beforeunload`/`pagehide`/`unload`), reusing an open window of the same name; a link to another origin goes to the system, and any other URL throws `NotSupportedError`.
+  
+  Solid and React render into the new window the web way. Solid: `render(() => <App />, win.document.body)`, which returns the dispose, like `solid-js/web`. React: `createRoot(win.document.body).render(<App />)`, like `react-dom/client`. `<Portal mount={win.document.body}>` and `createPortal(children, win.document.body)` reach another window too. Both adapters register the factory `window.open` needs for every root they own, closing a window unmounts what was rendered in it (cleanups run), and `render()` keeps a slot for each renderer instead of one global.
+  
+  `window.close()` sets `closed` at once and runs `beforeunload`, `pagehide`, `unload` and the unmount of the window's root in a later task. A window's root unmounts when the window closes, the first window's too (the global `window` hears `pagehide` and `unload` and stays that window's). `window.open` with `noopener` returns `null` on an open window it finds, a named window whose root is gone gets a fresh one, and `ghia dev` closes the popups when it runs the entry again. `render(code, element)` and `createRoot(element)` throw a `TypeError` for an element in no mounted window instead of mounting the app again, and Solid's dispose removes only the nodes its own render put in the element. `@ghia/native/host` has the render slots both adapters share (`ownRenderer()` is the renderer of the window `render()` opened) and `registerWindowDisposer`.
+
+### Patch Changes
+
+- 2280620: `render()` mounts the tree before it starts the frame loop, so the window's first frame has content instead of presenting empty and filling in ~50 ms later
+  
+  The frame loop's first tick is a task of its own, after the microtasks the mount queued and the code after `render()`, and a mount that throws still starts the loop.
+- 5197549: The Solid host no longer allocates on a style set without motion values or on mounting an element without props or listeners. `ListenerSink` (exported from `@ghia/native/host` for adapters) no longer carries `elementId`: `ElementListeners.attach` takes it as a second argument, so one sink per root is shared by all its elements.
+- Updated dependencies [77cb55d]
+- Updated dependencies [c573a87]
+- Updated dependencies [fcdf485]
+- Updated dependencies [d5cdaab]
+- Updated dependencies [cc783b8]
+- Updated dependencies [f757705]
+- Updated dependencies [96835a6]
+- Updated dependencies [b301df8]
+- Updated dependencies [be0a202]
+- Updated dependencies [7fab67f]
+- Updated dependencies [9e37c1e]
+- Updated dependencies [2e6fcfc]
+- Updated dependencies [011320b]
+- Updated dependencies [5781875]
+- Updated dependencies [26104cc]
+- Updated dependencies [f69769a]
+- Updated dependencies [20166e7]
+- Updated dependencies [cccc297]
+- Updated dependencies [5d8f10b]
+- Updated dependencies [ca463a6]
+- Updated dependencies [93e35b3]
+- Updated dependencies [8666606]
+- Updated dependencies [9afd3d1]
+- Updated dependencies [974af01]
+- Updated dependencies [aea3c55]
+- Updated dependencies [f27cc77]
+- Updated dependencies [6593f76]
+- Updated dependencies [858f61f]
+- Updated dependencies [f1d4951]
+- Updated dependencies [5e825b5]
+- Updated dependencies [5969b04]
+- Updated dependencies [facb508]
+- Updated dependencies [daba3d7]
+- Updated dependencies [e3acd3f]
+- Updated dependencies [2280620]
+- Updated dependencies [734d830]
+- Updated dependencies [ce75fe2]
+- Updated dependencies [d826176]
+- Updated dependencies [3064b0e]
+- Updated dependencies [8671761]
+- Updated dependencies [520d6a5]
+- Updated dependencies [5197549]
+- Updated dependencies [f2abc02]
+- Updated dependencies [17e0ecd]
+- Updated dependencies [89f8d8c]
+- Updated dependencies [cbae2c5]
+- Updated dependencies [5fb8a50]
+- Updated dependencies [1550c03]
+- Updated dependencies [5fbf6b4]
+- Updated dependencies [b6ca5ae]
+- Updated dependencies [9ed9ca4]
+- Updated dependencies [e874ce2]
+- Updated dependencies [55fd1e3]
+  - @ghia/native@0.15.0
+  - ghia@0.15.0
+
 ## 0.14.0
 
 `contenteditable` and the DOM editing model are in, so Lexical runs unchanged: editing hosts, live ranges, `Selection`, `beforeinput`, clipboard and paste events, and an Edit menu. Scrolling and text are faster (scroll pixel reuse, a per-glyph advance cache), a scroll no longer freezes when frames outlast a vsync, and stylesheets gain structural, form-state and `:has()` selectors. `<code code=... language=...>` is renamed `<code-block>`.
