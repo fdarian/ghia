@@ -1726,13 +1726,18 @@ above it, so nothing recorded it and its operations were loose in the scroller),
 - **gpui counts where a sticky box is placed.** `Window::stickies_outside_roots` is the count of sticky boxes placed since the window was made less the ones that
   roots of a scroller placed while they were prepainted (`scroll_patch_end_root_prepaint`); a scroller that places one outside every root is still `Layered`.
   A recording held from being moved by that and by nothing else (`Recorded::sticky_only`) is a run a translate may put elsewhere, if it knows where the box is.
-- **The rule** (`Window::div_verdict`, `sticky_run_stays_clear`). A sticky run whose recorded operations (`RecordedReach`, which is where the box was stuck when
-  it was recorded) put before the scroll, after it and anywhere between (`RecordedReach::is_clipped_away_along`) clear of the clip, is **moved** by the shift as
-  any root is (the other checks of a move, `Region` and `Clip`, apply): a box that is clear of the clip is where the content has it (natural, below the clip, or
-  pushed out by the end of its containing block, above it), because its stuck place, the inset in the scrollport, is in the clip and so is not where it is. A sticky
-  run that meets the clip before or after the shift (or whose reach the recording does not say) is **built where it is** (`runsRebuilt`) when the owner knows it
-  and the scroller kept its surroundings, and holds the frame (`NotRelocatable.unmovable`) when not. A false claim would be a stuck box outside the clip
-  (an inset that puts it past the scrollport), which is the only case found where the box is not where the content has it while it is clear of the clip.
+- **The rule** (`Window::div_verdict`, `sticky_run_moves_with_the_content`). Where a sticky box is stuck is not a distance from its recording, so each
+  box notes how it was placed (`sticky::Placement`: where layout and scrolling put it, its insets, the scrollport and the containing block it was held
+  to, noted when `Div` places it, `ScrollRun::stickies`, in the coordinates of the recording). A sticky run is **moved** by the shift as any root is (the other
+  checks of a move, `Region` and `Clip`, apply) only when every box in it is moved as far at the offset the frame shown has as at the one the shift gives:
+  the offset along an axis is a clamp that is monotone in how far the content moved, so a box moved as far at both ends is as far all the way between
+  them, and it is then where the content has it (natural, below the clip, or pushed out by the end of its containing block, above it: pushed out, it is
+  the same distance from its natural place however far it goes, which is no reason to build it every tick). A box that is stuck to the scrollport, or is
+  being pushed out by its parent, is where the scroll puts it, whether the clip cuts it away or not: stuck at `top: -200px` or at the top of a scrollport
+  that an ancestor's clip is narrower than, it is outside the clip and its bounds, hitboxes and the translation the owner is told are still what a build
+  gives and a move does not. Such a run is **built where it is** (`runsRebuilt`) when the owner knows it and the scroller kept its surroundings, and holds
+  the frame (`NotRelocatable.unmovable`) when not; so is a run that noted no placement (a root that was replayed). The scrollport of a box inside a
+  scroller that is itself inside the root moves with the content (`Placement::inside_root_at`).
 - **A root a stacking context holds is built again inside the lift** (`rebuild.rs`, `draw_lifted_run_again`): a sticky box is positioned, so the context holds it
   (`Retained::lift_z`). The scroller keeps the surroundings captured at the lifted root (`scroll_patch_note_lifted_child`, where `ScrollRun::around` is also
   made), the translate lays the root out onto the node it has, prepaints it in the lift it was prepainted in at the offset the scroll gives it, hands it to the
@@ -1743,10 +1748,18 @@ above it, so nothing recorded it and its operations were loose in the scroller),
   no effect that declines the translate for the sticky box it places (`Effects::blockers_but_sticky`).
 - **Painted after the flow.** A lifted root is painted after the roots in the flow, though it is prepainted among them, which the batch of splices did not know:
   a part that a context paints (`Splice::paint_apart`) is moved by what the splices in the flow made before it (`flow_painted`, applied to its places and to the
-  runs that come in), a root in the flow is before it and a lifted one after a part in the flow whatever their place among the recordings
-  (`move_recordings`), a run in the flow with no operations where a lifted part is put is before it (`edit_runs`), and the operations of a root that the context
-  paints after the roots around it are found by its id (`scroll_patch_end_root_paint`: the frame notes a root's operations where it is painted, which is later than
-  the runs after it).
+  runs that come in), and the parts a context paints are ordered by `z-index` (`Splice::lift_z`, set by the splices of a root that is lifted: its removal, its
+  rebuild, the roots that come in beside it): a part is also moved by what the lifted splices of a lower `z-index` made before it (`lifted_painted`), which is
+  not the order the splices are made in (last prepainted first); at one `z-index` the context paints in the order of the tree, which is the order they are
+  made in. Where each recording says it paints is its place in the frame, not where it prepaints, whenever the frame has a root a context lifts: a recording
+  tells whether it is after the part by the operations (`move_recordings`: a recording that begins at a part that paints nothing is told by its prepaint and
+  by what it is, as before). A root after the scroller in the flow is painted before what the context lifts though it is prepainted after it, and a root the
+  context lifts at another `z-index` is painted before or after the sticky roots at theirs; the prepaint order moved their places by the operations a sticky
+  root built again gained or lost, and a hover patch of them then spliced the wrong range of the log. A root that a context lifts at a negative `z-index` is
+  painted before the flow and is not ordered by this (no page of the fork has one). The operations of a root that the context paints after the roots around it
+  are found by its id (`scroll_patch_end_root_paint`: the frame notes a root's operations where it is painted, which is later than the runs after it;
+  `ScrollFrame::lifted_unpainted` says which run, so that a root that is no run does not look for one), a run in the flow with no operations where a lifted part
+  is put is before it (`edit_runs`).
 - **Damage.** The rebuilt root's old operations are in the scene when the shift is planned and are not moved ones, so the pixels they covered and where the copy
   puts them are drawn again (`ShiftPlan::residual`); the splice adds the operations that come in. The header at the top of the scroller is drawn, and what is
   around it is copied. (`ShiftPlan::new` gives the shift up when a root that culling left out is among the moves: it is painted under the empty mask, which is not
@@ -1756,12 +1769,32 @@ above it, so nothing recorded it and its operations were loose in the scroller),
   tab order as it is (`splice_one`). On the sticky feed of the plain-scroll page (`PAGE=feed FEED_FLAGS=sticky`, 720 ticks): 0 of 720 patched, mean 12.8M, worst 45.5M
   before; 719 of 720, mean 3.96M, median 3.27M, worst 24.3M (a first tick; in the steady state 14M: a card that comes in beside the header, or the 13 headers
   whose recordings run out of their region in one tick) after. The feed without a sticky header: mean 2.29M (2.28M), worst 16.1M (19.9M); chat of 500: 4.87M (4.78M), 23.9M (23.9M).
-- **Counts.** `getPatchCounters().scrollPatch.runsRebuilt` counts a sticky box built again as it counts any root. The perf gate scenario `scroll-feed-sticky` pins
-  the decline reasons of the page (`held`, `applyDeclines`).
+- **Counts.** `getPatchCounters().scrollPatch.runsRebuilt` counts a sticky box built again as it counts any root: a culled root that comes into reach, a sticky
+  root that is stuck or pushed out where the scroll puts it, and a root whose recording ran out too (`runsUncovered` is the last of these). The perf gate scenario
+  `scroll-feed-sticky` pins the decline reasons of the page (`held`, `applyDeclines`).
+- **With no builder installed** (a window whose owner does not call `Window::set_scroll_patch_builder`) a sticky box in a root is no longer a layer of the
+  scroller: a root whose boxes all move with the content is moved by the translate (the scroller was `Layered` for any sticky box it placed before), and one
+  that holds a stuck box holds the frame as `Unmovable`, which is what any root that cannot be moved holds it as. A sticky box that is no root of the scroller is
+  `Layered` as before. The surroundings that a patch unit and the rows of a list that is built again are captured in (`Surroundings`) now hold the rectangles a
+  sticky box is held to (`sticky::Frames`: two optional rectangles and the number of scroll containers around), which is captured for every unit and every
+  rebuild of a row whether or not the page has a sticky box.
+- **What the scroller keeps per root.** The scroller keeps, while a builder is installed, the surroundings each root is built in (`DivFrame::captured`); the paint
+  captures them once for the box that holds the roots, keyed by the node that box has open when its children begin to paint (the node open at a root is inside the
+  root before it, so a key by that captured the surroundings of every root: 200 captures for the 100 roots of a page in the two passes of a frame built whole, 2
+  now, `the_surroundings_of_the_roots_of_a_box_are_captured_once_for_the_box_in_a_frame_built_whole_...`). They keep no dispatch parent: the splice that builds a
+  root says where its nodes hang (`EntryPoint`). A root that leaves is dropped from what the scroller keeps (`captured` and the culled children), and a culled
+  root that leaves in the commit that would bring it into reach is taken out and not built. What culling measures below a child (its painted extent) is measured
+  for the roots a scroller keeps and not for every child it tests. The builder (`ScrollPatchBuilder`) is given the id the root is kept under, the ids of the
+  elements around it as well as its own.
 
 Tests: zed `scroll_patch_div_tests.rs` (`a_wheel_through_sections_with_sticky_roots_is_a_translate_at_every_step_and_the_frame_built_whole`, also under the
 verifier; `a_sticky_root_clear_of_the_clip_is_moved_with_the_content_and_not_built`; a sticky root with no builder holds as `Unmovable`; a sticky box that is no
-root holds as `Layered`; `a_translate_that_builds_the_stuck_header_shifts_the_pixels_around_it`), react `scroll-patch-div-sticky.test.tsx` (70 steps down and 70 up
+root holds as `Layered`; `a_translate_that_builds_the_stuck_header_shifts_the_pixels_around_it`; `a_sticky_root_stuck_at_a_line_outside_the_clip_...` and
+`..._at_a_scrollport_wider_than_the_clip_...`: `top: -200px`, and a scroller cut by a box around it, each against the frame built whole in the boxes of the
+sticky roots; `the_recordings_after_translates_that_build_...` (a root after the scroller and a lifted one at `z-index: 2`, sticky roots built with other
+operations by every wheel, one at `z-index` 3 and one at 1, two stuck together: what is at the place each recording says it paints at is what the frame built
+whole has), `the_roots_after_the_scroller_are_hovered_as_the_frame_built_whole_is_...` (the hover patch of those after the wheels, also under the verifier),
+`what_a_scroller_keeps_to_build_a_root_goes_when_the_root_leaves`), react `scroll-patch-div-sticky.test.tsx` (70 steps down and 70 up
 across stuck, pushed and unstuck headers: every step a translate, the pictures, the boxes, the stuck header's `getBoundingClientRect` and the hits as with the
 translate off, and the verifier's mismatches).
 

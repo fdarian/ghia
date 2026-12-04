@@ -135,8 +135,8 @@ struct Roots {
 }
 
 impl gpui::ScrollPatchBuilder for Roots {
-    fn knows(&self, id: &gpui::ElementId, cx: &gpui::App) -> bool {
-        let Some(root) = crate::renderer::retained_name_root_of(id) else {
+    fn knows(&self, id: &gpui::GlobalElementId, cx: &gpui::App) -> bool {
+        let Some(root) = crate::renderer::retained_root_of(id) else {
             return false;
         };
         // A view that is being updated cannot be read; the frame is held whole, as the gate holds it.
@@ -146,8 +146,8 @@ impl gpui::ScrollPatchBuilder for Roots {
         view.read(cx).retain.scroll_root(root).is_some()
     }
 
-    fn build(&self, id: &gpui::ElementId, window: &mut gpui::Window, cx: &mut gpui::App) -> Option<gpui::AnyElement> {
-        let root = crate::renderer::retained_name_root_of(id)?;
+    fn build(&self, id: &gpui::GlobalElementId, window: &mut gpui::Window, cx: &mut gpui::App) -> Option<gpui::AnyElement> {
+        let root = crate::renderer::retained_root_of(id)?;
         self.view.update(cx, |view, cx| view.scroll_root_element(root, window, cx)).ok().flatten()
     }
 }
