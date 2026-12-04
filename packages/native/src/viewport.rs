@@ -43,9 +43,23 @@ pub(crate) enum Role {
 /// `<html>` forms a context only when its own style makes one, as any element does. gpui holds a scroller that is a stacking
 /// context as one that reorders its children (`NotRelocatable.layered`), and a document that scrolls is that one. It is no host:
 /// it has no id, no hitbox and no accessibility node, and it is as large as the `<html>` box, which fills the window.
-pub(crate) fn root_context(root: gpui::AnyElement) -> gpui::AnyElement {
+///
+/// It paints the canvas (`paint_canvas`), as CSS paints it under the root stacking context: a descendant with a negative
+/// `z-index` is above it, and `<html>` paints only its own box. The layers follow the offset of `scroll`, the scroll handle of `<html>`,
+/// as it is when the frame is built.
+pub(crate) fn root_context(root: gpui::AnyElement, tree: &RetainedTree, scroll: Option<&gpui::ScrollHandle>) -> gpui::AnyElement {
     use gpui::prelude::*;
-    gpui::div().size_full().stacking_context().child(root).into_any_element()
+    let mut context = gpui::div().size_full().stacking_context();
+    let resolved = tree.resolved.borrow();
+    let painted = &resolved.canvas().painted;
+    if let Some(color) = painted.color.clone() {
+        context = context.bg(color);
+    }
+    if !painted.layers.is_empty() {
+        let offset = scroll.map_or_else(gpui::Point::default, |handle| crate::scroll::clamp_offset(handle.offset(), handle.max_offset()));
+        context.style().background_layers = Some(painted.layers.iter().cloned().map(|layer| scrolled(layer, -offset.x, -offset.y)).collect());
+    }
+    context.child(root).into_any_element()
 }
 
 pub(crate) const VISIBLE: Axes = Axes { x: Overflow::Visible, y: Overflow::Visible };
@@ -57,17 +71,26 @@ pub(crate) struct Canvas {
     pub from_body: bool,
     /// The fill the body was last built with, for the root to paint once its children are built.
     pub fill: Option<Fill>,
-    /// The canvas has layers (gradients, images) the root painted as it was last built: they are positioned by the offset of the
-    /// document, so a wheel step is not a move of what was painted (`on_translated` declines it).
+    /// What the root context paints as the canvas, taken from the root (or the body) as it was last built.
+    pub painted: Painted,
+    /// The canvas has layers (gradients, images): they are positioned by the offset of the document, so a wheel step is
+    /// not a move of what was painted (`on_translated` declines it).
     pub has_layers: bool,
     /// The overflow the root computes to, before the body gives its own.
     root: Axes,
     rewrites: StyleMemo<Arc<StyleDesc>>,
 }
 
+/// The fill of the canvas: its colour and its layers as they are with the document at its start.
+#[derive(Default)]
+pub(crate) struct Painted {
+    pub color: Option<gpui::Fill>,
+    pub layers: Vec<gpui::BackgroundLayer>,
+}
+
 impl Default for Canvas {
     fn default() -> Self {
-        Self { from_body: false, fill: None, has_layers: false, root: VISIBLE, rewrites: StyleMemo::default() }
+        Self { from_body: false, fill: None, painted: Painted::default(), has_layers: false, root: VISIBLE, rewrites: StyleMemo::default() }
     }
 }
 
@@ -286,36 +309,28 @@ fn used_body_style(ctx: &mut BuildCtx, body: &RetainedElement, style: Option<&St
     Some(rewritten(tree, body, style, new_axes, true))
 }
 
-/// Paints the canvas on the root, once its children are built. When the root has no background of its own that is the fill
-/// the body was built with, which is all the root paints behind its content then; a root that has one paints its own.
+/// Takes the canvas off the root, once its children are built, for the root context to paint (`root_context`). When the root has no
+/// background of its own that is the fill the body was built with; a root that has one has the canvas its own, and paints none of it
+/// as its box.
 ///
 /// A colour fills the box of the root, the window. The layers (the body's, or the root's own that the build already put on
 /// `el`) are positioned against that box as it is with the document at its start, as a root's background is against the root
 /// element's, and scroll with the document, repeating over what it holds as `background-repeat` says: the box of the root does
-/// not move, so they follow the offset of `scroll`, read when the root is built (a layout that clamps the offset after shows
-/// the canvas a frame behind).
-pub(crate) fn paint_canvas<E: gpui::Styled>(mut el: E, tree: &RetainedTree, element: &RetainedElement, scroll: Option<&gpui::ScrollHandle>) -> E {
+/// not move, so they follow the offset of the scroll handle, read when the frame is built.
+pub(crate) fn paint_canvas<E: gpui::Styled>(mut el: E, tree: &RetainedTree, element: &RetainedElement) -> E {
     if role_of(tree, element) != Some(Role::Root) {
         return el;
     }
-    let layers = {
-        let resolved = tree.resolved.borrow();
-        let canvas = resolved.canvas();
-        match canvas.fill.clone().filter(|_| canvas.from_body) {
-            Some(fill) => {
-                if let Some(color) = fill.color {
-                    el = el.bg(color);
-                }
-                fill.layers
-            }
-            None => el.style().background_layers.take().unwrap_or_default(),
-        }
+    let own_color = el.style().background.take();
+    let own_layers = el.style().background_layers.take().unwrap_or_default();
+    let mut resolved = tree.resolved.borrow_mut();
+    let canvas = resolved.canvas_mut();
+    let (color, layers) = match canvas.fill.clone().filter(|_| canvas.from_body) {
+        Some(fill) => (fill.color.map(gpui::Fill::from), fill.layers),
+        None => (own_color, own_layers),
     };
-    tree.resolved.borrow_mut().canvas_mut().has_layers = !layers.is_empty();
-    if !layers.is_empty() {
-        let offset = scroll.map_or_else(gpui::Point::default, |handle| crate::scroll::clamp_offset(handle.offset(), handle.max_offset()));
-        el.style().background_layers = Some(layers.into_iter().map(|layer| scrolled(layer, -offset.x, -offset.y)).collect());
-    }
+    canvas.has_layers = !layers.is_empty();
+    canvas.painted = Painted { color, layers };
     el
 }
 

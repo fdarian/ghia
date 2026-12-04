@@ -366,6 +366,51 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     for (const renderer of [bare, red, body, root, both]) renderer.dispose()
   })
 
+  // CSS paints the canvas under the root stacking context, so a descendant with a negative z-index is above it (and below what is in
+  // flow): a Chrome page with `body { background: #f00 }` and a `z-index: -1` box shows the box.
+  describe("under a descendant of a negative z-index", () => {
+    const BEHIND = 30
+    const behind = (): Op[] => [
+      ["createElement", BEHIND, "div"],
+      ["appendChild", BODY, BEHIND],
+      ["setStyle", BEHIND, { position: "absolute", left: 50, top: 50, width: 100, height: 100, zIndex: -1, backgroundColor: "#0000ff" }],
+    ]
+    const inside = [100, 100] as const
+    const outside = [300, 300] as const
+
+    it.each([
+      ["the body", {}, { backgroundColor: "#ff0000" }],
+      ["the root", { backgroundColor: "#ff0000" }, {}],
+    ])("shows it above the color of %s", (_, html, body) => {
+      const renderer = mount(html, body, behind())
+      expect(colourAt(renderer, ...inside)).toBe("0000ff")
+      expect(colourAt(renderer, ...outside)).toBe("ff0000")
+      noMismatches(renderer)
+      renderer.dispose()
+    })
+
+    it("shows it above the color of the body when the document is scrolled", () => {
+      const renderer = mount({}, { backgroundColor: "#ff0000" }, [...box(10, 400, "transparent"), ...box(11, 400, "transparent"), ...behind()])
+      renderer.scrollTo(HTML, undefined, 20)
+      renderer.flush()
+      renderer.flush()
+      expect(colourAt(renderer, 100, 80)).toBe("0000ff")
+      expect(colourAt(renderer, ...outside)).toBe("ff0000")
+      noMismatches(renderer)
+      renderer.dispose()
+    })
+
+    it.each([
+      ["the body", {}, { backgroundImage: "linear-gradient(#ff0000, #ff0000)" }],
+      ["the root's own", { backgroundImage: "linear-gradient(#ff0000, #ff0000)" }, {}],
+    ])("shows it above a layer of %s", (_, html, body) => {
+      const renderer = mount(html, body, behind())
+      expect(colourAt(renderer, ...inside)).toBe("0000ff")
+      expect(colourAt(renderer, ...outside)).toBe("ff0000")
+      renderer.dispose()
+    })
+  })
+
   it("leaves the computed backgrounds as written", () => {
     const renderer = mount({}, { backgroundColor: "#ff0000" }, [])
     expect(computed(renderer, BODY, "background-color")).toBe("rgb(255, 0, 0)")
