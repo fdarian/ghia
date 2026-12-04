@@ -177,6 +177,9 @@ thread_local! {
     static OWNER: Cell<u64> = const { Cell::new(0) };
 }
 
+/// How many roots' entries the scratch of a translate keeps whatever the translate after a bigger one moves.
+const SHIFT_SCRATCH_KEPT: usize = 256;
+
 #[derive(Default)]
 struct ShiftScratch {
     /// For each root of the translate, the boxes it wrote and the lists it holds.
@@ -809,11 +812,6 @@ impl<T> Layered<T> {
     pub(crate) fn shift(&mut self, held: &FxHashSet<u64>, by: Point<Pixels>, mut moves: impl FnMut(&mut T, Point<Pixels>)) {
         // The runs of two lists never touch the same item, so they are moved as the index gives them: merging the runs
         // that touch is for a patch that takes them out, and costs the allocations a translate of every root would repeat.
-        #[cfg(test)]
-        {
-            runs_held_by(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner(), held);
-            runs_held_by(&mut self.placed, self.owners.len(), |at| self.owners[at], held);
-        }
         let placed_pending = placed_of(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner());
         for list in held {
             let Some(placed) = placed_pending.get(list) else { continue };
@@ -1440,29 +1438,37 @@ impl TapeStore {
     /// writes (the boxes of elements it no longer writes are forgotten, the others published as the patch left them),
     /// and the frame that replays or compares the root finds `captured`.
     pub(crate) fn replace_recorded(&self, window: WindowId, root: u64, captured: &SharedTape, moved: Point<Pixels>) {
+        self.replace_writes(window, root, captured, moved);
+        self.tapes.borrow_mut().insert(root, captured.clone());
+    }
+
+    /// What `captured` wrote, `moved` from where it was written, is what the registries have for `root` in the place of what its last
+    /// build wrote. A root that has no tape yet has nothing to replace, and what `captured` wrote is added.
+    fn replace_writes(&self, window: WindowId, root: u64, captured: &SharedTape, moved: Point<Pixels>) {
         let old = self.tapes.borrow().get(&root).cloned();
-        if let Some(old) = old {
-            {
-                let (old, new) = (old.borrow(), captured.borrow());
-                let roots = old.roots();
-                crate::text::replace(window, &roots, &new.lives(moved));
-                let mut written = FxHashSet::default();
-                new.each(Kind::Bounds, &mut |data, offset| {
-                    written.insert(crate::automation::id_of_bounds_write(data));
-                    crate::automation::publish_captured_bounds(data, offset + moved);
-                });
-                let mut gone = Vec::new();
-                old.each(Kind::Bounds, &mut |data, _| {
-                    let id = crate::automation::id_of_bounds_write(data);
-                    if !written.contains(&id) {
-                        gone.push(id);
-                    }
-                });
-                crate::automation::forget_boxes(window, &gone);
-            }
+        let new = captured.borrow();
+        let roots = old.as_ref().map_or_else(|| Roots(Vec::new()), |old| old.borrow().roots());
+        crate::text::replace(window, &roots, &new.lives(moved));
+        let before = OWNER.get();
+        let mut written = FxHashSet::default();
+        new.each_in_list(Kind::Bounds, &mut |data, offset, list| {
+            written.insert(crate::automation::id_of_bounds_write(data));
+            OWNER.set(list);
+            crate::automation::publish_captured_bounds(data, offset + moved);
+        });
+        OWNER.set(before);
+        if let Some(old) = &old {
+            let mut gone = Vec::new();
+            old.borrow().each(Kind::Bounds, &mut |data, _| {
+                let id = crate::automation::id_of_bounds_write(data);
+                if !written.contains(&id) {
+                    gone.push(id);
+                }
+            });
+            crate::automation::forget_boxes(window, &gone);
+            drop(new);
             captured.borrow_mut().takes_place_of(&old.borrow());
         }
-        self.tapes.borrow_mut().insert(root, captured.clone());
     }
 
     /// The lists the last build of `root` wrote into, for the registries to find what it wrote.
@@ -1498,28 +1504,7 @@ impl TapeStore {
     /// do, and a reorder of every root of the scroller would cost a pass over all of them), and the frames that replay the root find
     /// `captured`.
     fn replace_rebuilt(&self, window: WindowId, root: u64, captured: &SharedTape) {
-        let old = self.tapes.borrow().get(&root).cloned().expect("a root that a translate built again has the tape of the build it was recorded from");
-        {
-            let (old, new) = (old.borrow(), captured.borrow());
-            crate::text::replace(window, &old.roots(), &new.lives(Point::default()));
-            let before = OWNER.get();
-            let mut written = FxHashSet::default();
-            new.each_in_list(Kind::Bounds, &mut |data, offset, list| {
-                written.insert(crate::automation::id_of_bounds_write(data));
-                OWNER.set(list);
-                crate::automation::publish_captured_bounds(data, offset);
-            });
-            OWNER.set(before);
-            let mut gone = Vec::new();
-            old.each(Kind::Bounds, &mut |data, _| {
-                let id = crate::automation::id_of_bounds_write(data);
-                if !written.contains(&id) {
-                    gone.push(id);
-                }
-            });
-            crate::automation::forget_boxes(window, &gone);
-        }
-        captured.borrow_mut().takes_place_of(&old.borrow());
+        self.replace_writes(window, root, captured, Point::default());
         self.moved.borrow_mut().remove(&root);
         self.tapes.borrow_mut().insert(root, captured.clone());
     }
@@ -1582,6 +1567,12 @@ impl TapeStore {
             crate::automation::shift(window, moves, shift);
             let held: Vec<_> = moves.iter().map(|(_, held)| held).collect();
             crate::text::shift(window, &held, shift);
+            // What an outsized translate (a scroller of thousands of roots) grew the scratch to is not kept for the smaller ones after it.
+            let kept = roots.len().max(SHIFT_SCRATCH_KEPT);
+            if scratch.moves.len() > kept {
+                scratch.moves.truncate(kept);
+                scratch.moves.shrink_to_fit();
+            }
         });
     }
 
@@ -3115,7 +3106,11 @@ mod tests {
             let (mut found, mut scanned) = (make(), make());
             for (at, root) in [&outer, &second, &writes_nothing, &replayed, &nested_in_second, &other, &outer].into_iter().enumerate() {
                 let by = down(-(at as f32) - 1.0);
-                found.shift(&root.borrow().roots().lists(), by, |value, by| *value += f32::from(by.y) as i32);
+                // The runs of the index are the runs a walk of the writes finds (`runs_held_by` checks it in a test build).
+                let held = root.borrow().roots().lists();
+                runs_held_by(&mut found.placed_pending, found.pending.len(), |at| found.pending[at].owner(), &held);
+                runs_held_by(&mut found.placed, found.owners.len(), |at| found.owners[at], &held);
+                found.shift(&held, by, |value, by| *value += f32::from(by.y) as i32);
                 shift_by_scanning(&mut scanned, &root.borrow().roots(), by);
                 assert_eq!(laid(&found), laid(&scanned), "{name}: after root {at}");
             }
@@ -3166,6 +3161,25 @@ mod tests {
         assert_eq!(tapes_batched.moved(1), by);
         assert_eq!(x_of(batched, 1), Some(1.0 - 7.0), "the box of a root that was replayed moved");
         assert_eq!(x_of(batched, 6), Some(6.0), "the box of a root that is not in the translate did not");
+    }
+
+    #[test]
+    fn the_scratch_of_a_translate_does_not_keep_what_an_outsized_translate_grew_it_to() {
+        let window = WindowId::from(927);
+        crate::automation::forget_window(window);
+        let tapes = TapeStore::default();
+        tapes.begin_rows();
+        let rows = (SHIFT_SCRATCH_KEPT as u64) * 2;
+        for row in 1..=rows {
+            built_row(&tapes, window, 100, row);
+        }
+        tapes.fold_rows(window);
+        let kept = || SHIFT_SCRATCH.with(|scratch| scratch.borrow().moves.len());
+        let by = gpui::point(gpui::px(-1.0), gpui::px(0.0));
+        tapes.shift_all(window, &(1..=rows).collect::<Vec<_>>(), by);
+        assert_eq!(kept(), rows as usize, "a translate of every root has an entry for each");
+        tapes.shift_all(window, &[1, 2], by);
+        assert_eq!(kept(), SHIFT_SCRATCH_KEPT, "the translate after it keeps no more than the bound");
     }
 
     /// What a frame that brought rows in leaves a registry as, said as plainly as can be: the writes of the rows (a row is the list
