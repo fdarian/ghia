@@ -677,20 +677,8 @@ impl Scroller {
         Self { window, viewport, overscan: viewport.height * (1.0 + ROOT_VIEWPORTS) + overdraw, div: false, key }
     }
 
-    /// Whether the element's last box is small enough to be recorded to move: one that has no box
-    /// yet (it never painted) is not.
-    fn holds(&self, id: u64) -> bool {
-        self.fits(id) == Some(true)
-    }
-
-    /// Whether the element's last box is too big for a scroller to move, if it has one: it is no root that moves. It stays where it is,
-    /// as a root only if it is a patch root or a box root; any other is the spine of what it holds, built, and the boxes below it are the roots.
-    fn too_big(&self, id: u64) -> bool {
-        self.fits(id) == Some(false)
-    }
-
     /// Whether the element's last box is small enough to be recorded to move, and so for a scroller to move; `None` if it has
-    /// none. What a box of a `div` scroller holds past it counts (`ElementBounds::overflow_width`): a box that is as small as
+    /// none (it never painted, and is no root yet). Read once for an element, when it is entered (`Node::fit`). What a box of a `div` scroller holds past it counts (`ElementBounds::overflow_width`): a box that is as small as
     /// the window and holds a page that is much taller (the body of a document that scrolls) is the spine of what it holds,
     /// and the boxes below it are what moves.
     fn fits(&self, id: u64) -> Option<bool> {
@@ -739,6 +727,9 @@ struct Node {
     moved: bool,
     /// The scroller around it, if it is one gpui can move recordings for.
     scroller: Option<Scroller>,
+    /// What `Scroller::fits` says of the element, read once when it is entered: the boxes it reads are those of the last painted
+    /// frame, which the build does not change, and the checks of a frame ask it several times for each element.
+    fit: Option<bool>,
     costly: bool,
     /// See [`Entry::patch_root`].
     patch_root: bool,
@@ -821,6 +812,22 @@ impl Node {
     /// Whether a loop that only ends with the element runs on it (`Dynamic::RUNS_ON`).
     fn runs_on(&self) -> bool {
         self.vol.dynamic & Dynamic::RUNS_ON != 0
+    }
+
+    /// Whether the element's last box is small enough to be recorded to move: one that has no box yet (it never painted) is not.
+    fn holds(&self) -> bool {
+        self.fit == Some(true)
+    }
+
+    /// Whether the element's last box is too big for a scroller to move, if it has one: it is no root that moves. It stays where it is,
+    /// as a root only if it is a patch root or a box root; any other is the spine of what it holds, built, and the boxes below it are the roots.
+    fn too_big(&self) -> bool {
+        self.fit == Some(false)
+    }
+
+    /// Whether a scroller may move the element: it is in one, and its box is not too big (one that never painted may be).
+    fn movable(&self) -> bool {
+        self.scroller.is_some() && !self.too_big()
     }
 
     /// Whether the element paints a layer of its own that a scroll patch cannot move what is in it through: a clip (`NotRelocatable.nested`), a lift
@@ -3823,6 +3830,7 @@ impl Retain {
             absolute: false,
             moved,
             scroller: entry.scroller,
+            fit: entry.scroller.and_then(|scroller| scroller.fits(entry.id)),
             costly: false,
             patch_root: entry.patch_root,
             hover_candidate: false,
@@ -3893,7 +3901,7 @@ impl Retain {
                     Some(wrapped) if self.layout_only => wrapped,
                     _ => node
                         .scroller
-                        .filter(|scroller| scroller.holds(node.id) && !record.blocks_move && !record.animated)
+                        .filter(|_| node.holds() && !record.blocks_move && !record.animated)
                         .map(|scroller| scroller.overscan),
                 };
                 let planned = overscan.is_some() && moved && record.seasoned;
@@ -3943,7 +3951,7 @@ impl Retain {
             && !own.animated
             && !node.runs_on()
             && !node.layered()
-            && node.scroller.is_some_and(|scroller| scroller.fits(node.id) != Some(false))
+            && node.movable()
     }
 
     /// Whether a move of the element by its scroller is not a reason to build it: it is recorded
@@ -3951,7 +3959,7 @@ impl Retain {
     fn relocates(&self, node: &Node, record: Option<&Record>) -> bool {
         !self.relocation.resting
             && record.is_some_and(|record| !record.blocks_move)
-            && node.scroller.is_some_and(|scroller| scroller.holds(node.id))
+            && node.holds()
     }
 
     /// The record of the last build of the element if the frame can leave it unbuilt, or the
@@ -3988,10 +3996,10 @@ impl Retain {
         // that moves it; any other box that big is the spine). What a subtree built late holds is built with it, since the
         // recording of a subtree in another cannot be put elsewhere on its own.
         if self.inside_relocatable
-            || (node.scroller.is_some_and(|scroller| scroller.too_big(node.id))
+            || (node.too_big()
                 && !self.records.get(&node.id).is_some_and(|record| record.patch_root || record.box_root))
             || (node.moved && !self.relocates(node, self.records.get(&node.id)))
-            || self.records.get(&node.id).is_some_and(|record| record.spine_over_hover && node.scroller.is_some_and(|scroller| scroller.fits(node.id) != Some(false)))
+            || self.records.get(&node.id).is_some_and(|record| record.spine_over_hover && node.movable())
         {
             return Err(Kept::Moved);
         }
@@ -4024,7 +4032,7 @@ impl Retain {
         // a build that is not asked to move it does not. A pass that only lays out follows the wrap.
         if !self.layout_only
             && record.wrapped.is_some_and(|overscan| overscan.is_some())
-            && !(node.scroller.is_some_and(|scroller| scroller.holds(node.id)) && !record.blocks_move)
+            && !(node.holds() && !record.blocks_move)
         {
             return Err(Kept::Unmoved);
         }
@@ -4092,7 +4100,7 @@ impl Retain {
         // that blocks a move, a stretch that does not plan on moves) is built and left unrecorded, since nothing would use it.
         let moves_with_scroller = !self.relocation.resting
             && !blocks_move
-            && node.scroller.is_some_and(|scroller| scroller.fits(node.id) != Some(false));
+            && node.movable();
         let moved = node.moved
             && !moves_with_scroller
             && !(box_root && (candidate || self.relocates(node, self.records.get(&node.id))));
@@ -4110,7 +4118,7 @@ impl Retain {
         // A sticky box that is a child of a `div` scroller is recorded as a root of its own, though no frame skips it: where it is stuck is
         // decided by the prepaint of a build, so a scroll builds it where it is (`Window::set_scroll_patch_builder`) or moves it where the
         // box is clear of the clip. What holds it is no root, and neither is what is above it, which `own.excluded` keeps.
-        let sticky_root = node.exclusion == Some(Exclusion::Sticky) && node.scroller.is_some_and(|scroller| scroller.div && scroller.holds(node.id));
+        let sticky_root = node.exclusion == Some(Exclusion::Sticky) && node.scroller.is_some_and(|scroller| scroller.div) && node.holds();
         if (node.exclusion.is_some() && !sticky_root) || own.excluded.is_some() || escaped {
             return None;
         }
@@ -4122,7 +4130,7 @@ impl Retain {
         let box_root = node.is_box_root(box_root, own);
         // A box too big for its scroller to move is a root that stays only as a patch root or a box root, which a hover or an edit repaints or
         // lays out in place; any other is the spine of the roots it holds, and recording it would nest them (gpui cannot move a root in another).
-        if !(patch_root || box_root) && node.scroller.is_some_and(|scroller| scroller.too_big(node.id)) {
+        if !(patch_root || box_root) && node.too_big() {
             return None;
         }
         if self.spine_of_hover_roots(node, own, blocks_move) {
@@ -4131,7 +4139,7 @@ impl Retain {
         let animated = own.animated || node.runs_on();
         let overscan = node
             .scroller
-            .filter(|scroller| !blocks_move && !animated && scroller.fits(node.id) != Some(false))
+            .filter(|_| !blocks_move && !animated && node.movable())
             .map(|scroller| scroller.overscan);
         Some(Recording {
             // No frame replays a sticky root from a recording: the box stays where the containing block and the scrollport put it, which the
@@ -4726,13 +4734,13 @@ impl Retain {
             let holds = eligible
                 && !blocks_move
                 && node.skipped.is_none()
-                && node.scroller.is_some_and(|scroller| scroller.holds(node.id));
+                && node.holds();
             let relocates = holds && !self.relocation.resting;
             let rootable = node.is_patch_root(&own) || node.is_box_root(node.box_root, &own);
             let too_big = eligible
                 && !rootable
                 && node.skipped.is_none()
-                && node.scroller.is_some_and(|scroller| scroller.too_big(node.id));
+                && node.too_big();
             // A box that is the spine of the patch roots it holds is not a root either, though it is small enough to move.
             let spine_of_roots = eligible && node.skipped.is_none() && self.spine_of_hover_roots(node, &own, blocks_move);
             let oversized = clean && (too_big || spine_of_roots);
@@ -7277,14 +7285,14 @@ mod tests {
         };
         // Window-sized and holding a page of 54 000: the spine, as the body of a document is.
         past(2, 54000.0);
-        assert!(!scroller(true).holds(2) && scroller(true).fits(2) == Some(false));
+        assert_eq!(scroller(true).fits(2), Some(false));
         // A few pixels of text past a fixed box is no reason: still a root.
         past(3, 6.0);
-        assert!(scroller(true).holds(3) && scroller(true).fits(3) == Some(true));
+        assert_eq!(scroller(true).fits(3), Some(true));
         // The rows of a list are not judged by what they hold past them.
-        assert!(scroller(false).holds(2));
+        assert_eq!(scroller(false).fits(2), Some(true));
         // A box that has not painted has no figure: neither.
-        assert!(!scroller(true).holds(4) && scroller(true).fits(4).is_none());
+        assert_eq!(scroller(true).fits(4), None);
     }
 
     #[test]

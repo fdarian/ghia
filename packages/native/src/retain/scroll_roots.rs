@@ -89,7 +89,7 @@ impl Retain {
     /// column that holds a chat's messages) is built, and what is in it is judged by itself.
     pub(crate) fn scroll_root_entry(&self) -> Option<EnterKey> {
         let node = &self.nodes[*self.stack.last()? as usize];
-        node.scroller.is_some_and(|scroller| scroller.div && scroller.holds(node.id)).then_some(EnterKey(node.enter))
+        (node.scroller.is_some_and(|scroller| scroller.div) && node.holds()).then_some(EnterKey(node.enter))
     }
 
     /// Keeps the root `id` that the frame recorded to be put elsewhere.
