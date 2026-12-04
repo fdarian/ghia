@@ -830,6 +830,26 @@ impl Node {
         self.clips || self.lift_z.is_some() || self.forms_context
     }
 
+    /// Whether the element lifts itself or something below it out of its place: [`Self::lift_z`] or [`Self::lifts_out`].
+    fn lifts(&self, below: &Below) -> bool {
+        self.lift_z.is_some() || self.lifts_out(below)
+    }
+
+    /// Whether the build of the element left it a patch root: a root a hover or a commit repaints in place (`Node::patch_root` says
+    /// a hover paints it), small enough to be a unit, that hands no lift out of it, and that holds no run but one a patch follows.
+    /// One judgement for what `recording_as` has gpui record, what `finish_session` keeps as a `Record` and what it counts as a root
+    /// a scroller may leave to stay (`too_big`); each adds only what is its own (the element is eligible, the frame records it).
+    fn is_patch_root(&self, below: &Below) -> bool {
+        self.patch_root && !self.hands_lifts_out(below) && below.size <= PATCH_ROOT_MAX_ELEMENTS && self.holds_only_a_run_a_patch_follows(below)
+    }
+
+    /// [`Self::is_patch_root`] for a box root: `box_root` is whether the element is one (`Node::box_root`, or what `recording_as` is
+    /// asked to judge it as, `Retain::box_candidates`), and what is in it must not run at all, for an edit lays the box out again from a
+    /// build that no run is underway in.
+    fn is_box_root(&self, box_root: bool, below: &Below) -> bool {
+        box_root && !self.lifts(below) && below.size <= UNIT_MAX_ELEMENTS && self.vol.dynamic == 0 && !below.dynamic
+    }
+
     /// Whether the element lifts itself and carries the relevance watch, or has one below it. A replay that
     /// moves it skips the prepaint listener of the watch, which remembers its size and answers whether it is
     /// near the viewport, and moving it is when that answer changes. What is below a root that lifts itself was
@@ -4065,7 +4085,6 @@ impl Retain {
         // A box root that a scroller moved is recorded where it is built, as `skippable` takes the record of one: the
         // frame after a patch of a row builds it (the record the patch kept is of the build before the edit), and it has
         // to be a recorded root again for the next edit of the row to be a patch.
-        let lifts_out = node.lifts_out(own);
         let blocks_move = node.blocks_move(own);
         // Any root that a scroller moved is recorded where it is built when `skippable` would move that recording, as
         // it moves the one a frame that moved nothing leaves: the frame after is a replay, not a build late in prepaint
@@ -4080,12 +4099,8 @@ impl Retain {
         // What runs in the element is a reason to build it again, and so to record nothing, but for the transitions that only
         // paint in a root that a patch repaints: the ticks of the run are patches of it (`Record::patch_root`).
         let running = own.dynamic || node.vol.dynamic != 0;
-        let patch_root_runs = running
-            && node.patch_root
-            && node.holds_only_a_run_a_patch_follows(own)
-            && !node.hands_lifts_out(own)
-            && own.size <= PATCH_ROOT_MAX_ELEMENTS;
-        if !(node.records || candidate) || node.absent || moved || (running && !patch_root_runs) {
+        let patch_root = node.is_patch_root(own);
+        if !(node.records || candidate) || node.absent || moved || (running && !patch_root) {
             return None;
         }
         if crate::background_images::still_loading() != node.loading {
@@ -4103,9 +4118,8 @@ impl Retain {
         if !sticky_root && !self.worth(own.size, node.costly) {
             return None;
         }
-        let lifts = node.lift_z.is_some() || lifts_out;
-        let patch_root = node.patch_root && !node.hands_lifts_out(own) && own.size <= PATCH_ROOT_MAX_ELEMENTS;
-        let box_root = box_root && !lifts && !running && own.size <= UNIT_MAX_ELEMENTS;
+        let lifts = node.lifts(own);
+        let box_root = node.is_box_root(box_root, own);
         // A box too big for its scroller to move is a root that stays only as a patch root or a box root, which a hover or an edit repaints or
         // lays out in place; any other is the spine of the roots it holds, and recording it would nest them (gpui cannot move a root in another).
         if !(patch_root || box_root) && node.scroller.is_some_and(|scroller| scroller.too_big(node.id)) {
@@ -4702,8 +4716,7 @@ impl Retain {
             // An absolute element is no root to skip, and it is the root of a unit.
             let escaped_below = !node.positioned && own.escapes;
             let unit_clear = node.exclusion.is_none() && own.excluded.is_none() && !escaped_below;
-            let lifts_out = node.lifts_out(&own);
-            let lifts = node.lift_z.is_some() || lifts_out;
+            let lifts = node.lifts(&own);
             let blocks_move = node.blocks_move(&own);
             let clean = own.changed.is_none() && !own.changed_below;
             let parent = (node.parent != NO_PARENT).then_some(node.parent as usize);
@@ -4715,8 +4728,7 @@ impl Retain {
                 && node.skipped.is_none()
                 && node.scroller.is_some_and(|scroller| scroller.holds(node.id));
             let relocates = holds && !self.relocation.resting;
-            let rootable = (node.patch_root && !node.hands_lifts_out(&own) && own.size <= PATCH_ROOT_MAX_ELEMENTS && node.holds_only_a_run_a_patch_follows(&own))
-                || (node.box_root && !lifts && own.size <= UNIT_MAX_ELEMENTS && node.vol.dynamic == 0 && !own.dynamic);
+            let rootable = node.is_patch_root(&own) || node.is_box_root(node.box_root, &own);
             let too_big = eligible
                 && !rootable
                 && node.skipped.is_none()
@@ -4821,12 +4833,8 @@ impl Retain {
                     size: own.size,
                     hover_root: node.hover_root,
                     spine_over_hover: own.hover_roots && !node.layered() && !blocks_move && !own.animated && !node.runs_on(),
-                    patch_root: node.patch_root
-                        && eligible
-                        && !node.hands_lifts_out(&own)
-                        && own.size <= PATCH_ROOT_MAX_ELEMENTS
-                        && node.holds_only_a_run_a_patch_follows(&own),
-                    box_root: node.box_root && eligible && !lifts && own.size <= UNIT_MAX_ELEMENTS && node.vol.dynamic == 0 && !own.dynamic,
+                    patch_root: eligible && node.is_patch_root(&own),
+                    box_root: eligible && node.is_box_root(node.box_root, &own),
                     reads_colors: node.reads_colors,
                     reads_custom: node.reads_custom,
                     costly: node.costly,
