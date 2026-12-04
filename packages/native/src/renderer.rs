@@ -11717,29 +11717,10 @@ fn retained_root(
     let scroll_env = skip.scroll_root.then(|| env.clone());
     let mut patch = crate::retain::scroll_roots::RootPatch::None;
     let view = cx.weak_entity();
-    let mut retained = gpui::retained(
-        retained_id(id),
-        skip.token,
-        move |window, cx| {
-            view.update(cx, |view, cx| view.build_subtree(id, env, window, cx))
-                .expect("the view of a window lives as long as the window draws")
-        },
-    )
-    .on_replay_translated(replay_hook(id, ctx.tapes.clone(), ctx.measurements.clone(), doc));
-    if let Some(overscan) = skip.overscan {
-        retained = retained.relocatable(overscan);
-    }
-    if skip.ignores_text_color {
-        retained = retained.ignoring_text_color();
-    }
-    retained = retained.cull_outset(skip.subtree.outset()).reach_outset(skip.subtree.painted_outset());
-    if let Some(z) = skip.lift_z {
-        retained = retained.lift_z(z);
-    }
+    let hook = replay_hook(id, ctx.tapes.clone(), ctx.measurements.clone(), doc);
     if skip.patch_root {
         if ctx.retain.registers_skipped_patch_root(ctx.tree, id) {
             patch = if skip.box_root { crate::retain::scroll_roots::RootPatch::Relayout } else { crate::retain::scroll_roots::RootPatch::Repaint };
-            retained = patch.apply(retained);
             ctx.retain.add_patch_root(crate::retain::Unit { id, env: patch_root_env });
             if skip.box_root {
                 ctx.retain.note_box_root(id);
@@ -11747,18 +11728,25 @@ fn retained_root(
         }
     } else if skip.box_root {
         patch = crate::retain::scroll_roots::RootPatch::Relayout;
-        retained = patch.apply(retained);
         ctx.retain.add_box_root(crate::retain::Unit { id, env: patch_root_env });
     }
-    if let (Some(env), Some(overscan)) = (scroll_env, skip.overscan) {
-        let shape = crate::retain::scroll_roots::RootShape {
-            token: skip.token,
-            overscan,
-            ignores_text_color: skip.ignores_text_color,
-            subtree: skip.subtree,
-            lift_z: skip.lift_z,
-            patch,
-        };
+    let shape = crate::retain::scroll_roots::RootShape {
+        token: skip.token,
+        overscan: skip.overscan,
+        ignores_text_color: skip.ignores_text_color,
+        subtree: skip.subtree,
+        lift_z: skip.lift_z,
+        patch,
+    };
+    let retained = shape.retained(
+        id,
+        move |window, cx| {
+            view.update(cx, |view, cx| view.build_subtree(id, env, window, cx))
+                .expect("the view of a window lives as long as the window draws")
+        },
+        hook,
+    );
+    if let (Some(env), Some(_)) = (scroll_env, skip.overscan) {
         ctx.retain.add_scroll_root(id, crate::retain::scroll_roots::ScrollRoot { shape, env });
     }
     retained.into_any_element()
@@ -11911,50 +11899,35 @@ fn recorded_root(
 
     let hook = replay_hook(id, ctx.tapes.clone(), ctx.measurements.clone(), ctx.doc_path());
     let mut patch = RootPatch::None;
-    let mut retained = gpui::retained(retained_id(id), recording.token, taped_build(id, element, ctx.tapes.clone(), ctx.doc_path()))
-        .on_replay_translated(hook)
-        .cull_outset(recording.subtree.outset())
-        .reach_outset(recording.subtree.painted_outset());
-    if let Some(overscan) = recording.overscan {
-        retained = retained.relocatable(overscan);
-    }
-    if recording.ignores_text_color {
-        retained = retained.ignoring_text_color();
-    }
-    if let Some(z) = recording.lift_z {
-        retained = retained.lift_z(z);
-    }
     if let Some(env) = patch_root_env.or(box_root_env) {
         match (recording.patch_root, recording.box_root) {
             // A box root that is a patch root is one root: a patch lays it out again when a commit edits it.
             (true, true) => {
                 patch = RootPatch::Relayout;
-                retained = patch.apply(retained);
                 ctx.retain.add_patch_root(crate::retain::Unit { id, env });
                 ctx.retain.note_box_root(id);
             }
             (true, false) => {
                 patch = RootPatch::Repaint;
-                retained = patch.apply(retained);
                 ctx.retain.add_patch_root(crate::retain::Unit { id, env });
             }
             (false, true) => {
                 patch = RootPatch::Relayout;
-                retained = patch.apply(retained);
                 ctx.retain.add_box_root(crate::retain::Unit { id, env });
             }
             (false, false) => {}
         }
     }
-    if let (Some(env), Some(overscan)) = (scroll_env, recording.overscan) {
-        let shape = crate::retain::scroll_roots::RootShape {
-            token: recording.token,
-            overscan,
-            ignores_text_color: recording.ignores_text_color,
-            subtree: recording.subtree,
-            lift_z: recording.lift_z,
-            patch,
-        };
+    let shape = crate::retain::scroll_roots::RootShape {
+        token: recording.token,
+        overscan: recording.overscan,
+        ignores_text_color: recording.ignores_text_color,
+        subtree: recording.subtree,
+        lift_z: recording.lift_z,
+        patch,
+    };
+    let retained = shape.retained(id, taped_build(id, element, ctx.tapes.clone(), ctx.doc_path()), hook);
+    if let (Some(env), Some(_)) = (scroll_env, recording.overscan) {
         ctx.retain.add_scroll_root(id, crate::retain::scroll_roots::ScrollRoot { shape, env });
     }
     retained.into_any_element()

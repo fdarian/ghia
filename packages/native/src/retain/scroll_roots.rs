@@ -33,15 +33,44 @@ impl RootPatch {
     }
 }
 
-/// What the frame told gpui of the root besides its build.
+/// What the frame told gpui of the root besides its build. Every `retained` element of a root is made from it (`Self::retained`), as the
+/// frame builds it (`retained_root`, `recorded_root`) and as a translate builds it again (`GpuixView::scroll_root_element`), so that
+/// what gpui learns of a root does not depend on which of the three made it.
 #[derive(Clone)]
 pub(crate) struct RootShape {
     pub token: u64,
-    pub overscan: gpui::Pixels,
+    /// `Some` for a root a scroller may move (`Retained::relocatable`).
+    pub overscan: Option<gpui::Pixels>,
     pub ignores_text_color: bool,
     pub subtree: crate::layout::cull::Subtree,
     pub lift_z: Option<i32>,
     pub patch: RootPatch,
+}
+
+impl RootShape {
+    /// The element for the root `id`: `build` builds the subtree when gpui cannot use what it recorded of it, and `on_replay` is
+    /// told of every phase of it that gpui replays.
+    pub(crate) fn retained(
+        &self,
+        id: u64,
+        build: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::AnyElement + 'static,
+        on_replay: impl Fn(gpui::RetainedPhase, gpui::Point<gpui::Pixels>, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> gpui::Retained {
+        let mut retained = gpui::retained(crate::renderer::retained_id(id), self.token, build)
+            .on_replay_translated(on_replay)
+            .cull_outset(self.subtree.outset())
+            .reach_outset(self.subtree.painted_outset());
+        if let Some(overscan) = self.overscan {
+            retained = retained.relocatable(overscan);
+        }
+        if self.ignores_text_color {
+            retained = retained.ignoring_text_color();
+        }
+        if let Some(z) = self.lift_z {
+            retained = retained.lift_z(z);
+        }
+        self.patch.apply(retained)
+    }
 }
 
 #[derive(Clone)]
@@ -98,20 +127,11 @@ impl GpuixView {
         let view = cx.weak_entity();
         let hook = crate::renderer::replayed_hook(id, self.tapes.clone(), self.measurements.clone());
         let shape = root.shape;
-        let mut retained = gpui::retained(crate::renderer::retained_id(id), shape.token, move |window, cx| {
+        let build = move |window: &mut gpui::Window, cx: &mut gpui::App| {
             view.update(cx, |view, cx| view.build_scroll_root(id, env, window, cx))
                 .expect("the view of a window lives as long as the window draws")
-        })
-        .on_replay_translated(hook)
-        .relocatable(shape.overscan)
-        .cull_outset(shape.subtree.outset());
-        if shape.ignores_text_color {
-            retained = retained.ignoring_text_color();
-        }
-        if let Some(z) = shape.lift_z {
-            retained = retained.lift_z(z);
-        }
-        Some(shape.patch.apply(retained).into_any_element())
+        };
+        Some(shape.retained(id, build, hook).into_any_element())
     }
 }
 
