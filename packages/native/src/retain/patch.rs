@@ -387,12 +387,12 @@ impl GpuixView {
                 self.patch.decline(declining.key("RunInQuietRoot".to_owned()));
                 return None;
             }
-            // A tick that ends the run of an `<svg>`, or of a unit in a box root, is a frame built whole. A box root that something runs in is
+            // A tick that ends the run of an `<svg>`, or of a unit in a box root that its scroller moves, is a frame built whole. A box root that something runs in is
             // recorded by no frame, and the frame after the end records it (a root recorded around a unit leaves it no recording of its own:
             // gpui keeps none for a root inside a recording that its scroller moves, nor inside a region), so the patch of the last tick has
             // none for the verifier to compare. The row that holds an `<svg>` is no patch root either (a shape's run is not one a patch root
             // may hold). A unit that is the row itself, with no box root above it, is patched to the end.
-            if self.retain.is_unit(id) && (self.ends_an_svg_run(id, &unit.dynamic) || self.ends_a_run_in_a_box_root(id, &unit.dynamic)) {
+            if self.retain.is_unit(id) && (self.ends_an_svg_run(id, &unit.dynamic) || self.ends_a_run_in_a_moved_box_root(id, &unit.dynamic)) {
                 self.patch.decline(declining.key("RunEnded".to_owned()));
                 return None;
             }
@@ -410,10 +410,10 @@ impl GpuixView {
         Some(Built { units, tapes, anchors, dynamic, started, stepped })
     }
 
-    /// Whether the unit `id`, which a box root holds, found no transition running that it was found running when the frame was built whole.
-    fn ends_a_run_in_a_box_root(&self, id: u64, found: &[(u64, u8)]) -> bool {
+    /// Whether the unit `id`, which a box root that its scroller moves holds, found no transition running that it was found running when the frame was built whole.
+    fn ends_a_run_in_a_moved_box_root(&self, id: u64, found: &[(u64, u8)]) -> bool {
         found.iter().any(|&(element, bits)| bits & TRANSITION == 0 && self.retain.runs_a_transition(element))
-            && self.retain.is_in_box_root(&self.tree.lock().unwrap(), id)
+            && self.retain.is_in_moved_box_root(&self.tree.lock().unwrap(), id)
     }
 
     /// Whether the unit `id`, an `<svg>`, found no transition running that it was found running when the frame was built whole.

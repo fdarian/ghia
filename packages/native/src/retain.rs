@@ -1264,6 +1264,9 @@ struct Plan {
     /// holds an edit is the one that is laid out again (`Retain::relayout_holding`), the anchor only holds what no box
     /// root does.
     box_ids: FxHashSet<u64>,
+    /// The box roots of the frame that a `div` scroller moves where it holds them (`Node::holds`), whether the frame recorded them to be
+    /// moved or left them unrecorded for a run in them: the frame after the run records them as a root the scroller moves.
+    moved_box_ids: FxHashSet<u64>,
     /// The anchors patches laid out again since the frame: what gpui recorded of the roots in them is
     /// of the layout before, so none of those is patched until a frame is built whole.
     repainted: FxHashSet<u64>,
@@ -2526,6 +2529,7 @@ impl Retain {
         self.plan.anchor_ids.retain(|id| !gone.contains(id));
         self.plan.box_roots.retain(|unit| !gone.contains(&unit.id));
         self.plan.box_ids.retain(|id| !gone.contains(id));
+        self.plan.moved_box_ids.retain(|id| !gone.contains(id));
         self.plan.repainted.retain(|id| !gone.contains(id));
         self.plan.enclosing_forgotten.retain(|id| !gone.contains(id));
         self.box_candidates.retain(|id| !gone.contains(id));
@@ -3423,9 +3427,26 @@ impl Retain {
         false
     }
 
-    /// Whether a box root of the last frame built whole is above `id` in the tree.
-    pub(crate) fn is_in_box_root(&self, tree: &crate::retained_tree::RetainedTree, id: u64) -> bool {
-        self.nested_in(tree, id, &self.plan.box_ids)
+    /// Keeps the node `at`, a box root candidate, as one its `div` scroller moves where it holds it, for `Self::is_in_moved_box_root`.
+    fn note_box_moved(&mut self, at: usize) {
+        let node = &self.nodes[at];
+        // As `add_scroll_root`: a pass that rebuilds a frame to compare it, or only lays out, leaves the plan as the frame made it.
+        if node.box_root && node.holds() && !(self.reference || self.layout_only || self.deferred) {
+            self.plan.moved_box_ids.insert(node.id);
+        }
+    }
+
+    /// Whether a box root of the last frame built whole that its scroller moves (`Plan::moved_box_ids`) is above `id` in the tree: gpui
+    /// keeps no recording for a root inside a recording that is moved.
+    pub(crate) fn is_in_moved_box_root(&self, tree: &crate::retained_tree::RetainedTree, id: u64) -> bool {
+        let mut at = tree.elements.get(&id).and_then(|element| element.parent);
+        while let Some(up) = at {
+            if self.plan.box_ids.contains(&up) && self.plan.moved_box_ids.contains(&up) {
+                return true;
+            }
+            at = tree.elements.get(&up).and_then(|element| element.parent);
+        }
+        false
     }
 
     /// Whether an element of `roots` is above `id` in the tree.
@@ -3920,6 +3941,7 @@ impl Retain {
                 self.nodes.push(node);
                 self.below.push(Below::default());
                 self.settle(at as usize);
+                self.note_box_moved(at as usize);
                 self.relocation.planned += u32::from(planned);
                 if let Some(record) = self.records.get_mut(&entry.id) {
                     record.seasoned = true;
@@ -4066,6 +4088,7 @@ impl Retain {
         self.settle(at);
         let recording = self.to_record(at);
         self.nodes[at].wrapped = recording.as_ref().map(|recording| recording.overscan);
+        self.note_box_moved(at);
         let id = self.nodes[at].id;
         if self.recording_as(at, self.nodes[at].box_candidate, true).is_some_and(|recording| recording.box_root) {
             self.box_candidates.insert(id);

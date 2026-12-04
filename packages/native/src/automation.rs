@@ -890,11 +890,19 @@ pub struct Clips {
     pub y: bool,
 }
 
+impl Clips {
+    pub(crate) fn of(axes: crate::scroll::Axes) -> Self {
+        Self { x: axes.x != crate::scroll::Overflow::Visible, y: axes.y != crate::scroll::Overflow::Visible }
+    }
+}
+
 /// How far the content of the box reaches past its padding box, right and down, on the axes `flags` does not clip.
 fn content_overflow(window: &mut Window, layout_id: gpui::LayoutId, flags: u8, border_box: Bounds<Pixels>, insets: &LayoutInsets) -> gpui::Size<Pixels> {
     if flags & HostFlags::MEASURES_OVERFLOW == 0 {
         return gpui::size(px(0.0), px(0.0));
     }
+    // The content size is measured from the padding-box origin (the border is not in it, `Window::layout_content_size`), so what is past the
+    // padding box is what it holds beyond the padding box's own size.
     let content = window.layout_content_size(layout_id);
     let padding_width = border_box.size.width - insets.border.left - insets.border.right;
     let padding_height = border_box.size.height - insets.border.top - insets.border.bottom;

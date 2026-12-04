@@ -12454,8 +12454,7 @@ fn build_element_unpumped(
     let Some(element) = tree.elements.get(&id) else {
         return absent_host(id);
     };
-    // Its stacking context is the anonymous box around it (`viewport::root_context`), so it forms one only as its own style does.
-    let is_document_root = stacking_root && crate::viewport::role_of(tree, element) == Some(crate::viewport::Role::Root);
+    let stacking_root = crate::viewport::roots_context(tree, element, stacking_root);
     // The states of a generated box (`.btn:hover::before`) are those of the element it belongs to.
     let state_id = crate::layout::generated::state_owner(id);
     crate::perf_counters::element_built();
@@ -12795,7 +12794,7 @@ fn build_element_unpumped(
             ctx.custom_registry.destroy_unless(id, host);
             if crate::layout::contents::is_display_contents(element) {
                 ctx.retain.exclude(crate::retain::Exclusion::DisplayContents);
-                build_contents_container(element, style, stacking_root && !is_document_root, ctx, window, cx)
+                build_contents_container(element, style, stacking_root, ctx, window, cx)
             } else {
                 ctx.text_box_trim = crate::css::text_box::requested(
                     style,
@@ -12803,7 +12802,7 @@ fn build_element_unpumped(
                     &ctx.inherited.colors,
                     &ctx.inherited.lengths,
                 );
-                build_host_container(element, style, (stacking_root && !is_document_root) || pseudo_context, lift_absorbed, places_absolute, escapes, ctx, window, cx)
+                build_host_container(element, style, stacking_root || pseudo_context, lift_absorbed, places_absolute, escapes, ctx, window, cx)
             }
         }
         "virtual-list" => {
@@ -13413,7 +13412,7 @@ pub(crate) fn build_host_container(
         el = crate::scroll::on_translated(el, window.window_handle().window_id(), element.id, ctx.tree_handle.clone());
     }
     let outer_scroller = ctx.scroller;
-    if let Some(handle) = ctx.scroll_handles.get(&element.id) {
+    if let Some(handle) = ctx.scroll_handles.get(&element.id).cloned() {
         // Its offset is part of what the build read (the key sees it move), and so is where its
         // children are. A hidden one is only moved by script, and that is a change like any other.
         let offset = handle.offset();
@@ -13422,15 +13421,7 @@ pub(crate) fn build_host_container(
             gpui::point(false, false),
             |axes| gpui::point(axes.x.scrolls_for_user(), axes.y.scrolls_for_user()),
         );
-        // The document is declared to scroll (`<html>` is `auto` whatever its content) and has the window for a box before its first
-        // layout: unlike a `div` scroller's content, what it holds is not recorded to be moved before it is known to overflow, or a page that
-        // never scrolls keeps recordings made for a scroller it never was.
-        let document = crate::viewport::role_of(ctx.tree, element) == Some(crate::viewport::Role::Root);
-        let moves = crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared)
-            .filter(|_| !document || handle.padding_box().size.width > gpui::px(0.0));
-        if document {
-            ctx.retain.note_document_scroller(moves.is_some());
-        }
+        let moves = crate::viewport::scroller(ctx, element, &handle, window, declared);
         if declared.x || declared.y {
             ctx.retain.exclude(crate::retain::Exclusion::Scroller);
         }
@@ -13467,10 +13458,7 @@ pub(crate) fn build_host_container(
         selection_start,
         ctx.scroll_handles.contains_key(&element.id),
         collapsed_table,
-        Some({
-            let axes = style.map_or(crate::viewport::VISIBLE, crate::scroll::Axes::of);
-            crate::automation::Clips { x: axes.x != crate::scroll::Overflow::Visible, y: axes.y != crate::scroll::Overflow::Visible }
-        }),
+        Some(crate::automation::Clips::of(style.map_or(crate::viewport::VISIBLE, crate::scroll::Axes::of))),
         scroll_report,
     );
     if let Some(handle) = ctx.focus_handles.get(&element.id) {

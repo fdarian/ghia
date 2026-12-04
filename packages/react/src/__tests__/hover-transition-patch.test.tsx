@@ -362,7 +362,7 @@ describeNative("a hover whose element transitions colours", { timeout: TIMEOUT }
 })
 
 /** What the pages below do with a colour transition that runs in a root a frame built whole records, or does not. */
-type Layout = "column" | "unit" | "list" | "scroller" | "flow-scroller" | "wrapped-scroller" | "table-beside" | "hidden-beside" | "unit-scroller" | "box" | "anchor" | "asleep"
+type Layout = "column" | "unit" | "list" | "scroller" | "flow-scroller" | "wrapped-scroller" | "table-beside" | "hidden-beside" | "unit-scroller" | "box" | "box-fits" | "anchor" | "asleep"
 
 let tintRows!: (tinted: boolean) => void
 let editPage!: (edit: number) => void
@@ -437,9 +437,10 @@ function Layouts(props: { layout: Layout; variant?: Variant }) {
       </div>
     )
   }
-  if (props.layout === "box" || props.layout === "anchor" || props.layout === "asleep") {
-    // Rows with no hover style: a root that holds a row that has one is no box root.
-    const plain = Array.from({ length: COUNT }, (_, index) => (
+  if (props.layout === "box" || props.layout === "box-fits" || props.layout === "anchor" || props.layout === "asleep") {
+    // Rows with no hover style: a root that holds a row that has one is no box root. `box-fits` is `box` in a document that has nothing to
+    // scroll: no scroller moves the box.
+    const plain = Array.from({ length: props.layout === "box-fits" ? 4 : COUNT }, (_, index) => (
       <div
         key={index}
         testId={`row-${index}`}
@@ -449,12 +450,14 @@ function Layouts(props: { layout: Layout; variant?: Variant }) {
     const style =
       props.layout === "box"
         ? { width: 200, height: ROW * (COUNT + 1), flexDirection: "column" }
+        : props.layout === "box-fits"
+          ? { width: 200, height: ROW * 5, flexDirection: "column" }
         : props.layout === "asleep"
           ? { width: 200, height: ROW * 3, flexDirection: "column", overflow: "hidden" }
           : { width: 200, height: ROW * (COUNT + 2), flexDirection: "column", overflow: "scroll", scrollbarWidth: "none" }
     return (
       <div testId={props.layout} style={style}>
-        <div testId="caption" style={props.layout === "box" || props.layout === "asleep" ? { width: 200, height: ROW, flexShrink: 0 } : { flexShrink: 0 }}>{`caption ${edit}`}</div>
+        <div testId="caption" style={props.layout === "box" || props.layout === "box-fits" || props.layout === "asleep" ? { width: 200, height: ROW, flexShrink: 0 } : { flexShrink: 0 }}>{`caption ${edit}`}</div>
         {plain}
       </div>
     )
@@ -906,6 +909,28 @@ describeNative("a colour transition that runs in a root that a patch builds", { 
       if (layout === "box") expect(shown.on.unpatchable.RunEnded, "the tick that ends the run").toBe(1)
     })
   }
+
+  // The tick that ends the run is built whole only for a box root that its scroller moves (`RunEnded`): a box in a document with nothing to scroll is
+  // recorded where it is, and the unit in it is patched to the end.
+  it("patches the tick that ends the run of a row in a box that no scroller moves", async () => {
+    const shown = await played("box-fits", (renderer, snap) => {
+      editPage(1)
+      renderer.drawFrame()
+      snap("edited")
+      flushSync(() => {
+        tintRows(true)
+        editPage(2)
+      })
+      renderer.drawFrame()
+      snap("tinted")
+      for (const ticks of [3, 3, 3, 6]) {
+        elapse(renderer, FRAME * ticks)
+        snap(`after-${ticks}`)
+      }
+    })
+    sameAsOff(shown)
+    expect(shown.on.unpatchable.RunEnded, "the tick that ends the run").toBeUndefined()
+  })
 
   // A transition asleep on a row nobody sees (`Retain::dormant`) is a run that goes on: the edit of a caption in the box around it starts no run,
   // and stays a patch (`RunInRelaidRoot` counts what is in `dormant` too).

@@ -62,6 +62,34 @@ pub(crate) fn root_context(root: gpui::AnyElement, tree: &RetainedTree, scroll: 
     context.child(root).into_any_element()
 }
 
+/// Whether an element built as a root of a stacking context (`stacking_root`, which the frame sets for the element it starts at, and
+/// the anchors and rows set for theirs) is one for what is below it. `<html>` is the element the frame starts at, and its context is
+/// the box around it (`root_context`), so it forms one only as its own style does; retention and the build both read this, so
+/// that what retention records of `<html>` is what gpui builds.
+pub(crate) fn roots_context(tree: &RetainedTree, element: &RetainedElement, stacking_root: bool) -> bool {
+    stacking_root && role_of(tree, element) != Some(Role::Root)
+}
+
+/// The `Scroller` the element gives what it holds, if it is a scroller whose content can move (`Scroller::of`). The document is
+/// declared to scroll (`<html>` is `auto` whatever its content) and has the window for a box before its first layout: unlike a `div`
+/// scroller's content, what it holds is not recorded to be moved before it is known to overflow, or a page that never scrolls keeps
+/// recordings made for a scroller it never was. Retention is told whether the document has one (`note_document_scroller`).
+pub(crate) fn scroller(
+    ctx: &mut BuildCtx,
+    element: &RetainedElement,
+    handle: &gpui::ScrollHandle,
+    window: &gpui::Window,
+    declared: gpui::Point<bool>,
+) -> Option<crate::retain::Scroller> {
+    let document = role_of(ctx.tree, element) == Some(Role::Root);
+    let scroller = crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared)
+        .filter(|_| !document || handle.padding_box().size.width > gpui::px(0.0));
+    if document {
+        ctx.retain.note_document_scroller(scroller.is_some());
+    }
+    scroller
+}
+
 pub(crate) const VISIBLE: Axes = Axes { x: Overflow::Visible, y: Overflow::Visible };
 
 /// What the root decides in its build and the body, built inside it, builds from; and the styles the two are painted
