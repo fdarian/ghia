@@ -344,16 +344,27 @@ describeNative("the content of a div scroller moved by a wheel", { timeout: TIME
     expect(on.counters.held["Thumb.appear"]).toBeLessThanOrEqual(1)
   })
 
-  it("builds the frame whole when a root that culling left out would come into reach, never an empty one", () => {
-    // Rows in the flow are left out of the frame far from the view; a scroll that brings one within the overscan builds it.
-    const steps = Array.from({ length: 30 }, () => 40)
-    const on = run(true, "flow", steps, points)
-    const off = run(false, "flow", steps, points)
-    expect(on.frames).toEqual(off.frames)
-    expect(on.counters.mispredicted).toBe(0)
-    expect(on.counters.held["NotRelocatable.entered"], "a culled row came into reach").toBeGreaterThan(0)
-    if (!verifying) expect(on.counters.patched).toBeGreaterThan(0)
-  })
+  // The rows in a box with a background that holds all of them (a chat's column of messages, too big to be a root) are built in the
+  // surroundings gpui captured at each row, which include that box.
+  for (const [what, options] of [
+    ["the flow", {}],
+    ["a box that holds all the rows", { wrapper: true }],
+  ] as const) {
+    it(`builds a root that culling left out in ${what} where it is when a scroll brings it into reach, never an empty one, and the picture is the build's`, () => {
+      // Rows in the flow are left out of the frame far from the view; a scroll that brings one within the overscan builds it where it is.
+      const steps = Array.from({ length: 30 }, () => 40)
+      const on = run(true, "flow", steps, points, false, options)
+      const off = run(false, "flow", steps, points, false, options)
+      expect(on.frames).toEqual(off.frames)
+      expect(on.counters.mispredicted).toBe(0)
+      // The verifier compares each of these translates with the frame built whole (a mismatch fails `unmount`).
+      expect(on.counters.runsRebuilt, "a culled row came into reach and was built where it is").toBeGreaterThan(0)
+      if (verifying) return
+      expect(on.counters.held["NotRelocatable.entered"]).toBe(0)
+      expect(on.translated, "every step is a translate").toEqual(steps.map(() => true))
+      expect(Object.values(on.counters.applyDeclines).filter((count) => count > 0), "no build declined").toEqual([])
+    })
+  }
 
   it("is a whole frame while the accessibility tree is built, and the same picture", () => {
     const frame = (translate: boolean) => {

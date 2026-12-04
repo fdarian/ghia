@@ -997,6 +997,43 @@ describeNative("a row of a div scroller with a colour transition under the hover
     }
   })
 
+  // A patch rewrites the recording of a row and its text layouts are new ones, which the translates that follow move: the next patch of
+  // the row is compared with the layouts the rewrite made, however far the row has been moved since the frame built it.
+  const patchedAfterTranslates = (mode: Mode) => {
+    const { renderer, unmount } = open("v3", mode, { transition: false })
+    try {
+      const patches: number[] = []
+      const roll = () => {
+        for (let index = 0; index < ROUNDS; index++) {
+          tick(renderer, 2)
+          tick(renderer, undefined)
+        }
+      }
+      move(renderer, 1)
+      roll()
+      for (const at of [{ x: 190, y: 100 }, { x: 50, y: 100 }, { x: 190, y: 100 }]) {
+        patches.push(
+          frames(renderer, () => {
+            renderer.nativeSimulateMouseMove(at.x, at.y)
+            renderer.dispatchNativeEvents()
+            renderer.drawFrame()
+          }).patchedFrames,
+        )
+        roll()
+      }
+      return { patches, shown: picture(renderer), mismatches: renderer.getRetainedCounters().mismatches }
+    } finally {
+      unmount()
+    }
+  }
+
+  it("patches the hovers of rows whose recordings earlier patches rewrote and translates moved a long way", () => {
+    const on = patchedAfterTranslates("on")
+    expect(on.mismatches).toBe(0)
+    expect(on.shown).toBe(patchedAfterTranslates("patch-off").shown)
+    if (!verifying) expect(on.patches.every((count) => count >= 1), `patched frames of each hover: ${on.patches}`).toBe(true)
+  })
+
   const commitTo = (transition: boolean) => {
     const { renderer, unmount } = open("v3", "on", { transition })
     try {

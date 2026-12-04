@@ -171,9 +171,20 @@ thread_local! {
     /// `PARENTS` the other way round, kept with it: the lists nested in each list, for a registry to find what a root holds
     /// without asking every list it has whether it is nested in one.
     static CHILDREN: RefCell<FxHashMap<u64, FxHashSet<u64>>> = RefCell::new(FxHashMap::default());
+    static SHIFT_SCRATCH: RefCell<ShiftScratch> = RefCell::new(ShiftScratch::default());
     static SERIAL: Cell<u64> = const { Cell::new(1) };
     /// The serial of the list the write being made is recorded into, see [`owner`].
     static OWNER: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many roots' entries the scratch of a translate keeps whatever the translate after a bigger one moves.
+const SHIFT_SCRATCH_KEPT: usize = 256;
+
+#[derive(Default)]
+struct ShiftScratch {
+    /// For each root of the translate, the boxes it wrote and the lists it holds.
+    moves: Vec<(Vec<u64>, FxHashSet<u64>)>,
+    pending: Vec<u64>,
 }
 
 /// The writes of one phase of one subtree, in the order they were made. Once it has been
@@ -529,6 +540,15 @@ fn place_owners(placed: &mut FxHashMap<u64, Placed>, count: usize, owner_at: imp
     }
 }
 
+/// Where each list wrote in a sequence of `len` items, made from the sequence when `placed` has none.
+fn placed_of(placed: &mut Option<FxHashMap<u64, Placed>>, len: usize, owner_at: impl Fn(usize) -> u64) -> &FxHashMap<u64, Placed> {
+    placed.get_or_insert_with(|| {
+        let mut placed = FxHashMap::default();
+        place_owners(&mut placed, len, &owner_at, 0);
+        placed
+    })
+}
+
 /// The runs of a sequence of `len` items that the lists in `held` wrote, in order, with the ones that touch made one: found by
 /// list in `placed`, which is made from the sequence when it is not there.
 fn runs_held_by(
@@ -537,11 +557,7 @@ fn runs_held_by(
     owner_at: impl Fn(usize) -> u64,
     held: &FxHashSet<u64>,
 ) -> Vec<std::ops::Range<usize>> {
-    let placed = placed.get_or_insert_with(|| {
-        let mut placed = FxHashMap::default();
-        place_owners(&mut placed, len, &owner_at, 0);
-        placed
-    });
+    let placed = placed_of(placed, len, &owner_at);
     let mut runs: Vec<std::ops::Range<usize>> = held.iter().filter_map(|list| placed.get(list)).flat_map(Placed::runs).collect();
     runs.sort_unstable_by_key(|run| run.start);
     let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(runs.len());
@@ -794,17 +810,27 @@ impl<T> Layered<T> {
     /// every replay that puts one of them back. Like [`Self::replace`] it asks the index for the writes of those lists and does
     /// not look at the others, so a translate that moves some rows of a page pays for what they wrote and not for the page.
     pub(crate) fn shift(&mut self, held: &FxHashSet<u64>, by: Point<Pixels>, mut moves: impl FnMut(&mut T, Point<Pixels>)) {
-        for run in runs_held_by(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner(), held) {
-            for slot in &mut self.pending[run] {
-                match slot {
-                    Slot::One(value, _) => moves(value, by),
-                    Slot::Live(live) => live.delta = live.delta + by,
+        // The runs of two lists never touch the same item, so they are moved as the index gives them: merging the runs
+        // that touch is for a patch that takes them out, and costs the allocations a translate of every root would repeat.
+        let placed_pending = placed_of(&mut self.placed_pending, self.pending.len(), |at| self.pending[at].owner());
+        for list in held {
+            let Some(placed) = placed_pending.get(list) else { continue };
+            for run in placed.runs() {
+                for slot in &mut self.pending[run] {
+                    match slot {
+                        Slot::One(value, _) => moves(value, by),
+                        Slot::Live(live) => live.delta = live.delta + by,
+                    }
                 }
             }
         }
-        for run in runs_held_by(&mut self.placed, self.owners.len(), |at| self.owners[at], held) {
-            for value in &mut self.read[run] {
-                moves(value, by);
+        let placed_read = placed_of(&mut self.placed, self.owners.len(), |at| self.owners[at]);
+        for list in held {
+            let Some(placed) = placed_read.get(list) else { continue };
+            for run in placed.runs() {
+                for value in &mut self.read[run] {
+                    moves(value, by);
+                }
             }
         }
     }
@@ -884,23 +910,27 @@ impl Roots {
     /// Every list that [`Self::hold`] holds: the roots and the lists nested in them, however deep.
     pub(crate) fn lists(&self) -> FxHashSet<u64> {
         let mut lists: FxHashSet<u64> = self.0.iter().copied().collect();
-        CHILDREN.with(|children| {
-            let children = children.borrow();
-            let mut pending: Vec<u64> = self.0.clone();
-            while let Some(list) = pending.pop() {
-                for child in children.get(&list).into_iter().flatten() {
-                    if lists.insert(*child) {
-                        pending.push(*child);
-                    }
-                }
-            }
-        });
+        add_nested(&mut lists, &mut self.0.clone());
         lists
     }
 
     pub(crate) fn extend(&mut self, other: Roots) {
         self.0.extend(other.0);
     }
+}
+
+/// Adds to `lists` the lists nested in the ones in `pending`, however deep, and empties `pending`.
+fn add_nested(lists: &mut FxHashSet<u64>, pending: &mut Vec<u64>) {
+    CHILDREN.with(|children| {
+        let children = children.borrow();
+        while let Some(list) = pending.pop() {
+            for child in children.get(&list).into_iter().flatten() {
+                if lists.insert(*child) {
+                    pending.push(*child);
+                }
+            }
+        }
+    });
 }
 
 /// Which row each list belongs to, for the registries to put what rows wrote in the order of the rows
@@ -1035,6 +1065,18 @@ impl Tape {
         Roots([&self.prepaint, &self.paint].into_iter().chain(&self.lifted).map(|entries| entries.serial).collect())
     }
 
+    /// [`Roots::lists`] of this tape, into `lists`, which a caller that asks for every root of a translate keeps for the next
+    /// (`pending` is scratch).
+    fn lists_into(&self, lists: &mut FxHashSet<u64>, pending: &mut Vec<u64>) {
+        lists.clear();
+        pending.clear();
+        for entries in [&self.prepaint, &self.paint].into_iter().chain(&self.lifted) {
+            lists.insert(entries.serial);
+            pending.push(entries.serial);
+        }
+        add_nested(lists, pending);
+    }
+
     /// Calls `visit` with the data of every write to the registry of `kind`, and how far from where
     /// it was made it is made now (none).
     pub(crate) fn each(&self, kind: Kind, visit: &mut dyn FnMut(&dyn Any, Point<Pixels>)) {
@@ -1042,6 +1084,17 @@ impl Tape {
             entries.walk(Point::default(), DocBase::relative(&self.doc), false, &mut |effect, offset, _| {
                 if effect.kind() == kind {
                     visit(effect.data(), offset);
+                }
+            });
+        }
+    }
+
+    /// [`Self::each`] with the serial of the list each write is in, which the registries that answer by list (the boxes) are given.
+    fn each_in_list(&self, kind: Kind, visit: &mut dyn FnMut(&dyn Any, Point<Pixels>, u64)) {
+        for entries in [&self.prepaint, &self.paint].into_iter().chain(&self.lifted) {
+            entries.walk(Point::default(), DocBase::relative(&self.doc), false, &mut |effect, offset, _| {
+                if effect.kind() == kind {
+                    visit(effect.data(), offset, entries.serial);
                 }
             });
         }
@@ -1243,6 +1296,9 @@ pub(crate) struct TapeStore {
     /// The roots a commit took out of the tree or put in it that a frame which moves the content of a scroller took out of the frame
     /// or built, which have not been settled in the registries yet ([`TapeStore::settle_rows`]).
     membership: RefCell<Membership>,
+    /// The roots of a `div` scroller that a translate built where they are, with the tape each build captured, which the registries
+    /// take in the place of what the build before wrote once the frame is drawn ([`TapeStore::settle_adopted`]).
+    rebuilt: RefCell<Vec<(u64, SharedTape)>>,
     /// The path each root a frame visited has in the document, as the frame has it ([`TapeStore::visited`]), for the hook of a root
     /// to put its text under the path the root has now, whatever the frame that made the hook had.
     docs: RefCell<FxHashMap<u64, DocPath>>,
@@ -1382,29 +1438,37 @@ impl TapeStore {
     /// writes (the boxes of elements it no longer writes are forgotten, the others published as the patch left them),
     /// and the frame that replays or compares the root finds `captured`.
     pub(crate) fn replace_recorded(&self, window: WindowId, root: u64, captured: &SharedTape, moved: Point<Pixels>) {
+        self.replace_writes(window, root, captured, moved);
+        self.tapes.borrow_mut().insert(root, captured.clone());
+    }
+
+    /// What `captured` wrote, `moved` from where it was written, is what the registries have for `root` in the place of what its last
+    /// build wrote. A root that has no tape yet has nothing to replace, and what `captured` wrote is added.
+    fn replace_writes(&self, window: WindowId, root: u64, captured: &SharedTape, moved: Point<Pixels>) {
         let old = self.tapes.borrow().get(&root).cloned();
-        if let Some(old) = old {
-            {
-                let (old, new) = (old.borrow(), captured.borrow());
-                let roots = old.roots();
-                crate::text::replace(window, &roots, &new.lives(moved));
-                let mut written = FxHashSet::default();
-                new.each(Kind::Bounds, &mut |data, offset| {
-                    written.insert(crate::automation::id_of_bounds_write(data));
-                    crate::automation::publish_captured_bounds(data, offset + moved);
-                });
-                let mut gone = Vec::new();
-                old.each(Kind::Bounds, &mut |data, _| {
-                    let id = crate::automation::id_of_bounds_write(data);
-                    if !written.contains(&id) {
-                        gone.push(id);
-                    }
-                });
-                crate::automation::forget_boxes(window, &gone);
-            }
+        let new = captured.borrow();
+        let roots = old.as_ref().map_or_else(|| Roots(Vec::new()), |old| old.borrow().roots());
+        crate::text::replace(window, &roots, &new.lives(moved));
+        let before = OWNER.get();
+        let mut written = FxHashSet::default();
+        new.each_in_list(Kind::Bounds, &mut |data, offset, list| {
+            written.insert(crate::automation::id_of_bounds_write(data));
+            OWNER.set(list);
+            crate::automation::publish_captured_bounds(data, offset + moved);
+        });
+        OWNER.set(before);
+        if let Some(old) = &old {
+            let mut gone = Vec::new();
+            old.borrow().each(Kind::Bounds, &mut |data, _| {
+                let id = crate::automation::id_of_bounds_write(data);
+                if !written.contains(&id) {
+                    gone.push(id);
+                }
+            });
+            crate::automation::forget_boxes(window, &gone);
+            drop(new);
             captured.borrow_mut().takes_place_of(&old.borrow());
         }
-        self.tapes.borrow_mut().insert(root, captured.clone());
     }
 
     /// The lists the last build of `root` wrote into, for the registries to find what it wrote.
@@ -1426,6 +1490,22 @@ impl TapeStore {
         OWNER.set(before);
         drop(new);
         captured.borrow_mut().takes_place_of(&old.borrow());
+        self.tapes.borrow_mut().insert(root, captured.clone());
+    }
+
+    /// A translate builds `root`, a child of a `div` scroller that culling left out, where it is, and `captured` is the tape of the
+    /// build, which wrote nothing into the registries: the translate may be declined, and then the frame built whole writes them.
+    pub(crate) fn note_rebuilt(&self, root: u64, captured: SharedTape) {
+        self.rebuilt.borrow_mut().push((root, captured));
+    }
+
+    /// The frame that built `root` where it is was drawn: what `captured` wrote is what the registries have for it, where what its
+    /// last build wrote was (the writes keep their order among the writes of the other roots, which an append at the end would not
+    /// do, and a reorder of every root of the scroller would cost a pass over all of them), and the frames that replay the root find
+    /// `captured`.
+    fn replace_rebuilt(&self, window: WindowId, root: u64, captured: &SharedTape) {
+        self.replace_writes(window, root, captured, Point::default());
+        self.moved.borrow_mut().remove(&root);
         self.tapes.borrow_mut().insert(root, captured.clone());
     }
 
@@ -1459,24 +1539,41 @@ impl TapeStore {
     /// registries twice. All the roots of a translate come in one call, so each registry is asked once and finds the writes of the
     /// roots by list, not by looking at every write for each root.
     pub(crate) fn shift_all(&self, window: WindowId, roots: &[u64], shift: Point<Pixels>) {
-        let mut moves = Vec::with_capacity(roots.len());
         {
             let mut rows = self.rows.borrow_mut();
             let mut moved = self.moved.borrow_mut();
-            let tapes = self.tapes.borrow();
             for root in roots {
                 rows.kept.insert(*root);
                 let at = moved.entry(*root).or_default();
                 *at = *at + shift;
-                let tape = tapes.get(root).expect("a root that a frame moves has the tape of the build it was recorded from").borrow();
-                let mut boxes = Vec::new();
-                tape.each(Kind::Bounds, &mut |data, _| boxes.push(crate::automation::id_of_bounds_write(data)));
-                moves.push((boxes, tape.roots().lists()));
             }
         }
-        crate::automation::shift(window, &moves, shift);
-        let held: Vec<_> = moves.iter().map(|(_, held)| held).collect();
-        crate::text::shift(window, &held, shift);
+        // A translate asks this of every root of the scroller, hidden ones too: what each root's entry holds is kept between
+        // calls and not allocated again for each.
+        SHIFT_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let scratch = &mut *scratch;
+            if scratch.moves.len() < roots.len() {
+                scratch.moves.resize_with(roots.len(), Default::default);
+            }
+            let tapes = self.tapes.borrow();
+            for (root, entry) in roots.iter().zip(&mut scratch.moves) {
+                let tape = tapes.get(root).expect("a root that a frame moves has the tape of the build it was recorded from").borrow();
+                entry.0.clear();
+                tape.each(Kind::Bounds, &mut |data, _| entry.0.push(crate::automation::id_of_bounds_write(data)));
+                tape.lists_into(&mut entry.1, &mut scratch.pending);
+            }
+            let moves = &scratch.moves[..roots.len()];
+            crate::automation::shift(window, moves, shift);
+            let held: Vec<_> = moves.iter().map(|(_, held)| held).collect();
+            crate::text::shift(window, &held, shift);
+            // What an outsized translate (a scroller of thousands of roots) grew the scratch to is not kept for the smaller ones after it.
+            let kept = roots.len().max(SHIFT_SCRATCH_KEPT);
+            if scratch.moves.len() > kept {
+                scratch.moves.truncate(kept);
+                scratch.moves.shrink_to_fit();
+            }
+        });
     }
 
     /// [`Self::shift_all`] for one root.
@@ -1569,6 +1666,12 @@ impl TapeStore {
     }
 
     fn settle(&self, window: WindowId, adopted: bool) -> bool {
+        let rebuilt = std::mem::take(&mut *self.rebuilt.borrow_mut());
+        if adopted {
+            for (root, captured) in &rebuilt {
+                self.replace_rebuilt(window, *root, captured);
+            }
+        }
         let planned = std::mem::take(&mut *self.membership.borrow_mut());
         let membership = if adopted { planned } else { Membership::default() };
         let changed = !(membership.removed.is_empty() && membership.entered.is_empty());
@@ -3003,7 +3106,11 @@ mod tests {
             let (mut found, mut scanned) = (make(), make());
             for (at, root) in [&outer, &second, &writes_nothing, &replayed, &nested_in_second, &other, &outer].into_iter().enumerate() {
                 let by = down(-(at as f32) - 1.0);
-                found.shift(&root.borrow().roots().lists(), by, |value, by| *value += f32::from(by.y) as i32);
+                // The runs of the index are the runs a walk of the writes finds (`runs_held_by` checks it in a test build).
+                let held = root.borrow().roots().lists();
+                runs_held_by(&mut found.placed_pending, found.pending.len(), |at| found.pending[at].owner(), &held);
+                runs_held_by(&mut found.placed, found.owners.len(), |at| found.owners[at], &held);
+                found.shift(&held, by, |value, by| *value += f32::from(by.y) as i32);
                 shift_by_scanning(&mut scanned, &root.borrow().roots(), by);
                 assert_eq!(laid(&found), laid(&scanned), "{name}: after root {at}");
             }
@@ -3054,6 +3161,25 @@ mod tests {
         assert_eq!(tapes_batched.moved(1), by);
         assert_eq!(x_of(batched, 1), Some(1.0 - 7.0), "the box of a root that was replayed moved");
         assert_eq!(x_of(batched, 6), Some(6.0), "the box of a root that is not in the translate did not");
+    }
+
+    #[test]
+    fn the_scratch_of_a_translate_does_not_keep_what_an_outsized_translate_grew_it_to() {
+        let window = WindowId::from(927);
+        crate::automation::forget_window(window);
+        let tapes = TapeStore::default();
+        tapes.begin_rows();
+        let rows = (SHIFT_SCRATCH_KEPT as u64) * 2;
+        for row in 1..=rows {
+            built_row(&tapes, window, 100, row);
+        }
+        tapes.fold_rows(window);
+        let kept = || SHIFT_SCRATCH.with(|scratch| scratch.borrow().moves.len());
+        let by = gpui::point(gpui::px(-1.0), gpui::px(0.0));
+        tapes.shift_all(window, &(1..=rows).collect::<Vec<_>>(), by);
+        assert_eq!(kept(), rows as usize, "a translate of every root has an entry for each");
+        tapes.shift_all(window, &[1, 2], by);
+        assert_eq!(kept(), SHIFT_SCRATCH_KEPT, "the translate after it keeps no more than the bound");
     }
 
     /// What a frame that brought rows in leaves a registry as, said as plainly as can be: the writes of the rows (a row is the list

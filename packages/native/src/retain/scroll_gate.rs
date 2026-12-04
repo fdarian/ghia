@@ -344,6 +344,7 @@ impl GpuixView {
             }
             crate::observers::sweep_after_translate(window.window_handle(), window.viewport_size(), &reports, &sweep_tree, &callback, cx);
         })));
+        super::scroll_roots::install(window, view.clone());
         let moved_tapes = self.tapes.clone();
         window.set_scroll_patch_moved(Some(Rc::new(move |window: &mut gpui::Window, _: &mut gpui::App, shift: gpui::Point<gpui::Pixels>, roots: &[gpui::GlobalElementId]| {
             let roots: Vec<u64> = roots

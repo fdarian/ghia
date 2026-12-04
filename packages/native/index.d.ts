@@ -3011,6 +3011,12 @@ export interface ScrollPatchCounters {
   rowsRebuilt: number
   /** The rows those frames took out of the frame. */
   rowsRemoved: number
+  /** The roots of a `div` scroller that those frames built again where they were, because the scroll put a culled one into reach. */
+  runsRebuilt: number
+  /** Of those, the roots whose recording ran out of its region where culling would keep them: the others were culled roots that came into reach. */
+  runsUncovered: number
+  /** The roots whose recording does not cover where the scroll put them and that stayed clear of the clip, which the frames moved as they were. */
+  runsApart: number
   /**
    * The presentations whose damage carried a shift, not the copies made: a platform may draw such a frame whole
    * (a window that is not opaque, a composed window, a target that is not valid, a shift that does not fit the target).

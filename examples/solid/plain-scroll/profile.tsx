@@ -20,6 +20,7 @@
 //                             divider  a 1 px childless div between cards; wrapper  the cards sit in a content div with a background;
 //                             tall     one card in 10 is 1500 px (> 2 viewports) with a background; code  every 5th card has a
 //                             <pre style="overflow-x:auto"> of long lines; sticky  sticky section headers every 10 cards
+//   DOCUMENT=1               the page is the document's: its content is a child of <body> with no scroller, and `<html>` scrolls
 //   CHAT_MESSAGES=50          messages of the chat page
 //   EVENTS, TICKS             override the counts above
 //   OUT=file                  also writes the numbers of the run as JSON
@@ -70,6 +71,7 @@ const feedFlags = new Set<FeedFlag>(
   }),
 )
 if (feedFlags.size > 0 && PAGE !== "feed") throw new Error("FEED_FLAGS is for PAGE=feed")
+const DOCUMENT = process.env.DOCUMENT === "1"
 const CHAT_MESSAGES = Number(process.env.CHAT_MESSAGES ?? "50")
 const TICKS = Number(process.env.TICKS ?? "300")
 const TICK_MS = 1000 / 120
@@ -81,7 +83,7 @@ const root = createTestRoot({ ...WINDOW, appearance: "light" })
 const renderer = root.renderer
 renderer.setA11yActive(false)
 let handleOf: (() => PageHandle) | undefined
-root.render(() => <App page={PAGE} feedFlags={feedFlags} chatMessages={CHAT_MESSAGES} onReady={(handle) => (handleOf = handle)} />)
+root.render(() => <App page={PAGE} feedFlags={feedFlags} document={DOCUMENT} chatMessages={CHAT_MESSAGES} onReady={(handle) => (handleOf = handle)} />)
 renderer.clockPause()
 renderer.setInlineDraws(false)
 const runner = createTickRunner(renderer, { tickMs: TICK_MS, advanceExecutor: process.env.EXECUTOR_CLOCK === "1", split: false, raw: false })
@@ -89,9 +91,9 @@ runner.settle(process.env.SETTLE_LAX === "1")
 
 if (!handleOf) throw new Error("the page did not call onReady")
 const page = handleOf()
-const scrollerElement = renderer.findByTestId("scroller")
-if (!scrollerElement) throw new Error("no element with testId scroller")
-const scrollerId = scrollerElement.id
+const scrollerElement = DOCUMENT ? undefined : renderer.findByTestId("scroller")
+if (!DOCUMENT && !scrollerElement) throw new Error("no element with testId scroller")
+const scrollerId = DOCUMENT ? page.scroller.nativeId : (scrollerElement as NonNullable<typeof scrollerElement>).id
 /** [scrollLeft, scrollTop, scrollWidth, scrollHeight, clientWidth, clientHeight] */
 const metrics = () => {
   const read = renderer.getScrollMetrics(scrollerId)
@@ -107,6 +109,9 @@ const REQUIRED_COUNTERS = [
   "patch.scrollPatch.eligible",
   "patch.scrollPatch.patched",
   "patch.scrollPatch.rowsBuilt",
+  "patch.scrollPatch.runsRebuilt",
+  "patch.scrollPatch.runsUncovered",
+  "patch.scrollPatch.runsApart",
   "patch.patchedFrames",
   "patch.relayoutPatches",
   "build.elementsBuilt",
@@ -236,6 +241,9 @@ function describe(list: Tick[]) {
       eligible: totalOf(list, "patch.scrollPatch.eligible"),
       patched: totalOf(list, "patch.scrollPatch.patched"),
       rowsBuilt: totalOf(list, "patch.scrollPatch.rowsBuilt"),
+      runsRebuilt: totalOf(list, "patch.scrollPatch.runsRebuilt"),
+      runsUncovered: totalOf(list, "patch.scrollPatch.runsUncovered"),
+      runsApart: totalOf(list, "patch.scrollPatch.runsApart"),
       applyDeclines: sumByPrefix(list, "patch.scrollPatch.applyDeclines."),
       reasons: sumByPrefix(list, "patch.scrollPatch.reasons."),
       held: sumByPrefix(list, "patch.scrollPatch.held."),
@@ -275,6 +283,9 @@ const rows: Array<[string, (group: Described) => string]> = [
   ["scrollPatch eligible", (g) => String(g.scrollPatch.eligible)],
   ["scrollPatch patched", (g) => String(g.scrollPatch.patched)],
   ["scrollPatch rowsBuilt", (g) => String(g.scrollPatch.rowsBuilt)],
+  ["scrollPatch runsRebuilt", (g) => String(g.scrollPatch.runsRebuilt)],
+  ["  of them uncovered", (g) => String(g.scrollPatch.runsUncovered)],
+  ["scrollPatch runsApart", (g) => String(g.scrollPatch.runsApart)],
   ["patch patchedFrames", (g) => String(g.patch.patchedFrames)],
   ["patch relayoutPatches", (g) => String(g.patch.relayoutPatches)],
   ["build elementsBuilt", (g) => String(g.build.elementsBuilt)],

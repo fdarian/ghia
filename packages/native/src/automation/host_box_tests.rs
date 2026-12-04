@@ -28,7 +28,7 @@ impl Render for Page {
             .children((0..self.leading).map(|index| leaf("leading", index)))
             .children((0..HOSTS).map(|host| {
                 let width = if host == 0 { self.first_host_width } else { 100.0 };
-                track_host_bounds(div().id(("host", host as usize)).w(px(width)).h(px(10.0)), host, None, false, false, None)
+                track_host_bounds(div().id(("host", host as usize)).w(px(width)).h(px(10.0)), host, None, false, false, None, None)
             }))
             .children((0..self.trailing).map(|index| leaf("trailing", index)))
     }

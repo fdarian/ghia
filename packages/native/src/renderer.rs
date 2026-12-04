@@ -10038,8 +10038,19 @@ impl GpuixView {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::AnyElement {
-        use gpui::IntoElement;
+        let env_doc = env.start.doc_path();
+        let element = self.build_subtree_untaped(id, env, window, cx);
+        taped(&self.tapes, id, element, window, env_doc)
+    }
 
+    /// [`Self::build_subtree`] without the tape of what the subtree writes into the registries.
+    pub(crate) fn build_subtree_untaped(
+        &mut self,
+        id: u64,
+        env: FrameEnv,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::AnyElement {
         self.note_pass(window);
         let tree_arc = self.tree.clone();
         let tree = tree_arc.lock().unwrap();
@@ -10050,11 +10061,10 @@ impl GpuixView {
         let mut highlight_events = Vec::new();
         self.retain.note_late_build(env.start.scroller);
         self.retain.begin_deferred(env.relocatable, env.forced);
-        let env_doc = env.start.doc_path();
         // The parent that spliced the element out of its wrappers is not there to say what they hand down.
         let splice = crate::layout::contents::splice_parent(&tree, id);
         let element = {
-            let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), env.start);
+            let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), Rc::unwrap_or_clone(env.start));
             if let Some(parent) = splice {
                 splice_overlay(&mut ctx, window, parent, id);
             }
@@ -10073,7 +10083,7 @@ impl GpuixView {
         if self.dormant_clock_wake(&tree) == crate::dormant_wake::Wake::NextFrame {
             self.wake_dormant(crate::dormant_wake::Wake::NextFrame, window, cx);
         }
-        taped(&self.tapes, id, element, window, env_doc)
+        element
     }
 
     /// Builds the unit `id` of the last frame built whole (see `Retain::begin_unit`) as it is at
@@ -10097,7 +10107,7 @@ impl GpuixView {
 
         self.note_pass(window);
         let mut env = self.retain.unit(id)?.env.clone();
-        env.start.now = now;
+        Rc::make_mut(&mut env.start).now = now;
         let doc = env.start.doc_path();
         let effects = crate::tape::build_effects_len();
         let tree_arc = self.tree.clone();
@@ -10111,7 +10121,7 @@ impl GpuixView {
         let splice = crate::layout::contents::splice_parent(&tree, id);
         let colors = crate::color::reads::open();
         let element = {
-            let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), env.start);
+            let mut ctx = self.build_ctx(&tree, &callback, &activation, &pointer, &mut highlight_events, Fonts::of(cx), Rc::unwrap_or_clone(env.start));
             if let Some(parent) = splice {
                 splice_overlay(&mut ctx, window, parent, id);
             }
@@ -11215,7 +11225,8 @@ impl gpui::Render for GpuixView {
                         scroller: None,
                     },
                 );
-                build_element(root_id, &mut ctx, window, cx)
+                let root = build_element(root_id, &mut ctx, window, cx);
+                crate::viewport::root_context(root, &tree, ctx.scroll_handles.get(&root_id))
             }
             None => gpui::Empty.into_any_element(),
         };
@@ -11428,6 +11439,10 @@ fn build_element_in(
     let mut patch_root_env = None;
     let mut box_root_env = None;
     let mut anchor_env = None;
+    let mut scroll_env = None;
+    // The envs of one element are of one start: the roots a frame records for a patch, a box or a scroll share it.
+    let mut start = None;
+    let mut shared_start = |ctx: &BuildCtx| -> Rc<BuildStart> { start.get_or_insert_with(|| Rc::new(BuildStart::of(ctx))).clone() };
     if let Some(known) = ctx.tree.elements.get(&id) {
         let plain = ctx.baseline_probe.is_none()
             && ctx.inline_line.is_none()
@@ -11473,8 +11488,14 @@ fn build_element_in(
             ctx.anchor_scope = None;
             return retained_root(id, skip, ctx, window, cx);
         }
+        scroll_env = ctx.retain.scroll_root_entry().map(|enter| FrameEnv {
+            start: shared_start(ctx),
+            enter,
+            relocatable: true,
+            forced: ctx.retain.in_forced_content(),
+        });
         unit = ctx.retain.begin_unit(plain && boxed && prekeyed.is_none()).map(|enter| FrameEnv {
-            start: BuildStart::of(ctx),
+            start: shared_start(ctx),
             enter,
             relocatable: false,
             forced: false,
@@ -11492,7 +11513,7 @@ fn build_element_in(
             // never one: the table algorithm decides its box, so an anchor's patch would lay it out on its own.
             if scrolls && !scrolls_document && crate::layout::table::part(known).is_none() {
                 anchor_env = ctx.retain.begin_anchor(plain && boxed && prekeyed.is_none()).map(|enter| FrameEnv {
-                    start: BuildStart::of(ctx),
+                    start: shared_start(ctx),
                     enter,
                     relocatable: false,
                     forced: false,
@@ -11500,14 +11521,14 @@ fn build_element_in(
             }
             if anchor_env.is_none() && !scrolls_document {
                 patch_root_env = ctx.retain.begin_patch_root().map(|enter| FrameEnv {
-                    start: BuildStart::of(ctx),
+                    start: shared_start(ctx),
                     enter,
                     relocatable: false,
                     forced: false,
                 });
                 if patch_root_env.is_none() {
                     box_root_env = ctx.retain.begin_box_root().map(|enter| FrameEnv {
-                        start: BuildStart::of(ctx),
+                        start: shared_start(ctx),
                         enter,
                         relocatable: false,
                         forced: false,
@@ -11542,7 +11563,7 @@ fn build_element_in(
             let (env, subtree) = anchor.expect("checked");
             anchor_root(id, env, subtree, element, ctx)
         }
-        (None, Some(recording)) => recorded_root(id, recording, patch_root_env, box_root_env, element, ctx),
+        (None, Some(recording)) => recorded_root(id, recording, patch_root_env, box_root_env, scroll_env, element, ctx),
         (None, None) => crate::layout::box_root::wrap_unrecorded(id, unrecorded_box, patch_root_env.or(box_root_env), element, ctx),
     }
 }
@@ -11608,7 +11629,7 @@ impl BuildStart {
 /// over by then.
 #[derive(Clone)]
 pub(crate) struct FrameEnv {
-    start: BuildStart,
+    start: Rc<BuildStart>,
     enter: crate::retain::EnterKey,
     /// Whether the subtree is recorded to be put elsewhere by its scroller.
     relocatable: bool,
@@ -11616,11 +11637,30 @@ pub(crate) struct FrameEnv {
     forced: bool,
 }
 
+impl FrameEnv {
+    /// The build of a root a scroll builds again, in the frame being drawn: where it is among its siblings now, and what a frame reads
+    /// at its start (see [`BuildStart::for_entering`]).
+    pub(crate) fn for_scroll(
+        mut self,
+        index: u32,
+        now: web_time::Instant,
+        focus_styles: crate::focus::FocusStyles,
+        viewport: gpui::Size<gpui::Pixels>,
+    ) -> Self {
+        self.start = Rc::new(Rc::unwrap_or_clone(self.start).for_entering(index, now, focus_styles, viewport));
+        self
+    }
+
+    pub(crate) fn doc_path(&self) -> crate::text::selection::DocPath {
+        self.start.doc_path()
+    }
+}
+
 #[cfg(test)]
 impl FrameEnv {
     pub(crate) fn for_test(inherited: Inherited, enter: crate::retain::EnterKey, now: web_time::Instant) -> Self {
         Self {
-            start: BuildStart {
+            start: Rc::new(BuildStart {
                 inherited,
                 doc_path: Vec::new(),
                 doc_hosts: Arc::from([]),
@@ -11632,7 +11672,7 @@ impl FrameEnv {
                 focus_styles: Default::default(),
                 control_styles: Default::default(),
                 scroller: None,
-            },
+            }),
             enter,
             relocatable: false,
             forced: false,
@@ -11666,7 +11706,7 @@ fn retained_root(
     }
     crate::background_images::pump(window, cx);
     ctx.subtree.merge(skip.subtree);
-    let start = BuildStart::of(ctx);
+    let start = Rc::new(BuildStart::of(ctx));
     ctx.stacking_root = false;
     ctx.stacking_item = false;
     ctx.placed_by_parent = false;
@@ -11674,37 +11714,40 @@ fn retained_root(
     let doc = ctx.doc_path();
     let env = FrameEnv { start, enter: skip.enter, relocatable: skip.overscan.is_some(), forced: ctx.retain.in_forced_content() };
     let patch_root_env = env.clone();
+    let scroll_env = skip.scroll_root.then(|| env.clone());
+    let mut patch = crate::retain::scroll_roots::RootPatch::None;
     let view = cx.weak_entity();
-    let mut retained = gpui::retained(
-        retained_id(id),
-        skip.token,
-        move |window, cx| {
-            view.update(cx, |view, cx| view.build_subtree(id, env, window, cx))
-                .expect("the view of a window lives as long as the window draws")
-        },
-    )
-    .on_replay_translated(replay_hook(id, ctx.tapes.clone(), ctx.measurements.clone(), doc));
-    if let Some(overscan) = skip.overscan {
-        retained = retained.relocatable(overscan);
-    }
-    if skip.ignores_text_color {
-        retained = retained.ignoring_text_color();
-    }
-    retained = retained.cull_outset(skip.subtree.outset()).reach_outset(skip.subtree.painted_outset());
-    if let Some(z) = skip.lift_z {
-        retained = retained.lift_z(z);
-    }
+    let hook = replay_hook(id, ctx.tapes.clone(), ctx.measurements.clone(), doc);
     if skip.patch_root {
         if ctx.retain.registers_skipped_patch_root(ctx.tree, id) {
-            retained = if skip.box_root { retained.patchable_relayout() } else { retained.patchable() };
+            patch = if skip.box_root { crate::retain::scroll_roots::RootPatch::Relayout } else { crate::retain::scroll_roots::RootPatch::Repaint };
             ctx.retain.add_patch_root(crate::retain::Unit { id, env: patch_root_env });
             if skip.box_root {
                 ctx.retain.note_box_root(id);
             }
         }
     } else if skip.box_root {
-        retained = retained.patchable_relayout();
+        patch = crate::retain::scroll_roots::RootPatch::Relayout;
         ctx.retain.add_box_root(crate::retain::Unit { id, env: patch_root_env });
+    }
+    let shape = crate::retain::scroll_roots::RootShape {
+        token: skip.token,
+        overscan: skip.overscan,
+        ignores_text_color: skip.ignores_text_color,
+        subtree: skip.subtree,
+        lift_z: skip.lift_z,
+        patch,
+    };
+    let retained = shape.retained(
+        id,
+        move |window, cx| {
+            view.update(cx, |view, cx| view.build_subtree(id, env, window, cx))
+                .expect("the view of a window lives as long as the window draws")
+        },
+        hook,
+    );
+    if let (Some(env), Some(_)) = (scroll_env, skip.overscan) {
+        ctx.retain.add_scroll_root(id, crate::retain::scroll_roots::ScrollRoot { shape, env });
     }
     retained.into_any_element()
 }
@@ -11733,7 +11776,12 @@ pub(crate) fn retained_id(id: u64) -> gpui::ElementId {
 
 /// The element a retained root of [`retained_id`] was built for.
 pub(crate) fn retained_root_of(id: &gpui::GlobalElementId) -> Option<u64> {
-    match id.last()? {
+    retained_name_root_of(id.last()?)
+}
+
+/// [`retained_root_of`] for the id a root was built with, which is the last of its global id.
+pub(crate) fn retained_name_root_of(id: &gpui::ElementId) -> Option<u64> {
+    match id {
         gpui::ElementId::NamedInteger(name, element) if name.as_ref() == "gpuix-retained" => Some(*element),
         _ => None,
     }
@@ -11751,6 +11799,15 @@ pub(crate) fn replay_hook(
     doc: crate::text::selection::DocPath,
 ) -> impl Fn(gpui::RetainedPhase, gpui::Point<gpui::Pixels>, &mut gpui::Window, &mut gpui::App) + 'static {
     tapes.visited(id, doc);
+    replayed_hook(id, tapes, measurements)
+}
+
+/// [`replay_hook`] for a root the frame visited already.
+pub(crate) fn replayed_hook(
+    id: u64,
+    tapes: crate::tape::Tapes,
+    measurements: crate::motion::measure::Measurements,
+) -> impl Fn(gpui::RetainedPhase, gpui::Point<gpui::Pixels>, &mut gpui::Window, &mut gpui::App) + 'static {
     move |phase, delta, window, _| {
         let phase = match phase {
             gpui::RetainedPhase::Prepaint => {
@@ -11833,43 +11890,45 @@ fn recorded_root(
     recording: crate::retain::Recording,
     patch_root_env: Option<FrameEnv>,
     box_root_env: Option<FrameEnv>,
+    scroll_env: Option<FrameEnv>,
     element: gpui::AnyElement,
     ctx: &mut BuildCtx,
 ) -> gpui::AnyElement {
+    use crate::retain::scroll_roots::RootPatch;
     use gpui::IntoElement;
 
     let hook = replay_hook(id, ctx.tapes.clone(), ctx.measurements.clone(), ctx.doc_path());
-    let mut retained = gpui::retained(retained_id(id), recording.token, taped_build(id, element, ctx.tapes.clone(), ctx.doc_path()))
-        .on_replay_translated(hook)
-        .cull_outset(recording.subtree.outset())
-        .reach_outset(recording.subtree.painted_outset());
-    if let Some(overscan) = recording.overscan {
-        retained = retained.relocatable(overscan);
-    }
-    if recording.ignores_text_color {
-        retained = retained.ignoring_text_color();
-    }
-    if let Some(z) = recording.lift_z {
-        retained = retained.lift_z(z);
-    }
+    let mut patch = RootPatch::None;
     if let Some(env) = patch_root_env.or(box_root_env) {
         match (recording.patch_root, recording.box_root) {
             // A box root that is a patch root is one root: a patch lays it out again when a commit edits it.
             (true, true) => {
-                retained = retained.patchable_relayout();
+                patch = RootPatch::Relayout;
                 ctx.retain.add_patch_root(crate::retain::Unit { id, env });
                 ctx.retain.note_box_root(id);
             }
             (true, false) => {
-                retained = retained.patchable();
+                patch = RootPatch::Repaint;
                 ctx.retain.add_patch_root(crate::retain::Unit { id, env });
             }
             (false, true) => {
-                retained = retained.patchable_relayout();
+                patch = RootPatch::Relayout;
                 ctx.retain.add_box_root(crate::retain::Unit { id, env });
             }
             (false, false) => {}
         }
+    }
+    let shape = crate::retain::scroll_roots::RootShape {
+        token: recording.token,
+        overscan: recording.overscan,
+        ignores_text_color: recording.ignores_text_color,
+        subtree: recording.subtree,
+        lift_z: recording.lift_z,
+        patch,
+    };
+    let retained = shape.retained(id, taped_build(id, element, ctx.tapes.clone(), ctx.doc_path()), hook);
+    if let (Some(env), Some(_)) = (scroll_env, recording.overscan) {
+        ctx.retain.add_scroll_root(id, crate::retain::scroll_roots::ScrollRoot { shape, env });
     }
     retained.into_any_element()
 }
@@ -12395,6 +12454,7 @@ fn build_element_unpumped(
     let Some(element) = tree.elements.get(&id) else {
         return absent_host(id);
     };
+    let stacking_root = crate::viewport::roots_context(tree, element, stacking_root);
     // The states of a generated box (`.btn:hover::before`) are those of the element it belongs to.
     let state_id = crate::layout::generated::state_owner(id);
     crate::perf_counters::element_built();
@@ -12680,6 +12740,7 @@ fn build_element_unpumped(
                     .is_some_and(|style| crate::layout::stacking::creates_context(&resolved, style.flex_or_grid_item)),
         )
     });
+    ctx.retain.clips(resolved.overflow.x != crate::scroll::Overflow::Visible || resolved.overflow.y != crate::scroll::Overflow::Visible);
     // The table this is a part of reads these to share the edges of its grid, and it was built first.
     crate::layout::collapsed_build::record_part(ctx, element, focus_folded.as_deref());
     // After the fold above: a group is its descendants' to follow, so the
@@ -13175,7 +13236,7 @@ fn build_virtual_list(
     if range_report.is_some() {
         ctx.retain.exclude(crate::retain::Exclusion::PaintReporter);
     }
-    let list = crate::automation::track_host_bounds(list, element.id, None, false, false, range_report);
+    let list = crate::automation::track_host_bounds(list, element.id, None, false, false, None, range_report);
     let default_style = StyleDesc::default();
     crate::scrollbar::attach_to_list(
         list,
@@ -13351,7 +13412,7 @@ pub(crate) fn build_host_container(
         el = crate::scroll::on_translated(el, window.window_handle().window_id(), element.id, ctx.tree_handle.clone());
     }
     let outer_scroller = ctx.scroller;
-    if let Some(handle) = ctx.scroll_handles.get(&element.id) {
+    if let Some(handle) = ctx.scroll_handles.get(&element.id).cloned() {
         // Its offset is part of what the build read (the key sees it move), and so is where its
         // children are. A hidden one is only moved by script, and that is a change like any other.
         let offset = handle.offset();
@@ -13360,9 +13421,7 @@ pub(crate) fn build_host_container(
             gpui::point(false, false),
             |axes| gpui::point(axes.x.scrolls_for_user(), axes.y.scrolls_for_user()),
         );
-        let document = crate::viewport::role_of(ctx.tree, element) == Some(crate::viewport::Role::Root);
-        let moves = crate::retain::Scroller::of(handle, window.window_handle().window_id(), window.viewport_size(), declared)
-            .map(|scroller| if document { scroller.unmovable() } else { scroller });
+        let moves = crate::viewport::scroller(ctx, element, &handle, window, declared);
         if declared.x || declared.y {
             ctx.retain.exclude(crate::retain::Exclusion::Scroller);
         }
@@ -13399,6 +13458,7 @@ pub(crate) fn build_host_container(
         selection_start,
         ctx.scroll_handles.contains_key(&element.id),
         collapsed_table,
+        Some(crate::automation::Clips::of(style.map_or(crate::viewport::VISIBLE, crate::scroll::Axes::of))),
         scroll_report,
     );
     if let Some(handle) = ctx.focus_handles.get(&element.id) {
@@ -13493,7 +13553,7 @@ pub(crate) fn build_host_container(
         build_content(element, planned.as_ref().map_or(&[], |planned| &planned.children), ctx, window, cx)
     };
     ctx.inside_marker = outer_inside_marker;
-    el = crate::viewport::paint_canvas(el, ctx.tree, element, ctx.scroll_handles.get(&element.id));
+    el = crate::viewport::paint_canvas(el, ctx.tree, element);
     if collapsed_table {
         let key = crate::layout::table_grid::BoxKey::Element(element.id);
         crate::layout::collapsed_build::settle(ctx, CollapsedTable::Element(element, style), used_from, window);
@@ -13819,7 +13879,7 @@ fn build_plan(
                         Some("absolute" | "fixed")
                     )
                 });
-                if out_of_flow && ctx.placed_by_parent && ctx.scroller.is_some_and(|scroller| scroller.div && scroller.movable) && ctx.retain.wants_entry_start(element.id) {
+                if out_of_flow && ctx.placed_by_parent && ctx.scroller.is_some_and(|scroller| scroller.div) && ctx.retain.wants_entry_start(element.id) {
                     // What a frame that moves the content of the scroller builds a child that comes in from.
                     let shape = ctx.retain.current_shape();
                     let start = BuildStart::of(ctx);
@@ -15696,6 +15756,12 @@ pub struct ScrollPatchCounters {
     pub rows_rebuilt: f64,
     /// The rows those frames took out of the frame.
     pub rows_removed: f64,
+    /// The roots of a `div` scroller that those frames built again where they were, because the scroll put a culled one into reach.
+    pub runs_rebuilt: f64,
+    /// Of those, the roots whose recording ran out of its region where culling would keep them: the others were culled roots that came into reach.
+    pub runs_uncovered: f64,
+    /// The roots whose recording does not cover where the scroll put them and that stayed clear of the clip, which the frames moved as they were.
+    pub runs_apart: f64,
     /// The presentations whose damage carried a shift, not the copies made: a platform may draw such a frame whole
     /// (a window that is not opaque, a composed window, a target that is not valid, a shift that does not fit the target).
     pub shifted: f64,
@@ -15757,6 +15823,9 @@ pub(crate) fn patch_counters_js(view: &GpuixView, window: &gpui::Window) -> Patc
                 rows_built: scroll.rows_built as f64,
                 rows_rebuilt: scroll.rows_rebuilt as f64,
                 rows_removed: scroll.rows_removed as f64,
+                runs_rebuilt: scroll.runs_rebuilt as f64,
+                runs_uncovered: scroll.runs_uncovered as f64,
+                runs_apart: scroll.runs_apart as f64,
                 shifted: scroll.shifted as f64,
                 rows_measured_by_layout: measures.iter().map(|measure| measure.by_layout).sum::<u64>() as f64,
                 rows_measured_by_declaration: measures.iter().map(|measure| measure.by_exact_size).sum::<u64>() as f64,

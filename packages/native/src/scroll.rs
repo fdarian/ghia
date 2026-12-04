@@ -194,7 +194,8 @@ pub(crate) fn on_translated<E: gpui::StatefulInteractiveElement>(
 ) -> E {
     let ready = tree.clone();
     el.on_scroll_translated(
-        move || ready.try_lock().is_ok(),
+        // The canvas of the document is painted by the root, positioned by the offset: what a translate moves is not what a build paints.
+        move || ready.try_lock().is_ok_and(|tree| !crate::viewport::canvas_has_layers(&tree)),
         move |_, _, translation| {
             let tree = tree.try_lock().expect("the translate was planned with the tree free; what runs between the plan and the write (thumb moved callbacks, the moved-roots callback) does not hold its lock");
             let roots: rustc_hash::FxHashSet<u64> = translation.roots.iter().filter_map(crate::renderer::retained_root_of).collect();

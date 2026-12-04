@@ -366,6 +366,51 @@ describe.skipIf(!hasNativeTestRenderer)("the background of the body is the canva
     for (const renderer of [bare, red, body, root, both]) renderer.dispose()
   })
 
+  // CSS paints the canvas under the root stacking context, so a descendant with a negative z-index is above it (and below what is in
+  // flow): a Chrome page with `body { background: #f00 }` and a `z-index: -1` box shows the box.
+  describe("under a descendant of a negative z-index", () => {
+    const BEHIND = 30
+    const behind = (): Op[] => [
+      ["createElement", BEHIND, "div"],
+      ["appendChild", BODY, BEHIND],
+      ["setStyle", BEHIND, { position: "absolute", left: 50, top: 50, width: 100, height: 100, zIndex: -1, backgroundColor: "#0000ff" }],
+    ]
+    const inside = [100, 100] as const
+    const outside = [300, 300] as const
+
+    it.each([
+      ["the body", {}, { backgroundColor: "#ff0000" }],
+      ["the root", { backgroundColor: "#ff0000" }, {}],
+    ])("shows it above the color of %s", (_, html, body) => {
+      const renderer = mount(html, body, behind())
+      expect(colourAt(renderer, ...inside)).toBe("0000ff")
+      expect(colourAt(renderer, ...outside)).toBe("ff0000")
+      noMismatches(renderer)
+      renderer.dispose()
+    })
+
+    it("shows it above the color of the body when the document is scrolled", () => {
+      const renderer = mount({}, { backgroundColor: "#ff0000" }, [...box(10, 400, "transparent"), ...box(11, 400, "transparent"), ...behind()])
+      renderer.scrollTo(HTML, undefined, 20)
+      renderer.flush()
+      renderer.flush()
+      expect(colourAt(renderer, 100, 80)).toBe("0000ff")
+      expect(colourAt(renderer, ...outside)).toBe("ff0000")
+      noMismatches(renderer)
+      renderer.dispose()
+    })
+
+    it.each([
+      ["the body", {}, { backgroundImage: "linear-gradient(#ff0000, #ff0000)" }],
+      ["the root's own", { backgroundImage: "linear-gradient(#ff0000, #ff0000)" }, {}],
+    ])("shows it above a layer of %s", (_, html, body) => {
+      const renderer = mount(html, body, behind())
+      expect(colourAt(renderer, ...inside)).toBe("0000ff")
+      expect(colourAt(renderer, ...outside)).toBe("ff0000")
+      renderer.dispose()
+    })
+  })
+
   it("leaves the computed backgrounds as written", () => {
     const renderer = mount({}, { backgroundColor: "#ff0000" }, [])
     expect(computed(renderer, BODY, "background-color")).toBe("rgb(255, 0, 0)")
@@ -763,11 +808,10 @@ describe.skipIf(!hasNativeTestRenderer)("a page that the root scrolls is replaye
 })
 
 /**
- * The layers of the canvas are html's own operation, which a translate of what the roots recorded would leave where it was. The root
- * is never translated: it forms the root stacking context, so gpui holds its children as `NotRelocatable.layered`, and every wheel
- * step over the document is a frame built whole. This pins that with the picture: drawn as a display link draws, read from the frame
- * shown (`captureShownFrame`), as `captureScreenshot` builds the frame whole and would show it right either way. A change that
- * lets the root translate has to keep the canvas from going stale (decline while it has layers).
+ * The layers of the canvas are html's own operation, which a translate of what the roots recorded would leave where it was. A wheel
+ * step over a document is a translate (`scroll-patch-document.test.tsx`), except while the canvas has layers: the root's owner declines
+ * it (`applyDeclines.Window`) and the frame is built whole. This pins that with the picture: drawn as a display link draws, read from
+ * the frame shown (`captureShownFrame`), as `captureScreenshot` builds the frame whole and would show it right either way.
  */
 describe.skipIf(!hasNativeTestRenderer)("a wheel step over a document with a canvas of layers", () => {
   const transparentRows = (): Op[] =>
@@ -807,7 +851,8 @@ describe.skipIf(!hasNativeTestRenderer)("a wheel step over a document with a can
     expect(near(shown[0], start, 8)).toBe(false)
     const counters = renderer.getPatchCounters().scrollPatch
     expect(counters.patched).toBe(0)
-    expect(counters.held["NotRelocatable.layered"]).toBeGreaterThan(0)
+    // The root hands the translate to its owner, which declines it while the canvas has layers (`on_translated`'s `ready`).
+    expect(counters.applyDeclines["Window"]).toBeGreaterThan(0)
     renderer.dispose()
   })
 })

@@ -249,7 +249,7 @@ fn hosted<E: InteractiveElement + Styled>(mut element: E, decorations: Decoratio
         element = element.always_hitbox();
     }
     if decorations.bounds {
-        element = track_host_bounds(element, id, None, false, false, None);
+        element = track_host_bounds(element, id, None, false, false, None, None);
     }
     element
 }

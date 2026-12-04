@@ -158,11 +158,16 @@ describeNative("a root recorded by the frame that builds it", () => {
         </div>
       )
       frame(view, page)
+      // The cards are taller than the window, so the document starts to scroll once it is laid out, and the frame that finds it so builds every
+      // root (`Retain::document_flipped`: what was recorded before is not recorded to be moved). Once, and not what the test is about.
+      const flipped = frame(view)
       view.renderer.clockFastForward(100)
       const second = frame(view)
       view.renderer.clockFastForward(100)
       const third = frame(view)
       if (retained && !verifying) {
+        // The frame that finds the document scrolling builds every card, and the frames after it build none of them: the flip is once.
+        expect(flipped.built, "the frame that flips the document builds the cards").toBeGreaterThanOrEqual(CARDS)
         // The holder and what is above it are built, as they were; the cards beside it are recorded and replayed.
         expect(second.builds).toBe(0)
         expect(third.builds).toBe(0)

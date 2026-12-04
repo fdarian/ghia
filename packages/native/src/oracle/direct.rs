@@ -191,6 +191,7 @@ impl DirectRow {
                 culled: window.is_culling(),
                 to_window: window.layout_to_window(layout_id, border_box),
                 faces_away: window.layout_faces_away(layout_id, border_box),
+                overflow: gpui::size(gpui::px(0.0), gpui::px(0.0)),
             });
         }
         let style = node_style(&template, self.knobs.style_each_frame, layout, node);

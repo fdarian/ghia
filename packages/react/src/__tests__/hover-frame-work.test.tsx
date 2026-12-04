@@ -154,6 +154,8 @@ async function mountSidebar(props: { cards: number; place: Place; ghost: boolean
 }
 
 const MOVES = 6
+/** The page and the sidebar that hold the rows are the spine of them below the window: exactly this many elements more are built and painted. */
+const SPINE = { elementsBuilt: 2, prepainted: 2, painted: 2 }
 
 async function hoverFrames(props, a11y: boolean) {
   const page = await mountSidebar(props, a11y)
@@ -186,6 +188,14 @@ describeNative("a hover frame on a page with unchanged content that is not shown
       // paints: the empty main area is one, and the 200 cards are more elements than an anchor may hold.
       const anchored = (work: Work) => ({ ...pick(work), painted: 0, prepainted: 0 })
       for (let move = 0; move < MOVES; move++) {
+        if (place === "below") {
+          // The cards are one box of the document that scrolls, too tall for it to move: a root that is replayed in place, as the cards of a
+          // scroller are. The full page builds and paints what the empty one does less its main area, which is too small to be a root.
+          // The page and the sidebar that hold the rows are the spine of them while the document scrolls (`Retain::spine_of_hover_roots`): the two
+          // elements are built and painted more, and nothing else.
+          for (const key of WORK_KEYS) expect(full[move][key] - empty[move][key], `move ${move}: ${key}`).toBe(SPINE[key] ?? 0)
+          continue
+        }
         expect(anchored(full[move]), `move ${move}`).toEqual(anchored(empty[move]))
         expect(Math.abs(full[move].painted - empty[move].painted), `move ${move}: painted`).toBeLessThanOrEqual(1)
         expect(Math.abs(full[move].prepainted - empty[move].prepainted), `move ${move}: prepainted`).toBeLessThanOrEqual(1)
@@ -198,8 +208,8 @@ describeNative("a hover frame on a page with unchanged content that is not shown
           `prepainted ${mean(empty, "prepainted")} -> ${mean(full, "prepainted")}, ` +
           `painted primitives ${mean(empty, "paintedPrimitives")} -> ${mean(full, "paintedPrimitives")}`,
       )
-      // Cards below the window are not reached at all, in a scroller each is a root that is replayed.
-      if (place === "scroller") expect(mean(full, "replays")).toBeGreaterThan(mean(empty, "replays"))
+      // The cards are roots that are replayed, in a scroller each and below the window in one.
+      expect(mean(full, "replays")).toBeGreaterThan(mean(empty, "replays"))
     })
   }
 
