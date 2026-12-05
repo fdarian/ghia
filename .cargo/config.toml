@@ -1,0 +1,4 @@
+# Every Rust build in this checkout goes through kache, which reuses compiler outputs across worktrees and clones them on APFS
+# instead of copying (docs/fork/working-on-the-fork.md#building). CI runners have no kache and set RUSTC_WRAPPER="" to opt out.
+[build]
+rustc-wrapper = "kache"

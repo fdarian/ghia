@@ -424,6 +424,15 @@ corrupts the registry until the server restarts (every page load fails with `Fai
 'packages/react/dist/index.js'`). `build` is plain `tsc` for that reason and the wipe is a separate script; clean first, then
 start the server.
 
+Rust builds anywhere in the checkout (`packages/native`, `zed/`) go through [kache](https://github.com/kunobi-ninja/kache),
+set as `build.rustc-wrapper` in the root `.cargo/config.toml`: worktrees reuse each other's compiler outputs, restored as APFS
+clones, so a second worktree adds about 2.4 GB of disk where it used to add 7.4 GB. Install it once per machine with
+`brew install kunobi-ninja/kunobi/kache` and `kache daemon install`; without it cargo fails with `could not execute process
+kache`, and `RUSTC_WRAPPER=""` builds without it, which is what CI sets. Only crates.io and git dependencies hit across
+worktrees: the `zed/` crates and the addon are keyed by the checkout's path and rebuild in each. In a new worktree the first
+one or two edits to a crate rebuild without incremental state (38 s rather than 6 s for the addon's debug tests), then kache
+keeps incremental state for it. `kache stats --last-build` and `kache explain <crate>` say what hit and why a crate missed.
+
 Some machines need workarounds that do not belong in the fork: no `metal` compiler (enable `gpui_macos/runtime_shaders`), or
 an Xcode license that has not been accepted (point `DEVELOPER_DIR` at the Command Line Tools). The demo that uses this fork
 keeps its own build script for them.
