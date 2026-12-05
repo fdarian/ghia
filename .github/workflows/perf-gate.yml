@@ -15,6 +15,10 @@ concurrency:
 permissions:
   contents: read
 
+# The repo's .cargo/config.toml runs rustc through kache, which the runners do not have; an empty wrapper turns it off.
+env:
+  RUSTC_WRAPPER: ""
+
 jobs:
   perf-gate:
     # macos-26 gets point releases over days, so the runner's macOS varies. expected-counts.json keys the CoreText-dependent

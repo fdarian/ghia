@@ -12,6 +12,10 @@ concurrency:
 permissions:
   contents: read
 
+# The repo's .cargo/config.toml runs rustc through kache, which the runners do not have; an empty wrapper turns it off.
+env:
+  RUSTC_WRAPPER: ""
+
 jobs:
   check:
     # Ordinary PRs are checked locally (docs/fork/testing.md) and get a skipped, green ci-passed.
